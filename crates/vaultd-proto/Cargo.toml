@@ -1,0 +1,15 @@
+[package]
+name = "vaultd-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Wire types, framing and a blocking client for the vaultd core protocol"
+
+[dependencies]
+ciborium.workspace = true
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

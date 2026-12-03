@@ -1,0 +1,683 @@
+//! Messages exchanged with the core.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Id, Secret};
+
+/// Attribute name to value, as Secret Service clients use to find items.
+pub type Attrs = BTreeMap<String, String>;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Request {
+    pub id: u64,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Response {
+    pub id: u64,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Outcome {
+    #[serde(rename = "ok")]
+    Ok(Reply),
+    #[serde(rename = "err")]
+    Err(ErrorBody),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Call {
+    Hello(Hello),
+    Status,
+    Whoami,
+    Init(Init),
+    Unlock(Unlock),
+    Lock,
+    Authenticate(Authenticate),
+    SetPassword(SetPassword),
+    ListCollections,
+    CreateCollection(CreateCollection),
+    DeleteCollection(ById),
+    SetAlias(SetAlias),
+    Search(Search),
+    ListItems(ListItems),
+    GetItem(ById),
+    CreateItem(CreateItem),
+    UpdateItem(UpdateItem),
+    DeleteItem(ById),
+    RequestAccess(RequestAccess),
+    GetSecret(ById),
+    ListGrants,
+    RevokeGrant(ById),
+    GetPolicy,
+    SetPolicy(SetPolicy),
+    AuditTail(AuditTail),
+    AuditVerify,
+}
+
+impl Call {
+    /// Method name as it appears on the wire and in the audit log.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Call::Hello(_) => "Hello",
+            Call::Status => "Status",
+            Call::Whoami => "Whoami",
+            Call::Init(_) => "Init",
+            Call::Unlock(_) => "Unlock",
+            Call::Lock => "Lock",
+            Call::Authenticate(_) => "Authenticate",
+            Call::SetPassword(_) => "SetPassword",
+            Call::ListCollections => "ListCollections",
+            Call::CreateCollection(_) => "CreateCollection",
+            Call::DeleteCollection(_) => "DeleteCollection",
+            Call::SetAlias(_) => "SetAlias",
+            Call::Search(_) => "Search",
+            Call::ListItems(_) => "ListItems",
+            Call::GetItem(_) => "GetItem",
+            Call::CreateItem(_) => "CreateItem",
+            Call::UpdateItem(_) => "UpdateItem",
+            Call::DeleteItem(_) => "DeleteItem",
+            Call::RequestAccess(_) => "RequestAccess",
+            Call::GetSecret(_) => "GetSecret",
+            Call::ListGrants => "ListGrants",
+            Call::RevokeGrant(_) => "RevokeGrant",
+            Call::GetPolicy => "GetPolicy",
+            Call::SetPolicy(_) => "SetPolicy",
+            Call::AuditTail(_) => "AuditTail",
+            Call::AuditVerify => "AuditVerify",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Done,
+    Hello(HelloReply),
+    Status(StatusReply),
+    Whoami(SubjectSummary),
+    Init(InitReply),
+    Collections(Vec<CollectionInfo>),
+    Collection(CollectionInfo),
+    Items(Vec<ItemRef>),
+    Item(ItemRef),
+    Access(AccessReply),
+    Secret(SecretReply),
+    Grants(Vec<GrantInfo>),
+    Policy(Policy),
+    Audit(Vec<AuditEntry>),
+    AuditVerify(AuditVerifyReply),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Locked,
+    NeedsConsent,
+    Denied,
+    NotFound,
+    Exists,
+    Invalid,
+    RateLimited,
+    Unsupported,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
+#[error("{code:?}: {msg}")]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub msg: String,
+    /// For `needs_consent`: the consent level that would satisfy the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+}
+
+impl ErrorBody {
+    pub fn new(code: ErrorCode, msg: impl Into<String>) -> Self {
+        ErrorBody {
+            code,
+            msg: msg.into(),
+            level: None,
+        }
+    }
+}
+
+// --- session ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Channel {
+    /// The peer is the requester.
+    Direct,
+    /// The peer forwards requests and attaches the requester's pidfd.
+    Relayed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    User,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoreState {
+    Uninitialised,
+    Locked,
+    Unlocked,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Hello {
+    pub version: u32,
+    pub channel: Channel,
+    /// Free-form client name, for logs only.
+    pub client: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HelloReply {
+    pub version: u32,
+    pub mode: Mode,
+    pub state: StoreState,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusReply {
+    pub state: StoreState,
+    pub mode: Mode,
+    pub collections: u64,
+    pub items: u64,
+    /// Whether this connection holds a fresh password authentication.
+    pub authenticated: bool,
+}
+
+// --- keys ------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Init {
+    pub password: Secret,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InitReply {
+    /// Shown once. Unlocks the store if the password is lost.
+    pub recovery_code: String,
+    pub default_collection: Id,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Credential {
+    Password(Secret),
+    Recovery(Secret),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Unlock {
+    pub credential: Credential,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Authenticate {
+    pub password: Secret,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetPassword {
+    pub password: Secret,
+}
+
+// --- collections and items -------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ById {
+    pub id: Id,
+}
+
+/// How much a caller without a grant may learn about a collection's items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetadataMode {
+    /// Items can be found by exact attributes; labels and attributes stay hidden.
+    Private,
+    /// Labels and attributes are readable by every caller.
+    Open,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protection {
+    /// The collection key is wrapped under the master key and opens at unlock.
+    Login,
+    /// The collection key needs its own hardware gesture.
+    Gesture,
+}
+
+/// A collection named by id or by alias (`default`, ...).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CollectionRef {
+    Id(Id),
+    Alias(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateCollection {
+    pub label: String,
+    pub metadata: MetadataMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionInfo {
+    pub id: Id,
+    /// Absent while the store is locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub metadata: MetadataMode,
+    pub protection: Protection,
+    pub locked: bool,
+    pub aliases: Vec<String>,
+    pub items: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetAlias {
+    pub name: String,
+    /// `None` removes the alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<Id>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Search {
+    /// An item matches when it carries every one of these attributes.
+    pub attrs: Attrs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<CollectionRef>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListItems {
+    pub collection: CollectionRef,
+}
+
+/// What the calling subject may do with an item right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Access {
+    Granted,
+    Ask,
+    Denied,
+    Locked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemRef {
+    pub id: Id,
+    pub collection: Id,
+    pub access: Access,
+    /// Withheld in private collections until the caller holds a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ItemMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMeta {
+    pub label: String,
+    pub attrs: Attrs,
+    pub content_type: String,
+    pub created: i64,
+    pub modified: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateItem {
+    pub collection: CollectionRef,
+    pub label: String,
+    pub attrs: Attrs,
+    pub secret: Secret,
+    pub content_type: String,
+    /// Overwrite an item with exactly these attributes instead of adding one.
+    pub replace: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpdateItem {
+    pub id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<Attrs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+// --- access ----------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Op {
+    Read,
+    Write,
+    Delete,
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Op::Read => "read",
+            Op::Write => "write",
+            Op::Delete => "delete",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Ops {
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+}
+
+impl Ops {
+    pub const ALL: Ops = Ops {
+        read: true,
+        write: true,
+        delete: true,
+    };
+
+    pub const READ: Ops = Ops {
+        read: true,
+        write: false,
+        delete: false,
+    };
+
+    pub fn allows(&self, op: Op) -> bool {
+        match op {
+            Op::Read => self.read,
+            Op::Write => self.write,
+            Op::Delete => self.delete,
+        }
+    }
+
+    pub fn list(&self) -> Vec<Op> {
+        [Op::Read, Op::Write, Op::Delete]
+            .into_iter()
+            .filter(|op| self.allows(*op))
+            .collect()
+    }
+}
+
+/// How long a grant lasts. Ordered from shortest to longest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Lifetime {
+    /// Consumed by the next read from the same process.
+    Once,
+    /// Until the process exits.
+    Process,
+    /// Until the store locks.
+    Session,
+    /// Until revoked.
+    Persistent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Level {
+    Password,
+    Touch,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RequestAccess {
+    pub items: Vec<Id>,
+    pub ops: Ops,
+    /// Longest lifetime wanted. Policy may shorten it.
+    pub lifetime: Lifetime,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccessReply {
+    pub granted: Vec<Id>,
+    /// Lifetime actually given.
+    pub lifetime: Lifetime,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SecretReply {
+    pub secret: Secret,
+    pub content_type: String,
+}
+
+// --- grants ----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubjectMatch {
+    /// A file installed by a package, wherever its contents change to.
+    Package { name: String, exe: String },
+    /// One exact build of an executable.
+    Digest { sha256: String, exe: String },
+    /// An application inside a sandbox.
+    Sandbox { engine: String, app_id: String },
+    /// One running process.
+    Instance(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ObjectMatch {
+    Item(Id),
+    Collection(Id),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    /// The subject created the item.
+    Creator,
+    /// The user approved a request.
+    Consent,
+    /// Assigned through an administrative command.
+    Admin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantInfo {
+    pub id: Id,
+    pub subject: SubjectMatch,
+    pub object: ObjectMatch,
+    pub ops: Ops,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    pub lifetime: Lifetime,
+    pub origin: Origin,
+    pub created: i64,
+    pub last_used: i64,
+    pub uses: u64,
+}
+
+// --- policy ----------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Class {
+    Package,
+    System,
+    Sandboxed,
+    UserBinary,
+    Interpreter,
+    Opaque,
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Class::Package => "package",
+            Class::System => "system",
+            Class::Sandboxed => "sandboxed",
+            Class::UserBinary => "user-binary",
+            Class::Interpreter => "interpreter",
+            Class::Opaque => "opaque",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    Allow,
+    Ask,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Policy {
+    #[serde(rename = "rule", default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+}
+
+/// One policy rule. An absent match key matches everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    #[serde(default, skip_serializing_if = "SubjectRule::is_empty")]
+    pub subject: SubjectRule,
+    #[serde(default, skip_serializing_if = "ObjectRule::is_empty")]
+    pub object: ObjectRule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Vec<Op>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Vec<Channel>>,
+    pub action: Action,
+    /// Consent level for `ask`. Defaults to `password`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    /// Longest grant an approval may create. Defaults to `once`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime: Option<Lifetime>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<Vec<Class>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<Vec<String>>,
+    /// Glob over the executable path; `*` and `?` are supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<Vec<String>>,
+}
+
+impl SubjectRule {
+    pub fn is_empty(&self) -> bool {
+        *self == SubjectRule::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectRule {
+    /// Collection ids (hex) or aliases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<Vec<String>>,
+}
+
+impl ObjectRule {
+    pub fn is_empty(&self) -> bool {
+        *self == ObjectRule::default()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetPolicy {
+    pub policy: Policy,
+}
+
+// --- audit -----------------------------------------------------------------
+
+/// The core's view of a calling process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubjectSummary {
+    pub class: Class,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    pub exe: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// pidfs inode: unique for one process instance.
+    pub instance: u64,
+    pub pid: u32,
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Parent chain, nearest first. Display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestry: Vec<String>,
+    /// Reasons the subject was downgraded, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub event: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<SubjectSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Channel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<Op>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub ts: i64,
+    pub record: AuditRecord,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditTail {
+    pub count: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditVerifyReply {
+    pub ok: bool,
+    pub records: u64,
+    /// Sequence number of the first record whose chain value does not match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_bad: Option<u64>,
+}
