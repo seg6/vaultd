@@ -1,0 +1,535 @@
+# vaultd design
+
+`vaultd` is a secret store for the Linux desktop. It aims to replace
+gnome-keyring, oo7 and KWallet as the Secret Service provider, and to add what
+those leave out: every release of a secret is attributed to the program that
+asked, needs a decision the first time, and is logged.
+
+Names (`vaultd`, `vault-session`, `vault-prompt`, `vaultctl`) are working names.
+
+## 1. Summary
+
+The store is split into two processes:
+
+- **core** (`vaultd`): owns storage, keys, policy, grants and the audit log.
+  Speaks one private protocol on a unix socket. No D-Bus, no UI, no
+  user-writable configuration.
+- **session front end** (`vault-session`): owns `org.freedesktop.secrets` on
+  the session bus and translates it to the core protocol. Holds no keys and no
+  persistent state.
+
+Today both run as the logged-in user ("user mode"). The split exists so the
+core can later move under its own system UID ("system mode") with no change to
+the storage format or the protocol.
+
+### What user mode gives
+
+This is cost and visibility, not an enforced boundary:
+
+- A process that simply asks for every secret gets nothing without the store
+  password or a hardware touch.
+- Every release of a secret is attributed, logged and optionally notified.
+- Grants and policy cannot be forged without the master key.
+
+### What user mode does not give
+
+Same-user malware can still: replace the daemon's autostart with a look-alike
+and phish the password, copy the encrypted database, pause the daemon and take
+its bus name, roll the database back to an older copy, and act through any
+program that already holds a grant. Section 12 lists which of these system
+mode removes.
+
+## 2. Goals and non-goals
+
+Goals:
+
+1. Drop-in replacement for existing Secret Service clients.
+2. No silent bulk read. A new (client, secret) pair needs a decision.
+3. Prompts are rare: creators can read what they created, and packaged
+   programs keep their grants across updates.
+4. A storage format with per-collection keys, so one collection can require a
+   hardware gesture while another opens at login.
+5. A core that makes no assumption about running as the user.
+
+Non-goals:
+
+- Protecting against root.
+- Protecting a secret after it has been released to a client.
+- Tamper-resistant identity for browsers, Electron apps or interpreters.
+- A trusted prompt path. No Linux compositor offers one.
+
+## 3. Components
+
+```
+ Secret Service clients            native clients
+ (libsecret, Chromium, ...)        (vaultctl, helpers)
+          │ D-Bus                        │
+          ▼                              │
+   ┌───────────────┐                     │
+   │ vault-session │  relayed channel    │  direct channel
+   └───────┬───────┘                     │
+           │        core protocol        │
+           └──────────────┬──────────────┘
+                          ▼
+                    ┌───────────┐  socketpair   ┌──────────────┐
+                    │  vaultd   │──────────────▶│ vault-prompt │
+                    │  (core)   │               └──────────────┘
+                    └─────┬─────┘
+                          ▼
+                      store.db
+```
+
+| Component | Runs as | Holds keys | Persistent state | State |
+|---|---|---|---|---|
+| `vaultd` | user | yes | `store.db`, `service.key` | implemented |
+| `vaultctl` | user | no | none | implemented |
+| `vault-session` | user | no | none | planned |
+| `vault-prompt` | user | no | none | planned |
+
+Rules that keep system mode possible:
+
+1. The core reads no environment variables (other than the socket-activation
+   pair `LISTEN_FDS`/`LISTEN_PID`) and no user-writable file other than its own
+   data directory. Paths come from its command line, which in system mode is a
+   root-owned unit.
+2. The core never draws UI and never connects to a bus.
+3. The core treats everything a front end says about a caller as a claim. The
+   only caller evidence it accepts is a pidfd.
+4. Prompt text is composed by the core from its own data. Clients supply no
+   display strings.
+
+### Process hardening
+
+- The packaged binary carries `cap_ipc_lock+ep`. A binary with file
+  capabilities starts in secure-execution mode and non-dumpable, before its
+  first instruction runs. Checked on Linux 7.3 with `fs.suid_dumpable=2`: the
+  owning user cannot read such a process's `/proc/<pid>/environ`, `mem`, `fd`
+  or `exe`.
+- `--require-secure-exec` makes the core exit unless it was started that way.
+  Without it (development runs) the core falls back to
+  `prctl(PR_SET_DUMPABLE, 0)`, which leaves a window between exec and the call.
+- `RLIMIT_CORE=0`.
+- Keys live in `memfd_secret` memory, which is absent from the kernel's direct
+  map and unreachable through ptrace and `process_vm_readv`. Where the syscall
+  is unavailable the core falls back to locked, non-dumpable anonymous memory.
+- Secret-bearing buffers are zeroized on drop.
+
+## 4. Channels and caller identity
+
+### 4.1 Channels
+
+Every connection has a channel, fixed at `Hello`:
+
+| Channel | Meaning | Who the subject is | Trust |
+|---|---|---|---|
+| `direct` | The peer is the requester. | The socket peer (`SO_PEERPIDFD`). | Attribution. |
+| `relayed` | The peer forwards requests for others. | The process behind the pidfd attached to each request. | Attribution. |
+| `helper` | The peer is the setgid helper (system mode). | The helper's reported invoker. | Kernel-verified channel. |
+
+Policy can match on channel. In user mode `direct` and `relayed` are
+self-declared and equally weak. The field exists so rules keep their meaning
+in system mode.
+
+### 4.2 Subject record
+
+For every request that touches a secret the core builds a subject record from
+a pidfd. It never accepts a PID.
+
+1. Obtain the pidfd: `SO_PEERPIDFD` at accept (direct), or the descriptor
+   attached to the request (relayed).
+2. `PIDFD_GET_INFO` for pid and credentials. The pidfs inode number is the
+   process instance id.
+3. Open `/proc/<pid>` as a directory, then check the pidfd is still alive.
+   From here every read uses `openat` on that directory.
+4. Read `exe` (path, device, inode, owner, mode, SHA-256), `status`,
+   `cgroup`, the mount and user namespaces, and the parent chain.
+5. Classify.
+
+| Class | Condition | Matcher for grants |
+|---|---|---|
+| `package` | Executable and every parent directory are root-owned and not group- or world-writable, a package owns the file, and it is not a generic tool. | package name + path |
+| `system` | Root-owned chain, no owning package. | digest + path |
+| `sandboxed` | Runs inside a Flatpak instance. | engine + app id |
+| `user-binary` | Executable under a path the user can write. | digest + path |
+| `interpreter` | Interpreter, shell or generic secret/bus tool. | process instance |
+| `opaque` | Could not be inspected, is being traced, runs a deleted executable, or lives in a foreign mount or user namespace. | process instance |
+
+Notes:
+
+- `package` is what lets grants survive rolling updates: the match is package
+  name plus path, not digest.
+- The generic-tool list ships with the core (`python*`, `node`, `bash`,
+  `secret-tool`, `busctl`, `vaultctl`, ...). Anyone can drive these, so they
+  never earn an identity of their own.
+- Package ownership comes from pacman's local database, which is root-owned.
+- Everything except `sandboxed` and the `helper` channel is attribution: it
+  is used for display, trust-on-first-use and audit, and can be defeated by a
+  program that injects into or scripts the named executable.
+
+## 5. Core protocol
+
+### 5.1 Transport
+
+- `AF_UNIX`, `SOCK_STREAM`. User mode path:
+  `/run/user/<uid>/vaultd/core.sock` (directory 0700, socket 0600).
+- Frame: 4-byte little-endian length, then one CBOR map. Maximum 1 MiB.
+- At most one file descriptor per frame, sent with `SCM_RIGHTS` on the
+  `sendmsg` that carries the first byte of the frame.
+- Secrets are CBOR byte strings, never text.
+
+```
+request   { "id": u64, "method": text, "params": map }
+response  { "id": u64, "ok": map }  |  { "id": u64, "err": { "code": text, "msg": text } }
+event     { "event": text, "data": map }
+```
+
+The core never delays a response for user interaction. Anything interactive
+returns at once and completes through an event.
+
+### 5.2 Errors
+
+`locked`, `needs_consent`, `denied`, `not_found`, `exists`, `invalid`,
+`rate_limited`, `unsupported`, `internal`.
+
+### 5.3 Methods
+
+| Method | Purpose | Consent |
+|---|---|---|
+| `Hello` | Version and channel negotiation. | |
+| `Status` | Store and collection lock state. | |
+| `Init` | Create the store; returns the recovery code once. | |
+| `Unlock` | Load the master key from a password or recovery code. | |
+| `Lock` | Drop all keys. | |
+| `Authenticate` | Prove knowledge of the store password on this connection. | |
+| `SetPassword` | Replace the password keyslot. | fresh password |
+| `ListCollections`, `CreateCollection` | | |
+| `DeleteCollection`, `SetAlias` | | fresh password |
+| `Search` | Find items by attributes. | |
+| `ListItems`, `GetItem` | Item references and metadata. | |
+| `CreateItem` | Store a secret; the creator receives a grant. | |
+| `UpdateItem`, `DeleteItem` | | grant with the operation |
+| `RequestAccess` | Turn a consent into a grant. | per policy |
+| `GetSecret` | Release a secret. | grant or per policy |
+| `ListGrants`, `RevokeGrant` | | fresh password |
+| `GetPolicy`, `SetPolicy` | | fresh password |
+| `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
+
+"Fresh password" means a successful `Authenticate` on the same connection
+within the last 60 seconds.
+
+Planned for the front end and prompter: `Subscribe`, `StartConsent`,
+`CancelConsent`, and events (`RequestCompleted`, `ItemChanged`, `Alarm`, ...).
+
+### 5.4 Access states
+
+`Search`, `ListItems` and `GetItem` report one state per item, for the calling
+subject:
+
+| State | Meaning | Secret Service mapping |
+|---|---|---|
+| `granted` | A grant or allow rule covers it. | unlocked |
+| `ask` | A decision is needed. | locked; `Unlock` returns a prompt |
+| `denied` | A deny rule matches. | locked; the prompt completes as dismissed |
+| `locked` | The collection key is not loaded. | locked; `Unlock` returns a prompt |
+
+Items are never hidden. A client that sees no match assumes the secret does
+not exist and may overwrite it.
+
+### 5.5 Consent
+
+There are two consent levels, and no bare "click to allow":
+
+- `password`: the core verifies the bytes by unwrapping the password keyslot.
+  Failed attempts are rate limited.
+- `touch`: the core talks to a FIDO2 token itself and requires user
+  verification. (Planned.)
+
+A click can be produced by input injection on every current compositor, so it
+proves nothing and is not offered.
+
+Two ways to deliver a consent:
+
+- **Inline** (implemented): a client with a terminal calls `Authenticate` with
+  the password. For the next 60 seconds that connection satisfies
+  password-level consent. This is sound in user mode because knowing the
+  password already means being able to decrypt the database.
+- **Prompted** (planned): the core spawns `vault-prompt` with one end of a
+  socketpair and a description it composed itself. One prompt is shown at a
+  time; requests queue.
+
+## 6. Grants
+
+A grant says: this subject may perform these operations on this object.
+
+| Field | Values |
+|---|---|
+| subject | `package{name, path}`, `digest{sha256, path}`, `sandbox{engine, app_id}`, `instance(id)` |
+| object | `item(id)`, `collection(id)` |
+| ops | any of `read`, `write`, `delete` |
+| level | consent level that produced it |
+| lifetime | `once`, `process`, `session`, `persistent` |
+| origin | `creator`, `consent`, `admin` |
+
+Rules:
+
+1. **A grant never names a PID.** `process` and `once` are bound to the pidfs
+   instance id and die with the process.
+2. **Longest lifetime by class:**
+
+   | Class | Longest lifetime |
+   |---|---|
+   | `package`, `sandboxed` | `persistent` |
+   | `system`, `user-binary` | `persistent`, pinned to the digest |
+   | `interpreter` | `process` |
+   | `opaque` | `once` |
+
+3. **Creator owns.** The subject that creates an item receives a grant for it
+   with all three operations, at the longest lifetime its class allows. This
+   is what keeps prompts rare: a program reading back what it stored never
+   asks.
+4. `once` is consumed by the next `GetSecret` from that instance.
+5. `session` and shorter grants live in memory only and end when the store
+   locks. `persistent` grants are stored encrypted, one row each.
+6. Imported items have no creator. The importer assigns grants for schemas it
+   recognises (for example Chromium's storage key to the installed Chromium
+   package) under one password consent; anything else asks on first use.
+
+## 7. Policy
+
+Policy decides what happens when no grant matches. It is an ordered list of
+rules; the first match wins.
+
+Evaluation for an operation on an item:
+
+1. First matching rule with `action = "deny"` → `denied`.
+2. A matching grant → `granted`.
+3. First matching rule → its action.
+4. Built-in default: `ask` at `password` level, longest lifetime `once`.
+
+```toml
+# Default policy
+
+[[rule]]
+subject.class = ["package", "sandboxed", "system", "user-binary"]
+action = "ask"
+level = "password"
+max_lifetime = "persistent"
+
+[[rule]]
+subject.class = ["interpreter"]
+action = "ask"
+level = "password"
+max_lifetime = "process"
+notify = true
+
+[[rule]]
+subject.class = ["opaque"]
+action = "ask"
+level = "password"
+max_lifetime = "once"
+notify = true
+```
+
+Match keys: `subject.class`, `subject.package`, `subject.exe` (glob),
+`subject.app_id`, `object.collection`, `op`, `channel`. Actions: `allow`,
+`ask`, `deny`.
+
+Policy is stored inside the database as an authenticated blob and edited only
+through the core.
+
+### Metadata
+
+Each collection is `private` (the default) or `open`.
+
+- In a `private` collection a caller without a grant can still *find* an item
+  by presenting its exact attributes, and learns its id and access state. It
+  cannot read the label or the attributes, so it cannot enumerate which sites
+  and accounts are stored.
+- In an `open` collection labels and attributes are readable by every
+  same-user caller, as in today's keyrings.
+
+## 8. Storage
+
+One SQLite database in WAL mode at `<data-dir>/store.db`, mode 0600, and
+`<data-dir>/service.key`. Every sensitive column is encrypted by the core
+before it reaches SQLite.
+
+### 8.1 Key hierarchy
+
+```
+password ──Argon2id──▶ KEK ──unwrap──▶ MK                    (password keyslot)
+recovery code ──HKDF──▶ KEK ──unwrap──▶ MK                   (recovery keyslot)
+FIDO2 hmac-secret ──HKDF──▶ KEK ──unwrap──▶ MK or CK         (planned)
+
+MK ──HKDF "meta"────▶ metadata key     (labels, attributes)
+MK ──HKDF "sealed"──▶ sealed-blob key  (policy)
+MK ──HKDF "grants"──▶ grant key
+MK ──unwrap─────────▶ CK               (collections with login protection)
+CK ──HKDF "item" ‖ item id──▶ item key (one secret)
+
+SK ──HKDF "index"──▶ IK   (blind attribute index)
+SK ──HKDF "audit"──▶ AK   (audit chain)
+```
+
+- **MK** (master key): 32 random bytes, unwrapped at unlock.
+- **CK** (collection key): 32 random bytes per collection. A collection's
+  protection decides which keyslots can unwrap it: `login` (wrapped under MK)
+  or `gesture` (wrapped only under a hardware keyslot; planned).
+- **SK** (service key): 32 random bytes available before unlock, kept in
+  `service.key`. It protects no secrets. It lets the core match attributes
+  and write audit records while the store is locked.
+
+Primitives: XChaCha20-Poly1305 with random 24-byte nonces, HKDF-SHA256,
+HMAC-SHA256, Argon2id calibrated at setup to about half a second with a floor
+of 64 MiB. Every ciphertext binds the store id, a table tag, the row id and
+the row version as associated data, so rows cannot be swapped or replayed
+across rows.
+
+### 8.2 Schema
+
+```sql
+meta(key, value)                       -- format version, store id
+keyslots(id, target_kind, target_id, type, params, wrapped, label, created)
+collections(id, version, protection, metadata, meta_ct)
+aliases(name, collection_id)
+items(id, collection_id, version, meta_ct, secret_ct)
+attr_tags(item_id, tag)                -- first 16 bytes of HMAC(IK, name ‖ 0 ‖ value)
+grants(id, version, ct, last_used, uses)
+sealed(name, generation, ct)           -- 'policy'
+audit(seq, ts, record, mac)            -- mac = HMAC(AK, previous mac ‖ seq ‖ ts ‖ record)
+```
+
+### 8.3 Store states
+
+| State | Keys loaded | Search | Read secret |
+|---|---|---|---|
+| Uninitialised | none | | |
+| Locked | SK | matches by blind index, all reported `locked` | no |
+| Unlocked | SK, MK, login CKs | by blind index, with access state | subject to grants and policy |
+
+### 8.4 Known limits
+
+- **Rollback.** In user mode a same-user process can replace the database
+  with an older copy, undoing a revocation. System mode fixes this by file
+  ownership.
+- **Deletion.** A same-user process can delete rows or the file. This is
+  denial of service, not disclosure.
+- **Blind index.** Someone holding the database and `service.key` can test
+  guesses of attribute values offline. They learn nothing about labels or
+  secrets.
+
+## 9. Audit
+
+Every decision produces a record: time, event, subject (class, package,
+executable, digest, instance, parent chain), object ids, operation, outcome,
+consent level, grant id and channel. Records never contain labels or secrets.
+
+- Records form an HMAC chain under AK, so edits and gaps are detectable.
+  Because AK comes from SK, the log can be written while the store is locked.
+- Each record is also sent to the journal. Journal files are not writable by
+  the user, so truncating the database log does not erase the copy.
+
+Planned: alarms for decoy items and for sweeps (many distinct secrets read by
+one subject in a short time), and desktop notifications.
+
+## 10. Secret Service front end (planned)
+
+`vault-session` implements `org.freedesktop.Secret.Service`, `.Collection`,
+`.Item`, `.Session` and `.Prompt`, with both the `plain` and
+`dh-ietf1024-sha256-aes128-cbc-pkcs7` session algorithms. For every incoming
+call it asks the bus for the sender's `ProcessFD` and attaches it to the core
+request.
+
+| D-Bus call | Core call | Notes |
+|---|---|---|
+| `Service.SearchItems` | `Search` | `granted` → unlocked; everything else → locked |
+| `Item.GetSecret` | `GetSecret` | `needs_consent`, `locked` → `IsLocked`, at once |
+| `Service.Unlock` | `RequestAccess` or `Unlock` | returns a Prompt if a request is pending |
+| `Prompt.Prompt` | `StartConsent` | |
+| `Collection.CreateItem` | `CreateItem` | the creator grant makes it readable at once |
+| `Item.Locked` | access state | answered per caller |
+
+Hard requirements, from reading client source:
+
+1. **Reply to every method call immediately.** Chromium gives up on any call
+   after 3 seconds. Only the wait for `Prompt.Completed` is unbounded.
+2. **The `locked` array contains true matches only.** libsecret unlocks the
+   first entry and reads it.
+3. **Never hide an item.**
+4. **Keep attributes byte-identical on import.** Chromium finds its storage
+   key by schema and attributes.
+
+The session bus is reachable by the attacker, so everything arriving on this
+path is attribution-grade in both modes. Secrets that need more belong in a
+gesture-protected collection or behind a broker endpoint.
+
+## 11. Unlock and enrolment
+
+- `vaultctl init` creates the store, a password keyslot and a recovery
+  keyslot. The recovery code is shown once.
+- Planned: a PAM module that hands the login password to the core; FIDO2
+  keyslots using `hmac-secret` with user verification; import from the
+  running Secret Service provider.
+
+## 12. System mode (planned)
+
+| Aspect | User mode | System mode |
+|---|---|---|
+| Core runs as | the user | dedicated system user, socket-activated |
+| Socket | `/run/user/<uid>/vaultd/core.sock` | `/run/vaultd/core.sock` |
+| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/` |
+| Service key, FIDO2 parameters | user-readable | readable only by the core |
+| Native clients | `direct` channel | `helper` channel through a setgid binary |
+| Prompter | spawned by the core | spawned by the front end; the core verifies password and touch itself |
+
+Removed by system mode: copying the database, forging or rolling back grants,
+truncating the log, replacing the core's binary or unit, tracing the core, and
+racing a FIDO2 touch.
+
+Remaining: bus-name takeover of the front end, a look-alike password prompt,
+misuse through programs that hold grants.
+
+## 13. Roadmap
+
+| Stage | Contents |
+|---|---|
+| Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` |
+| Desktop integration | `vault-session`, `vault-prompt`, import, PAM unlock |
+| Brokers | SSH agent served by the core, git and cloud credential helpers |
+| Hardware | FIDO2 keyslots, gesture collections, alarms, notifications |
+| System mode | dedicated UID, setgid helper |
+
+## 14. Decisions
+
+Questions that were open while designing, and how they were settled.
+
+**Search while locked.** Kept, through the blind index. The alternative, a
+locked store that reports no matches, makes clients overwrite credentials.
+The index leaks only equality of guessed attribute values, and only to
+someone who has both the database and the service key.
+
+**Metadata visibility.** Private by default (section 7). Lookup by exact
+attributes still works for everyone, which is all Secret Service clients need
+before they hold a grant; enumeration of labels and attributes does not.
+
+**No click-level consent.** A click proves nothing against input injection.
+With the creator rule and package-matched grants, prompts are rare enough
+that asking for the password, or a touch once a token is enrolled, is
+tolerable.
+
+**Per-caller lock state on D-Bus.** `Locked` is computed per sender. Changes
+are signalled to that sender only and never broadcast.
+
+**No grants for scripts.** An interpreter loads code from user-writable
+places without any help from the attacker (user site-packages, `NODE_PATH`,
+shell startup files), so "this interpreter running this script" is not an
+identity. Interpreters are capped at `process` lifetime. Scripts that need
+secrets unattended should go through a broker helper.
+
+**Framing.** Length-prefixed CBOR, not Varlink or JSON, so secrets travel as
+byte strings and never pass through string types that are hard to zeroize.
+
+**Hardening checks.** Both assumptions were tested on the development
+machine (Linux 7.3, `fs.suid_dumpable=2`, `ptrace_scope=1`): a
+file-capability binary is shielded from its own user as described in section
+3, and `memfd_secret` is enabled.
