@@ -1,0 +1,195 @@
+#!/bin/bash
+# Turns system mode on for a user on this machine, tries what has to hold
+# while it is on, and turns it off again.
+#
+#     tests/system-mode.sh OWNER STRANGER
+#
+# For root, on a machine that can be thrown away afterwards: vaultd has to
+# be installed (dist/install.sh), OWNER loses any store they have, and
+# their password for it is set to a word that is written down below. CI
+# runs this; nothing else should without reading it first.
+set -u
+
+[ "$(id -u)" -eq 0 ] && [ $# -eq 2 ] || {
+    sed -n '2,10s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+}
+
+owner=$1
+stranger=$2
+uid=$(id -u "$owner") || exit 2
+home=$(getent passwd "$owner" | cut -d: -f6)
+own=$home/.local/share/vaultd
+kept=/var/lib/vaultd/$uid
+socket=/run/vaultd/$uid.sock
+by_hand=$home/vaultd-by-hand.sock
+failed=0
+
+as() {
+    local who=$1
+    shift
+    setpriv --reuid "$who" --regid "$(id -g "$who")" --init-groups -- \
+        env HOME="$(getent passwd "$who" | cut -d: -f6)" "$@"
+}
+
+# vaultctl as the owner, with the store's password on its input.
+with_password() {
+    echo pw | as "$owner" vaultctl --password-fd 0 "$@"
+}
+
+say() {
+    printf '\n== %s\n' "$*"
+}
+
+# check WHAT COMMAND...: the command has to succeed.
+check() {
+    local what=$1
+    shift
+    if "$@" > /dev/null 2>&1; then
+        echo "ok    $what"
+    else
+        echo "FAIL  $what"
+        failed=$((failed + 1))
+    fi
+}
+
+# refused WHAT COMMAND...: the command has to fail.
+refused() {
+    local what=$1
+    shift
+    if "$@" > /dev/null 2>&1; then
+        echo "FAIL  $what"
+        failed=$((failed + 1))
+    else
+        echo "ok    $what"
+    fi
+}
+
+# has WHAT TEXT COMMAND...: the command's output has to contain the text.
+has() {
+    local what=$1 text=$2 out
+    shift 2
+    out=$("$@" 2>&1)
+    if printf '%s\n' "$out" | grep -qF -- "$text"; then
+        echo "ok    $what"
+    else
+        echo "FAIL  $what: no \"$text\" in:"
+        printf '%s\n' "$out" | sed 's/^/        /'
+        failed=$((failed + 1))
+    fi
+}
+
+# The owner's own core, started by hand: user mode without a session.
+own_core() {
+    as "$owner" vaultd --socket "$by_hand" --no-prompter 2> /dev/null &
+    for _ in $(seq 50); do
+        [ -S "$by_hand" ] && return
+        sleep 0.1
+    done
+    echo "FAIL  the owner's own core did not start"
+    failed=$((failed + 1))
+}
+
+stop_own_core() {
+    pkill -u "$owner" -x vaultd
+    for _ in $(seq 50); do
+        pgrep -u "$owner" -x vaultd > /dev/null || break
+        sleep 0.1
+    done
+    rm -f "$by_hand"
+}
+
+say "$owner keeps a store of their own"
+vaultd-system off "$owner" > /dev/null 2>&1
+stop_own_core
+as "$owner" rm -rf "$own"
+own_core
+check "a store is made" with_password --socket "$by_hand" init
+has "it is the owner's own core" "mode:        user" as "$owner" vaultctl --socket "$by_hand" status
+printf 's3cret' | as "$owner" vaultctl --socket "$by_hand" item add --label moved -a app=system-mode > /dev/null
+has "an item is in it" "items:       1" as "$owner" vaultctl --socket "$by_hand" status
+stop_own_core
+
+say "vaultd-system on $owner"
+check "it is turned on" vaultd-system on "$owner"
+has "the store is the core's user's alone" "700 vaultd vaultd" stat -c '%a %U %G' "$kept"
+check "it holds the store" test -f "$kept/store.db"
+refused "nothing is left in the owner's home" test -e "$own"
+has "the socket is the owner's to use" "600 $owner" stat -c '%a %U' "$socket"
+has "and root's to make" "755 root" stat -c '%a %U' /run/vaultd
+has "root is told who is kept" "kept by the system" vaultd-system status "$owner"
+
+say "$owner uses it as before"
+has "clients find the system's core by themselves" "mode:        system" as "$owner" vaultctl status
+has "the store came over locked" "state:       locked" as "$owner" vaultctl status
+check "the owner's password opens it" with_password unlock
+has "what was in it is still there" "s3cret" with_password item get -a app=system-mode
+
+say "the core"
+core=$(systemctl show -p MainPID --value "vaultd@$uid.service")
+has "it runs as a user of its own" "$(id -u vaultd) $(id -u vaultd) $(id -u vaultd) $(id -u vaultd)" \
+    sh -c "grep '^Uid:' /proc/$core/status | tr '\t' ' '"
+for set in CapInh CapPrm CapEff CapAmb; do
+    has "it holds no capability ($set)" "0000000000000000" grep "^$set:" "/proc/$core/status"
+done
+has "it can gain none" "1" grep '^NoNewPrivs:' "/proc/$core/status"
+readers=0
+for task in /proc/"$core"/task/*; do
+    fsuid=$(awk '/^Uid:/ { print $5 }' "$task/status")
+    case "$(cat "$task/comm"):$fsuid" in
+        "reader:$uid") readers=$((readers + 1)) ;;
+        "reader:"*) readers=-100 ;;
+        *":$(id -u vaultd)") ;;
+        *) readers=-100 ;;
+    esac
+done
+check "only its reading threads see files as the owner does" test "$readers" -eq 4
+
+say "what $owner cannot do"
+refused "read the store" as "$owner" cat "$kept/store.db"
+refused "list the store" as "$owner" ls "$kept"
+refused "see the core's files in /proc" as "$owner" readlink "/proc/$core/exe"
+refused "open the core's memory" as "$owner" sh -c ": < /proc/$core/mem"
+refused "signal the core" as "$owner" kill -0 "$core"
+refused "put a socket where clients look" as "$owner" sh -c ": > /run/vaultd/x"
+systemctl stop "vaultd@$uid.socket" "vaultd@$uid.service"
+has "clients look nowhere else while the core is stopped" "$socket" as "$owner" vaultctl status
+systemctl start "vaultd@$uid.socket"
+
+say "$stranger is not answered"
+refused "another user gets no word out of it" as "$stranger" vaultctl --socket "$socket" status
+
+say "doctor, as $owner"
+report=$(as "$owner" vaultctl doctor 2>&1)
+printf '%s\n' "$report" | sed 's/^/    /'
+for line in \
+    "the system keeps the store" \
+    "the store's files are out of your programs' reach" \
+    "the core is closed to your programs" \
+    "vaultd@$uid.socket is enabled"; do
+    has "doctor: $line" "$line" printf '%s\n' "$report"
+done
+core_faults() {
+    printf '%s\n' "$report" | grep -E '^problem .*(core|store)'
+}
+refused "doctor finds no fault with the core" core_faults
+
+say "vaultd-system off $owner"
+check "it is turned off" vaultd-system off "$owner"
+refused "the system keeps nothing of theirs" test -e "$kept"
+refused "and listens for nobody" test -e "$socket"
+has "the store is the owner's again" "700 $owner" stat -c '%a %U' "$own"
+has "root is told so" "keeps their own store" vaultd-system status "$owner"
+own_core
+has "what was in it is still there" "s3cret" \
+    with_password --socket "$by_hand" item get -a app=system-mode
+stop_own_core
+
+echo
+if [ "$failed" -eq 0 ]; then
+    echo "system mode: everything held"
+else
+    echo "system mode: $failed did not hold"
+    journalctl -u "vaultd@$uid.service" --no-pager -o cat | tail -n 30
+    exit 1
+fi

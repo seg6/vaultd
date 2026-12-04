@@ -44,6 +44,39 @@ jobs:
       - name: Test
         run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 cargo test --workspace --locked'
 
+  # System mode takes root, a service manager and users to keep apart,
+  # none of which the container above has. The runner's message bus is
+  # too old for the front end, so this is the core, its units and the
+  # command that turns the mode on and off.
+  system:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install what the build uses
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpam0g-dev libxkbcommon-dev pkgconf libcap2-bin
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build
+        run: cargo build --release --locked
+      # Three users and a core that is none of the other two: the test
+      # is told how it gets to be root here, and not to pass unrun.
+      - name: The core as a user of its own
+        run: VAULTD_SYSTEM_TESTS=sudo VAULTD_REQUIRE_SYSTEM=1 cargo test --locked -p vaultd --test system
+      - name: Install
+        run: |
+          sudo PAMDIR=/usr/lib/x86_64-linux-gnu/security dist/install.sh
+          sudo setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
+          sudo systemd-sysusers vaultd.conf
+          sudo systemctl daemon-reload
+      - name: System mode on, tried, and off again
+        run: |
+          sudo useradd --create-home alice
+          sudo useradd --create-home bob
+          sudo tests/system-mode.sh alice bob
+
   dependencies:
     runs-on: ubuntu-24.04
     steps:
