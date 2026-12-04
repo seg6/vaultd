@@ -171,8 +171,8 @@ PKGBUILD, `dist/fedora` a spec file and `dist/debian` the Debian packaging
 (link it to `debian` in the source directory and run `dpkg-buildpackage`).
 They are built on the distribution they are for.
 
-By hand, with Rust 1.97 or newer and the PAM headers installed (Ubuntu
-26.04 has it as `cargo-1.97`; Debian 13 needs rustup):
+By hand, with Rust 1.97 or newer and the headers of PAM and libxkbcommon
+installed (Ubuntu 26.04 has Rust as `cargo-1.97`; Debian 13 needs rustup):
 
 ```sh
 cargo build --release
@@ -286,7 +286,7 @@ versions refuse each other with the first message instead of guessing.
 | `crates/vaultd-proto` | wire types, framing and a blocking client |
 | `crates/vaultd` | the core daemon |
 | `crates/vaultctl` | command line client |
-| `crates/vault-prompt` | the window that asks for consent |
+| `crates/vault-prompt` | the prompt that asks for consent |
 | `crates/vault-session` | the Secret Service front end and the portal backend |
 | `crates/pam-vaultd` | the PAM module that opens the store at login |
 | `dist/install.sh` | installs a release build and the files below |

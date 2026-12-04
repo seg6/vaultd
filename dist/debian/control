@@ -5,7 +5,7 @@ Maintainer: seg6 <hi@seg6.space>
 # cargo and rustc are not named here: the build takes Rust 1.97 or newer
 # from the PATH. Debian 13's own is older, so there it comes from rustup;
 # Ubuntu 26.04 has it as cargo-1.97, in /usr/lib/rust-1.97/bin.
-Build-Depends: debhelper-compat (= 13), libpam0g-dev
+Build-Depends: debhelper-compat (= 13), libpam0g-dev, libxkbcommon-dev, pkgconf
 Standards-Version: 4.7.2
 Homepage: https://github.com/seg6/vaultd
 Rules-Requires-Root: no
