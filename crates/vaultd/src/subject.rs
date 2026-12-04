@@ -465,7 +465,12 @@ impl Inspector {
             subject.flags.push("exe-deleted");
         }
 
-        subject.sandbox = flatpak_app_id(dir).map(|id| ("flatpak".to_owned(), id));
+        subject.sandbox = flatpak_app_id(dir)
+            .map(|id| ("flatpak".to_owned(), id))
+            .or_else(|| {
+                let snap = snap_of_unit(subject.unit.as_deref()?)?;
+                snap_installed(snap, &SNAP_DIRS).then(|| ("snap".to_owned(), snap.to_owned()))
+            });
 
         // A process in its own user namespace holds the capabilities needed
         // to repoint its exe link, so the link proves nothing there.
@@ -602,6 +607,96 @@ fn flatpak_app_id(dir: BorrowedFd<'_>) -> Option<String> {
         .find_map(|line| line.strip_prefix("name="))
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
+}
+
+/// Where snapd mounts the snaps it has installed, one directory each.
+const SNAP_DIRS: [&str; 2] = ["/snap", "/var/lib/snapd/snap"];
+
+/// The snap a process belongs to, from the name of its control group.
+///
+/// snapd starts every app, service and hook of a snap in a unit named after
+/// it and tells them apart the same way:
+///
+/// ```text
+/// snap.<snap>.<app>.service
+/// snap.<snap>.<app>-<uuid>.scope
+/// snap.<snap>.hook.<hook>-<uuid>.scope
+/// ```
+///
+/// and, from older versions, `snap.<snap>.<app>.<uuid>.scope`. `<snap>` may
+/// carry an instance key, as in `firefox_work`.
+///
+/// Any program can ask the user's service manager for a scope with such a
+/// name, so like a Flatpak id this is attribution and no more.
+fn snap_of_unit(unit: &str) -> Option<&str> {
+    let (rest, scope) = match unit.strip_prefix("snap.")? {
+        rest if rest.ends_with(".service") => (rest.strip_suffix(".service")?, false),
+        rest => (rest.strip_suffix(".scope")?, true),
+    };
+    let mut parts: Vec<&str> = rest.split('.').collect();
+    if scope {
+        let last = parts.pop()?;
+        match last
+            .len()
+            .checked_sub(37)
+            .and_then(|at| last.split_at_checked(at))
+        {
+            Some((name, uuid)) if uuid.starts_with('-') && is_uuid(&uuid[1..]) => parts.push(name),
+            _ if is_uuid(last) => {}
+            _ => parts.push(last),
+        }
+    }
+    let word = |word: &str, upper: bool| {
+        !word.is_empty()
+            && !word.starts_with('-')
+            && !word.ends_with('-')
+            && !word.contains("--")
+            && word.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || byte == b'-'
+                    || (upper && byte.is_ascii_uppercase())
+            })
+    };
+    let named = match parts[..] {
+        [_, app] => word(app, true),
+        [_, "hook", hook] => word(hook, false) && hook.as_bytes()[0].is_ascii_lowercase(),
+        _ => false,
+    };
+    let snap = *parts.first()?;
+    let (name, key) = match snap.split_once('_') {
+        Some((name, key)) => (name, Some(key)),
+        None => (snap, None),
+    };
+    let valid = named
+        && (2..=40).contains(&name.len())
+        && word(name, false)
+        && name.bytes().any(|byte| byte.is_ascii_lowercase())
+        && key.is_none_or(|key| {
+            (1..=10).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        });
+    valid.then_some(snap)
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+/// Whether snapd has a snap of this name installed: it has a directory of
+/// its own, in a place only root writes to. A system without snapd has no
+/// snaps to be taken for.
+fn snap_installed(snap: &str, dirs: &[&str]) -> bool {
+    dirs.iter().any(|dir| {
+        let path = Path::new(dir).join(snap);
+        path.is_dir() && root_owned_chain(&path)
+    })
 }
 
 /// Executables of the parent chain, nearest first. Looked up by PID, so it
@@ -745,6 +840,63 @@ mod tests {
             status_field("Name:\tx\nUid:\t1000\t1001\t1002\t1003\n", "Uid"),
             Some(1000)
         );
+    }
+
+    #[test]
+    fn a_snap_is_known_by_the_unit_snapd_runs_it_in() {
+        let uuid = "c4b2b3f1-52f0-4f5e-9d3a-0a1b2c3d4e5f";
+        for (unit, snap) in [
+            (
+                format!("snap.firefox.firefox-{uuid}.scope"),
+                Some("firefox"),
+            ),
+            (
+                format!("snap.firefox.firefox.{uuid}.scope"),
+                Some("firefox"),
+            ),
+            (format!("snap.code.url-handler-{uuid}.scope"), Some("code")),
+            (
+                format!("snap.firefox_work.firefox-{uuid}.scope"),
+                Some("firefox_work"),
+            ),
+            (format!("snap.lxd.hook.configure-{uuid}.scope"), Some("lxd")),
+            ("snap.lxd.daemon.service".to_owned(), Some("lxd")),
+            ("snap.go-1-22.Go.service".to_owned(), Some("go-1-22")),
+            // Not snapd's units, or not names snapd gives.
+            ("firefox.service".to_owned(), None),
+            ("app-firefox-1234.scope".to_owned(), None),
+            ("snap.firefox.firefox.slice".to_owned(), None),
+            ("snap.firefox.scope".to_owned(), None),
+            ("snap..firefox.service".to_owned(), None),
+            ("snap.Firefox.firefox.service".to_owned(), None),
+            ("snap.f.firefox.service".to_owned(), None),
+            ("snap.123.firefox.service".to_owned(), None),
+            ("snap.fire--fox.firefox.service".to_owned(), None),
+            ("snap.-firefox.firefox.service".to_owned(), None),
+            ("snap.firefox_.firefox.service".to_owned(), None),
+            ("snap.firefox_averylongkey.firefox.service".to_owned(), None),
+            ("snap.firefox.fire_fox.service".to_owned(), None),
+            ("snap.firefox.a.b.c.service".to_owned(), None),
+            ("snap.firefox.hook.Configure.service".to_owned(), None),
+            (format!("snap.firefox/../x.firefox-{uuid}.scope"), None),
+            (format!("snap.firefox.-{uuid}.scope"), None),
+        ] {
+            assert_eq!(snap_of_unit(&unit), snap, "{unit}");
+        }
+
+        // A snap is one only where snapd has it installed, which is a
+        // directory in a place that belongs to root.
+        assert!(snap_installed("bin", &["/nonexistent", "/usr"]));
+        assert!(!snap_installed("firefox", &["/nonexistent", "/usr"]));
+        let mine = std::env::temp_dir().join(format!("vaultd-snaps-{}", std::process::id()));
+        std::fs::create_dir_all(mine.join("firefox")).unwrap();
+        assert!(!snap_installed("firefox", &[mine.to_str().unwrap()]));
+        std::fs::remove_dir_all(&mine).unwrap();
+
+        // Nothing here runs in such a unit, so nothing here is a snap.
+        let pidfd = pidfd_open(std::process::id()).unwrap();
+        let me = Inspector::default().inspect(pidfd.as_fd());
+        assert_eq!(me.sandbox, None);
     }
 
     #[test]

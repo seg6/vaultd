@@ -20,6 +20,9 @@ const DATA_DIRS: [&str; 3] = [
     "/var/lib/flatpak/exports/share",
 ];
 
+/// Where snapd writes the desktop entries of the snaps it installed.
+const SNAP_ENTRIES: &str = "/var/lib/snapd/desktop/applications";
+
 /// Icon sizes in order of preference. The icon is drawn at 64 points, so 128
 /// pixels is exact on a display scaled by two and scales down well by one.
 const SIZES: [&str; 8] = [
@@ -46,8 +49,9 @@ struct Entry {
 pub fn lookup(subject: &PromptSubject) -> App {
     let entry = match subject.class {
         Class::Package => find_for_package(subject),
-        // A sandboxed application's id is its desktop entry's name.
-        Class::Sandboxed => named(&subject.name),
+        // A Flatpak application's id is its desktop entry's name. A snap's
+        // entries are named after the snap and each of its apps.
+        Class::Sandboxed => named(&subject.name).or_else(|| of_snap(SNAP_ENTRIES, &subject.name)),
         _ => None,
     };
     let Some(entry) = entry else {
@@ -108,6 +112,28 @@ fn named(id: &str) -> Option<Entry> {
                 .join(format!("{id}.desktop")),
         )
     })
+}
+
+/// The entry of a snap: `<snap>_<app>.desktop`, the app named like the
+/// snap first, as that is its main one.
+fn of_snap(dir: &str, snap: &str) -> Option<Entry> {
+    if snap.is_empty() || snap.contains('/') || snap.starts_with('.') {
+        return None;
+    }
+    let dir = Path::new(dir);
+    if let Some(entry) = parse(&dir.join(format!("{snap}_{snap}.desktop"))) {
+        return Some(entry);
+    }
+    let prefix = format!("{snap}_");
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .take(MAX_ENTRIES)
+        .filter_map(|file| file.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(".desktop"))
+        .collect();
+    names.sort_unstable();
+    names.iter().find_map(|name| parse(&dir.join(name)))
 }
 
 fn parse(path: &Path) -> Option<Entry> {
@@ -243,6 +269,22 @@ mod tests {
         assert!(icon_path("apps/chromium").is_none());
         assert!(icon_path("/usr/share/pixmaps/thing.svg").is_none());
         assert!(icon_path("").is_none());
+    }
+
+    #[test]
+    fn a_snaps_entry_is_read_only_where_snapd_wrote_it() {
+        // Written by this user and not by root: not an entry of a snap.
+        let dir = std::env::temp_dir().join(format!("vault-prompt-snap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["firefox_firefox.desktop", "firefox_other.desktop"] {
+            fs::write(dir.join(name), "[Desktop Entry]\nName=Firefox\n").unwrap();
+        }
+        let dir_name = dir.to_str().unwrap();
+        assert!(of_snap(dir_name, "firefox").is_none());
+        assert!(of_snap(dir_name, "../firefox").is_none());
+        assert!(of_snap(dir_name, "").is_none());
+        assert!(of_snap("/nonexistent", "firefox").is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
