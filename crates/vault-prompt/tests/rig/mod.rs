@@ -65,10 +65,36 @@ impl Prompt {
     /// core printed: `accepted`, `cancelled` or `closed`.
     pub fn outcome(mut self) -> String {
         wait_for("the prompt to end", || !self.running());
+        self.said()
+    }
+
+    /// What the prompt wrote to standard error, once it has ended.
+    fn said(&mut self) -> String {
         let mut said = String::new();
         let mut stderr = self.0.stderr.take().expect("stderr");
         stderr.read_to_string(&mut said).expect("read stderr");
         said
+    }
+
+    /// Waits for the prompt to be on screen. A prompt that never gets
+    /// there is ended, and what it had to say about it goes with the
+    /// failure: on a machine nobody sits at, that is all there is to go by.
+    fn shown(mut self, what: &str, mut there: impl FnMut() -> bool) -> Prompt {
+        let deadline = Instant::now() + PATIENCE;
+        while !there() {
+            if Instant::now() >= deadline {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+                panic!(
+                    "timed out waiting for {what}; the prompt said:\n{}",
+                    self.said()
+                );
+            }
+            sleep(Duration::from_millis(50));
+        }
+        // Shown is not yet drawn and listening.
+        sleep(Duration::from_millis(300));
+        self
     }
 }
 
@@ -226,11 +252,8 @@ impl Sway {
     /// Starts a prompt that is an overlay and waits until it is shown.
     pub fn overlay(&self, args: &[&str]) -> Prompt {
         let before = self.overlays().len();
-        let prompt = self.prompt(args);
-        wait_for("an overlay", || self.overlays().len() > before);
-        // Shown is not yet drawn and listening.
-        sleep(Duration::from_millis(300));
-        prompt
+        self.prompt(args)
+            .shown("an overlay", || self.overlays().len() > before)
     }
 
     /// Starts a prompt that is a window and waits until it has the focus.
@@ -238,10 +261,8 @@ impl Sway {
         let before = self.windows().0;
         let mut with_window = vec!["--window"];
         with_window.extend(args);
-        let prompt = self.prompt(&with_window);
-        wait_for("a window", || self.windows().0 > before);
-        sleep(Duration::from_millis(300));
-        prompt
+        self.prompt(&with_window)
+            .shown("a window", || self.windows().0 > before)
     }
 
     pub fn wtype(&self, args: &[&str]) {

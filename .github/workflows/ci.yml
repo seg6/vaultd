@@ -21,7 +21,8 @@ jobs:
             ca-certificates curl git gcc libc6-dev libpam0g-dev \
             libxkbcommon-dev pkgconf \
             dbus-daemon libsecret-tools python3-keyring \
-            sway wtype wl-clipboard libegl1 libgl1-mesa-dri
+            sway wtype wl-clipboard \
+            libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1
       - uses: actions/checkout@v4
       # The tests tell programs apart by who owns their files, and expect
       # not to be root.
