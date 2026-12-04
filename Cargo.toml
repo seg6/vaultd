@@ -30,6 +30,7 @@ zeroize = "1.8"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
 
 # The KDF and ciphers are unusably slow without optimisation.
 [profile.dev.package."*"]

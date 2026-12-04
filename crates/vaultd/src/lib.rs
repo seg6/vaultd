@@ -9,5 +9,6 @@ pub mod grants;
 pub mod pkgdb;
 pub mod policy;
 pub mod secmem;
+pub mod server;
 pub mod subject;
 pub mod vault;

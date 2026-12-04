@@ -1,1 +1,231 @@
-fn main() {}
+//! The vaultd daemon.
+
+use std::ffi::CStr;
+use std::fs;
+use std::io;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use vaultd::core::{Config, Core};
+use vaultd::{secmem, server};
+
+const USAGE: &str = "\
+usage: vaultd [options]
+
+  --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock)
+  --data-dir DIR           keep the store here (default: ~/.local/share/vaultd)
+  --require-secure-exec    exit unless started in secure-execution mode
+  -h, --help               show this text
+  -V, --version            show the version
+";
+
+struct Options {
+    socket: PathBuf,
+    data_dir: Option<PathBuf>,
+    require_secure_exec: bool,
+}
+
+fn parse_args() -> Result<Option<Options>, String> {
+    let mut options = Options {
+        socket: vaultd_proto::default_socket_path(),
+        data_dir: None,
+        require_secure_exec: false,
+    };
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.to_str() {
+            Some("--socket") => options.socket = value("--socket")?,
+            Some("--data-dir") => options.data_dir = Some(value("--data-dir")?),
+            Some("--require-secure-exec") => options.require_secure_exec = true,
+            Some("-h" | "--help") => {
+                print!("{USAGE}");
+                return Ok(None);
+            }
+            Some("-V" | "--version") => {
+                println!("vaultd {}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
+        }
+    }
+    Ok(Some(options))
+}
+
+/// Shuts the usual same-user windows into the process. Returns whether the
+/// process was started in secure-execution mode, where the kernel made it
+/// non-dumpable before its first instruction ran.
+fn harden() -> bool {
+    // SAFETY: plain process-wide settings without pointer arguments beyond
+    // the rlimit structs, which live on this stack.
+    unsafe {
+        libc::umask(0o077);
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+
+        // One descriptor per connection and per process holding a grant.
+        let mut files = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
+            files.rlim_cur = files.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &files);
+        }
+        libc::getauxval(libc::AT_SECURE) != 0
+    }
+}
+
+/// The home directory from the user database. The environment is not
+/// consulted: in secure-execution mode it is not to be trusted, and the
+/// answer should not depend on how the core was started.
+fn home_dir() -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: passwd is plain data, filled in by getpwuid_r.
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer refers to live storage of the stated size.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut passwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() || passwd.pw_dir.is_null() {
+        return Err(io::Error::other(
+            "no home directory in the user database; pass --data-dir",
+        ));
+    }
+    // SAFETY: pw_dir points at a NUL-terminated string inside `buf`.
+    let dir = unsafe { CStr::from_ptr(passwd.pw_dir) };
+    Ok(PathBuf::from(dir.to_string_lossy().into_owned()))
+}
+
+/// The socket systemd passed in, if this process was socket-activated.
+fn inherited_listener() -> Option<UnixListener> {
+    let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
+    let count: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    if pid != std::process::id() || count != 1 {
+        return None;
+    }
+    // SAFETY: by the socket-activation protocol descriptor 3 is ours.
+    unsafe {
+        libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
+        Some(UnixListener::from_raw_fd(3))
+    }
+}
+
+fn bind(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another vaultd is already listening there",
+            ));
+        }
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn run(options: Options, secure_exec: bool) -> Result<(), String> {
+    if options.require_secure_exec && !secure_exec {
+        return Err(
+            "not started in secure-execution mode; the binary needs a file capability \
+             (setcap cap_ipc_lock+ep)"
+                .into(),
+        );
+    }
+    let data_dir = match options.data_dir {
+        Some(dir) => dir,
+        None => home_dir()
+            .map_err(|err| err.to_string())?
+            .join(".local/share/vaultd"),
+    };
+    let core = Core::open(
+        &data_dir,
+        Config {
+            kdf: None,
+            journal: true,
+        },
+    )
+    .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;
+
+    let (listener, origin) = match inherited_listener() {
+        Some(listener) => (
+            listener,
+            "the socket passed by the service manager".to_owned(),
+        ),
+        None => (
+            bind(&options.socket)
+                .map_err(|err| format!("cannot listen on {}: {err}", options.socket.display()))?,
+            options.socket.display().to_string(),
+        ),
+    };
+
+    eprintln!(
+        "vaultd: listening on {origin}; store {:?} in {}",
+        core.store_state(),
+        data_dir.display()
+    );
+    if !secure_exec {
+        eprintln!(
+            "vaultd: not in secure-execution mode; same-user debuggers had a window at startup"
+        );
+    }
+    if !secmem::is_secret_memory() {
+        eprintln!("vaultd: memfd_secret is unavailable; keys are in locked anonymous memory");
+    }
+
+    server::serve(listener, Arc::new(core)).map_err(|err| format!("accept failed: {err}"))
+}
+
+fn main() -> ExitCode {
+    let secure_exec = harden();
+    // A thread that dies holding the state lock must not leave a half-working
+    // core behind.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        std::process::abort();
+    }));
+
+    let options = match parse_args() {
+        Ok(Some(options)) => options,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("vaultd: {err}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(options, secure_exec) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("vaultd: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

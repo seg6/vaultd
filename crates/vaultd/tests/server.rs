@@ -1,0 +1,719 @@
+//! Drives a core over its socket, the way a client would.
+//!
+//! The server runs inside the test process, so the calling subject is the
+//! test binary itself: a user binary, known by its digest.
+
+use std::collections::BTreeMap;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+
+use vaultd::core::{Config, Core};
+use vaultd::crypto::KdfParams;
+use vaultd::server;
+use vaultd::subject::pidfd_open;
+use vaultd_proto::*;
+
+struct Daemon {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    fn start(name: &str) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("vaultd-it-{name}-{}", Id::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let core = Core::open(
+            &dir.join("data"),
+            Config {
+                kdf: Some(KdfParams::TESTING),
+                journal: false,
+            },
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || server::serve(listener, Arc::new(core)));
+        Daemon { dir, socket }
+    }
+
+    fn connect(&self) -> Client {
+        Client::connect(&self.socket, "test").unwrap().0
+    }
+
+    /// A store with password "pw" and the connection that created it.
+    fn initialised(name: &str) -> (Daemon, Client, InitReply) {
+        let daemon = Daemon::start(name);
+        let mut client = daemon.connect();
+        let reply = client
+            .call(Call::Init(Init {
+                password: Secret::from("pw"),
+            }))
+            .unwrap();
+        let Reply::Init(init) = reply else {
+            panic!("unexpected reply: {reply:?}");
+        };
+        (daemon, client, init)
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn attrs(pairs: &[(&str, &str)]) -> Attrs {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<BTreeMap<_, _>>()
+}
+
+fn add(client: &mut Client, label: &str, pairs: &[(&str, &str)], secret: &str) -> Id {
+    match client
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: label.into(),
+            attrs: attrs(pairs),
+            secret: Secret::from(secret),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap()
+    {
+        Reply::Item(item) => item.id,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn read(client: &mut Client, id: Id) -> Result<String, ErrorBody> {
+    match client.call(Call::GetSecret(ById { id })) {
+        Ok(Reply::Secret(reply)) => Ok(String::from_utf8(reply.secret.expose().to_vec()).unwrap()),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn code(result: Result<Reply, ClientError>) -> ErrorCode {
+    match result {
+        Err(ClientError::Server(body)) => body.code,
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+fn search(client: &mut Client, pairs: &[(&str, &str)]) -> Vec<ItemRef> {
+    match client
+        .call(Call::Search(Search {
+            attrs: attrs(pairs),
+            collection: None,
+        }))
+        .unwrap()
+    {
+        Reply::Items(items) => items,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn authenticate(client: &mut Client, password: &str) -> Result<Reply, ClientError> {
+    client.call(Call::Authenticate(Authenticate {
+        password: Secret::from(password),
+    }))
+}
+
+fn unlock(client: &mut Client, credential: Credential) -> Result<Reply, ClientError> {
+    client.call(Call::Unlock(Unlock { credential }))
+}
+
+fn grants(client: &mut Client) -> Vec<GrantInfo> {
+    match client.call(Call::ListGrants).unwrap() {
+        Reply::Grants(grants) => grants,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn audit(client: &mut Client) -> Vec<AuditEntry> {
+    match client
+        .call(Call::AuditTail(AuditTail { count: 100 }))
+        .unwrap()
+    {
+        Reply::Audit(entries) => entries,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Takes the creator's grant away, so the test binary is a stranger again.
+fn revoke_all(client: &mut Client) {
+    for grant in grants(client) {
+        client
+            .call(Call::RevokeGrant(ById { id: grant.id }))
+            .unwrap();
+    }
+}
+
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn spawn(program: &str, args: &[&str]) -> (Sleeper, OwnedFd) {
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+        (Sleeper(child), pidfd)
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_program_reads_back_what_it_stored_and_every_read_is_logged() {
+    let daemon = Daemon::start("lifecycle");
+    let (mut client, hello) = Client::connect(&daemon.socket, "test").unwrap();
+    assert_eq!(hello.state, StoreState::Uninitialised);
+    assert_eq!(code(client.call(Call::ListGrants)), ErrorCode::Invalid);
+
+    let reply = client
+        .call(Call::Init(Init {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+    let Reply::Init(init) = reply else {
+        panic!("unexpected reply: {reply:?}");
+    };
+    assert_eq!(
+        init.recovery_code.split('-').count(),
+        8,
+        "{}",
+        init.recovery_code
+    );
+    assert_eq!(
+        code(client.call(Call::Init(Init {
+            password: Secret::from("again"),
+        }))),
+        ErrorCode::Exists
+    );
+
+    let id = add(
+        &mut client,
+        "Mail",
+        &[("service", "mail"), ("user", "ada")],
+        "hunter2",
+    );
+
+    // A later connection from the same program holds the creator's grant: no
+    // password, full metadata.
+    let mut later = daemon.connect();
+    let found = search(&mut later, &[("service", "mail")]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, id);
+    assert_eq!(found[0].collection, init.default_collection);
+    assert_eq!(found[0].access, Access::Granted);
+    assert_eq!(found[0].meta.as_ref().unwrap().label, "Mail");
+    assert_eq!(read(&mut later, id).unwrap(), "hunter2");
+
+    let Reply::Status(status) = later.call(Call::Status).unwrap() else {
+        panic!("not a status");
+    };
+    assert_eq!((status.collections, status.items), (1, 1));
+    assert!(!status.authenticated);
+
+    let Reply::Whoami(me) = later.call(Call::Whoami).unwrap() else {
+        panic!("not a subject");
+    };
+    assert_eq!(me.class, Class::UserBinary);
+    assert_eq!(me.pid, std::process::id());
+
+    let log = audit(&mut later);
+    let events: Vec<_> = log
+        .iter()
+        .map(|entry| (entry.record.event.as_str(), entry.record.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("Init", "ok"),
+            ("CreateItem", "ok"),
+            ("GetSecret", "released")
+        ]
+    );
+    let release = &log[2].record;
+    assert_eq!(release.items, [id]);
+    assert_eq!(release.op, Some(Op::Read));
+    assert!(release.grant.is_some());
+    let subject = release.subject.as_ref().unwrap();
+    assert_eq!(
+        subject.exe,
+        std::env::current_exe().unwrap().to_string_lossy()
+    );
+    assert!(subject.sha256.is_some());
+
+    let Reply::AuditVerify(verdict) = later.call(Call::AuditVerify).unwrap() else {
+        panic!("not a verdict");
+    };
+    assert!(verdict.ok);
+    assert_eq!(verdict.records, 3);
+}
+
+#[test]
+fn a_stranger_needs_the_password_and_can_turn_it_into_a_grant() {
+    let (daemon, mut admin, _init) = Daemon::initialised("consent");
+    let id = add(&mut admin, "Bank", &[("service", "bank")], "0000");
+    revoke_all(&mut admin);
+
+    let mut client = daemon.connect();
+    // The item can be found by its exact attributes, but says nothing more.
+    let found = search(&mut client, &[("service", "bank")]);
+    assert_eq!(found[0].access, Access::Ask);
+    assert!(found[0].meta.is_none());
+
+    let refusal = read(&mut client, id).unwrap_err();
+    assert_eq!(refusal.code, ErrorCode::NeedsConsent);
+    assert_eq!(refusal.level, Some(Level::Password));
+    assert_eq!(code(client.call(Call::ListGrants)), ErrorCode::NeedsConsent);
+    let wants = |lifetime| {
+        Call::RequestAccess(RequestAccess {
+            items: vec![id],
+            ops: Ops::READ,
+            lifetime,
+        })
+    };
+    assert_eq!(
+        code(client.call(wants(Lifetime::Persistent))),
+        ErrorCode::NeedsConsent
+    );
+
+    assert_eq!(code(authenticate(&mut client, "wrong")), ErrorCode::Denied);
+    assert!(read(&mut client, id).is_err());
+    authenticate(&mut client, "pw").unwrap();
+    assert_eq!(read(&mut client, id).unwrap(), "0000");
+    assert_eq!(
+        search(&mut client, &[("service", "bank")])[0].access,
+        Access::Granted
+    );
+
+    // The password alone leaves nothing behind...
+    let mut other = daemon.connect();
+    assert!(read(&mut other, id).is_err());
+
+    // ...unless it is turned into a grant, here a read-only one.
+    let Reply::Access(access) = client.call(wants(Lifetime::Persistent)).unwrap() else {
+        panic!("not an access reply");
+    };
+    assert_eq!(access.granted, [id]);
+    assert_eq!(access.lifetime, Lifetime::Persistent);
+    assert_eq!(read(&mut other, id).unwrap(), "0000");
+    assert_eq!(
+        code(other.call(Call::DeleteItem(ById { id }))),
+        ErrorCode::NeedsConsent
+    );
+
+    let held = grants(&mut client);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].origin, Origin::Consent);
+    assert_eq!(held[0].ops, Ops::READ);
+    assert!(matches!(held[0].subject, SubjectMatch::Digest { .. }));
+    assert_eq!(held[0].uses, 1);
+
+    let outcomes: Vec<_> = audit(&mut client)
+        .into_iter()
+        .filter(|entry| entry.record.event == "GetSecret")
+        .map(|entry| (entry.record.outcome, entry.record.grant.is_some()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("needs-consent".to_owned(), false),
+            ("needs-consent".to_owned(), false),
+            ("released".to_owned(), false),
+            ("needs-consent".to_owned(), false),
+            ("released".to_owned(), true),
+        ]
+    );
+}
+
+#[test]
+fn locking_drops_access_and_either_credential_restores_it() {
+    let (daemon, mut client, init) = Daemon::initialised("lock");
+    let id = add(&mut client, "Mail", &[("service", "mail")], "hunter2");
+
+    client.call(Call::Lock).unwrap();
+    assert_eq!(read(&mut client, id).unwrap_err().code, ErrorCode::Locked);
+    // Lookup still works on a locked store, so a client does not conclude
+    // the secret is missing and overwrite it.
+    let found = search(&mut client, &[("service", "mail")]);
+    assert_eq!(found[0].access, Access::Locked);
+    assert!(found[0].meta.is_none());
+    assert_eq!(code(authenticate(&mut client, "pw")), ErrorCode::Locked);
+    assert_eq!(
+        code(unlock(
+            &mut client,
+            Credential::Password(Secret::from("nope"))
+        )),
+        ErrorCode::Denied
+    );
+
+    // The recovery code unlocks and lets the password be replaced.
+    unlock(
+        &mut client,
+        Credential::Recovery(Secret::from(init.recovery_code.as_str())),
+    )
+    .unwrap();
+    client
+        .call(Call::SetPassword(SetPassword {
+            password: Secret::from("new"),
+        }))
+        .unwrap();
+    client.call(Call::Lock).unwrap();
+    assert_eq!(
+        code(unlock(
+            &mut client,
+            Credential::Password(Secret::from("pw"))
+        )),
+        ErrorCode::Denied
+    );
+
+    // A password presented before a lock does not count after it.
+    let mut other = daemon.connect();
+    unlock(&mut other, Credential::Password(Secret::from("new"))).unwrap();
+    assert_eq!(code(client.call(Call::ListGrants)), ErrorCode::NeedsConsent);
+    assert_eq!(
+        read(&mut client, id).unwrap(),
+        "hunter2",
+        "the creator's grant was stored"
+    );
+
+    let failures = audit(&mut client)
+        .into_iter()
+        .filter(|entry| entry.record.event == "Unlock" && entry.record.outcome == "failed")
+        .count();
+    assert_eq!(failures, 2);
+}
+
+#[test]
+fn repeated_wrong_passwords_are_throttled() {
+    let (daemon, mut client, _init) = Daemon::initialised("throttle");
+    let mut guesser = daemon.connect();
+    for _ in 0..5 {
+        assert_eq!(code(authenticate(&mut guesser, "guess")), ErrorCode::Denied);
+    }
+    assert_eq!(
+        code(authenticate(&mut guesser, "guess")),
+        ErrorCode::RateLimited
+    );
+    assert_eq!(
+        code(authenticate(&mut guesser, "pw")),
+        ErrorCode::RateLimited
+    );
+    // What is already allowed keeps working.
+    let id = add(&mut client, "Mail", &[("service", "mail")], "hunter2");
+    assert_eq!(read(&mut guesser, id).unwrap(), "hunter2");
+}
+
+#[test]
+fn a_deny_rule_beats_a_grant_and_policy_survives_a_lock() {
+    let (daemon, mut client, _init) = Daemon::initialised("policy");
+    let id = add(&mut client, "Mail", &[("service", "mail")], "hunter2");
+
+    let rule = |action| Rule {
+        subject: SubjectRule::default(),
+        object: ObjectRule::default(),
+        op: None,
+        channel: None,
+        action,
+        level: None,
+        max_lifetime: None,
+        notify: false,
+    };
+    let mut touch = rule(Action::Ask);
+    touch.level = Some(Level::Touch);
+    assert_eq!(
+        code(client.call(Call::SetPolicy(SetPolicy {
+            policy: Policy { rules: vec![touch] },
+        }))),
+        ErrorCode::Unsupported
+    );
+
+    let mut deny = rule(Action::Deny);
+    deny.object.collection = Some(vec!["default".into()]);
+    deny.op = Some(vec![Op::Read]);
+    let policy = Policy { rules: vec![deny] };
+    client
+        .call(Call::SetPolicy(SetPolicy {
+            policy: policy.clone(),
+        }))
+        .unwrap();
+
+    // The creator's grant and a fresh password are both in hand.
+    assert_eq!(read(&mut client, id).unwrap_err().code, ErrorCode::Denied);
+    assert_eq!(
+        search(&mut client, &[("service", "mail")])[0].access,
+        Access::Denied
+    );
+    assert!(
+        search(&mut client, &[("service", "mail")])[0]
+            .meta
+            .is_none()
+    );
+
+    client.call(Call::Lock).unwrap();
+    unlock(&mut client, Credential::Password(Secret::from("pw"))).unwrap();
+    let Reply::Policy(stored) = client.call(Call::GetPolicy).unwrap() else {
+        panic!("not a policy");
+    };
+    assert_eq!(stored, policy);
+    assert_eq!(read(&mut client, id).unwrap_err().code, ErrorCode::Denied);
+
+    // Only someone with the password may read or change the rules.
+    let mut other = daemon.connect();
+    assert_eq!(code(other.call(Call::GetPolicy)), ErrorCode::NeedsConsent);
+    assert_eq!(
+        code(other.call(Call::SetPolicy(SetPolicy {
+            policy: Policy::default(),
+        }))),
+        ErrorCode::NeedsConsent
+    );
+}
+
+#[test]
+fn items_can_be_replaced_updated_and_deleted_by_their_owner_only() {
+    let (daemon, mut admin, _init) = Daemon::initialised("items");
+    let pairs = [("service", "mail"), ("user", "ada")];
+    let id = add(&mut admin, "Mail", &pairs, "one");
+
+    let replace = |secret: &str| {
+        Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "Mail".into(),
+            attrs: attrs(&pairs),
+            secret: Secret::from(secret),
+            content_type: "text/plain".into(),
+            replace: true,
+        })
+    };
+    let Reply::Item(same) = admin.call(replace("two")).unwrap() else {
+        panic!("not an item");
+    };
+    assert_eq!(same.id, id);
+    assert_eq!(read(&mut admin, id).unwrap(), "two");
+
+    revoke_all(&mut admin);
+    let mut stranger = daemon.connect();
+    assert_eq!(
+        code(stranger.call(replace("three"))),
+        ErrorCode::NeedsConsent
+    );
+    let update = |label: &str| {
+        Call::UpdateItem(UpdateItem {
+            id,
+            label: Some(label.into()),
+            attrs: None,
+            secret: None,
+            content_type: None,
+        })
+    };
+    assert_eq!(
+        code(stranger.call(update("Stolen"))),
+        ErrorCode::NeedsConsent
+    );
+    assert_eq!(
+        code(stranger.call(Call::DeleteItem(ById { id }))),
+        ErrorCode::NeedsConsent
+    );
+
+    let Reply::Item(updated) = admin.call(update("Post")).unwrap() else {
+        panic!("not an item");
+    };
+    assert_eq!(updated.meta.unwrap().label, "Post");
+    assert_eq!(read(&mut admin, id).unwrap(), "two");
+    admin.call(Call::DeleteItem(ById { id })).unwrap();
+    assert_eq!(
+        code(admin.call(Call::GetItem(ById { id }))),
+        ErrorCode::NotFound
+    );
+    assert!(search(&mut admin, &pairs).is_empty());
+}
+
+#[test]
+fn an_open_collection_shows_metadata_but_not_secrets() {
+    let (daemon, mut admin, _init) = Daemon::initialised("open");
+    let Reply::Collection(shared) = admin
+        .call(Call::CreateCollection(CreateCollection {
+            label: "Shared".into(),
+            metadata: MetadataMode::Open,
+            alias: Some("shared".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("not a collection");
+    };
+    let Reply::Item(item) = admin
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Id(shared.id),
+            label: "Wi-Fi".into(),
+            attrs: attrs(&[("ssid", "home")]),
+            secret: Secret::from("psk"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap()
+    else {
+        panic!("not an item");
+    };
+    revoke_all(&mut admin);
+
+    let mut stranger = daemon.connect();
+    let Reply::Items(listed) = stranger
+        .call(Call::ListItems(ListItems {
+            collection: CollectionRef::Alias("shared".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("not items");
+    };
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].access, Access::Ask);
+    assert_eq!(listed[0].meta.as_ref().unwrap().label, "Wi-Fi");
+    assert_eq!(
+        read(&mut stranger, item.id).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+
+    // Removing a collection, or pointing its alias elsewhere, takes the
+    // password.
+    assert_eq!(
+        code(stranger.call(Call::DeleteCollection(ById { id: shared.id }))),
+        ErrorCode::NeedsConsent
+    );
+    assert_eq!(
+        code(stranger.call(Call::CreateCollection(CreateCollection {
+            label: "Mine".into(),
+            metadata: MetadataMode::Open,
+            alias: Some("shared".into()),
+        }))),
+        ErrorCode::NeedsConsent
+    );
+    admin
+        .call(Call::DeleteCollection(ById { id: shared.id }))
+        .unwrap();
+    assert_eq!(
+        code(stranger.call(Call::GetItem(ById { id: item.id }))),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn a_relay_is_answered_for_the_process_it_names() {
+    let (daemon, mut admin, _init) = Daemon::initialised("relay");
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    assert_eq!(code(authenticate(&mut relay, "pw")), ErrorCode::Unsupported);
+
+    let (_sleep, sleep) = Sleeper::spawn("/usr/bin/sleep", &["30"]);
+    let (_shell, shell) = Sleeper::spawn("/bin/sh", &["-c", "read line"]);
+
+    // Stored on behalf of sleep: sleep's program owns it, not the relay.
+    let Reply::Item(item) = relay
+        .call_with_fd(
+            Call::CreateItem(CreateItem {
+                collection: CollectionRef::Alias("default".into()),
+                label: "Token".into(),
+                attrs: attrs(&[("app", "sleep")]),
+                secret: Secret::from("zzz"),
+                content_type: "text/plain".into(),
+                replace: false,
+            }),
+            Some(sleep.as_fd()),
+        )
+        .unwrap()
+    else {
+        panic!("not an item");
+    };
+    let get = || Call::GetSecret(ById { id: item.id });
+    assert!(matches!(
+        relay.call_with_fd(get(), Some(sleep.as_fd())).unwrap(),
+        Reply::Secret(_)
+    ));
+    assert_eq!(
+        code(relay.call_with_fd(get(), Some(shell.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+    assert_eq!(code(relay.call(get())), ErrorCode::NeedsConsent);
+    assert_eq!(
+        read(&mut admin, item.id).unwrap(),
+        "zzz",
+        "the admin just typed the password"
+    );
+
+    // Something that is not a pidfd names nobody.
+    let (not_a_pidfd, _other) = UnixStream::pair().unwrap();
+    assert_eq!(
+        code(relay.call_with_fd(get(), Some(not_a_pidfd.as_fd()))),
+        ErrorCode::Denied
+    );
+
+    let log = audit(&mut admin);
+    let release = log
+        .iter()
+        .find(|entry| entry.record.outcome == "released")
+        .unwrap();
+    let subject = release.record.subject.as_ref().unwrap();
+    assert_eq!(subject.exe, "/usr/bin/sleep");
+    assert_eq!(release.record.channel, Some(Channel::Relayed));
+    assert!(
+        release
+            .record
+            .detail
+            .as_ref()
+            .unwrap()
+            .starts_with("relayed by ")
+    );
+
+    let refused = log
+        .iter()
+        .find(|entry| entry.record.outcome == "needs-consent")
+        .unwrap();
+    assert_eq!(
+        refused.record.subject.as_ref().unwrap().class,
+        Class::Interpreter
+    );
+    assert!(refused.record.detail.as_ref().unwrap().contains("notify"));
+}
+
+#[test]
+fn the_first_request_must_be_hello() {
+    let daemon = Daemon::start("hello");
+    let sock = UnixStream::connect(&daemon.socket).unwrap();
+    let request = frame::encode(&Request {
+        id: 9,
+        call: Call::Status,
+    })
+    .unwrap();
+    frame::send(sock.as_fd(), &request, None).unwrap();
+    let reply = frame::recv(sock.as_fd()).unwrap().unwrap();
+    let response: Response = frame::decode(&reply.payload).unwrap();
+    assert_eq!(response.id, 9);
+    assert!(matches!(
+        response.outcome,
+        Outcome::Err(ErrorBody {
+            code: ErrorCode::Invalid,
+            ..
+        })
+    ));
+
+    // Garbage ends the connection instead of hanging it.
+    frame::send(sock.as_fd(), b"not cbor", None).unwrap();
+    let reply = frame::recv(sock.as_fd()).unwrap().unwrap();
+    let response: Response = frame::decode(&reply.payload).unwrap();
+    assert!(matches!(response.outcome, Outcome::Err(_)));
+    assert!(frame::recv(sock.as_fd()).unwrap().is_none());
+}
