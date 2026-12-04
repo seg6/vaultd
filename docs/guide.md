@@ -32,6 +32,14 @@ Copy it to `/etc/pam.d` under the same name and add the lines to the copy,
 which is the one PAM then goes by. GNOME's lock screen uses GDM's file,
 so it needs no line of its own.
 
+Plasma's lock screen asks PAM for a service named `kde`. Where there is
+no `/etc/pam.d/kde`, as on Debian, PAM goes by `/etc/pam.d/other`: make
+`kde` a copy of that file and put the `auth` line after its first line.
+
+Where a file is one `@include` line and little else (`greetd` and
+`passwd` on Debian and Ubuntu), lines in the included file count for it
+too, and a line of its own goes after the `@include`.
+
 **By hand.**
 
 ```sh

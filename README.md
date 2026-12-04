@@ -161,7 +161,8 @@ Debian 13 clears this; Debian 12 and Ubuntu 24.04 do not, their bus is too
 old. Programs are told apart by the package that installed them where the
 package manager is pacman, dpkg or rpm with its database in SQLite (Fedora
 and its relatives), by their Flatpak or snap, and otherwise by the digest of
-their executable. [docs/compat.md](docs/compat.md) has what was run where.
+their executable. [docs/compat.md](docs/compat.md) has what was run where:
+so far the Arch family, Fedora 45, Debian 13 and Ubuntu 26.04.
 
 ## Installing
 
@@ -170,7 +171,8 @@ PKGBUILD, `dist/fedora` a spec file and `dist/debian` the Debian packaging
 (link it to `debian` in the source directory and run `dpkg-buildpackage`).
 They are built on the distribution they are for.
 
-By hand, with a current Rust toolchain and the PAM headers installed:
+By hand, with Rust 1.97 or newer and the PAM headers installed (Ubuntu
+26.04 has it as `cargo-1.97`; Debian 13 needs rustup):
 
 ```sh
 cargo build --release

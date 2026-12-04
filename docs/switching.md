@@ -89,10 +89,12 @@ below go through them for each keyring.
 
 What follows was taken from each project's source and packaging as they
 stood in December 2026 (gnome-keyring 51.1, oo7 0.7.3, KDE Frameworks 6
-with `ksecretd`). The steps for the message bus, for oo7 and for
-gnome-keyring beside it were run on Fedora 45, there and back
-([compat.md](compat.md)). The check at the end of section 3 is what says
-whether it worked. Everything here is done as your own user
+with `ksecretd`). Since then they were run, there and back: the steps
+for the message bus, for oo7 and for gnome-keyring beside it on Fedora
+45, those for GNOME Keyring on Ubuntu 26.04 (gnome-keyring 50), and
+KWallet's `apiEnabled` on Debian 13 (Frameworks 6.13)
+([compat.md](compat.md)). KWallet's other setting, for `ksecretd`, was
+not. The check at the end of section 3 is what says whether it worked. Everything here is done as your own user
 and is undone by deleting the file or running the opposite command; only
 the PAM lines need root, and they can stay.
 
@@ -140,8 +142,9 @@ the daemon then stays off the name was not tried.
 
 The PAM lines (`pam_gnome_keyring.so` in `/etc/pam.d`, or
 `pam-auth-update` on Debian and Ubuntu) can stay: the daemon they start
-waits to be picked up by the session and gives up after two minutes when
-nothing does. Removing them is cleaner and needs root.
+waits to be picked up by the session and gives up when nothing does. On
+Ubuntu 26.04 it was gone within two minutes of the login and never had
+the name. Removing the lines is cleaner and needs root.
 
 Its files are in `~/.local/share/keyrings` and are not touched.
 
@@ -197,6 +200,17 @@ only take it off the name:
 ```sh
 kwriteconfig6 --file kwalletrc --group org.freedesktop.secrets --key apiEnabled false
 ```
+
+`kwalletd6` then keeps running, without the name. It still has the name
+in the session the setting was changed in, so log out and in before
+section 3.
+
+Either way, what a program stored through KWallet's own interface and
+not through the Secret Service stays KWallet's business. `import` brings
+such an entry over as an item named after its folder and key, with no
+attributes, and nothing will look for it in vaultd under that name. A
+program that prefers KWallet's own interface on Plasma, as python-keyring
+does, goes on storing there after the switch.
 
 The PAM lines can stay. Its files are in `~/.local/share/kwalletd`.
 
