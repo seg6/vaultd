@@ -158,14 +158,14 @@ impl View {
 
         if let Some(caution) = text::caution(&self.request.subject) {
             ui.add_space(10.0);
-            widgets::caution(ui, look, caution);
+            widgets::caution(ui, look, &caution);
         }
 
         let editing = matches!(self.state, State::Editing);
         if self.request.lifetimes.len() > 1 {
             ui.add_space(16.0);
             ui.label(
-                RichText::new(text::HOW_LONG)
+                RichText::new(text::how_long())
                     .size(SMALL)
                     .color(palette.muted),
             );
@@ -184,7 +184,7 @@ impl View {
         } else {
             18.0
         });
-        let field = self.field.show(ui, look, editing, text::PASSWORD);
+        let field = self.field.show(ui, look, editing, &text::password());
         // The password field is where typing goes unless the user moved to
         // another control: at the start, after a wrong password, and when
         // focus was dropped by a click on nothing or by the window losing it.
@@ -195,13 +195,13 @@ impl View {
         }
 
         let status = match self.state {
-            State::Checking => Some((text::CHECKING.to_owned(), palette.muted)),
+            State::Checking => Some((text::checking(), palette.muted)),
             State::Throttled(until) => {
                 let left = until.saturating_duration_since(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
                 Some((text::throttled(left.as_secs() + 1), palette.error))
             }
-            State::Editing if self.wrong => Some((text::WRONG_PASSWORD.to_owned(), palette.error)),
+            State::Editing if self.wrong => Some((text::wrong_password(), palette.error)),
             State::Editing => {
                 let left = self.deadline.saturating_duration_since(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -217,8 +217,8 @@ impl View {
         ui.add_space(12.0);
 
         let (no, yes) = match self.request.what {
-            PromptWhat::Unlock => (text::CANCEL, text::UNLOCK),
-            PromptWhat::Access(_) => (text::DENY, text::ALLOW),
+            PromptWhat::Unlock => (text::cancel(), text::unlock()),
+            PromptWhat::Access(_) => (text::deny(), text::allow()),
         };
         let ready = editing && !self.field.is_empty();
         let mut submit =
@@ -227,8 +227,8 @@ impl View {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let width = (ui.available_width() - 10.0) / 2.0;
-            cancel |= widgets::button(ui, look, no, false, true, width).clicked();
-            submit |= widgets::button(ui, look, yes, true, ready, width).clicked();
+            cancel |= widgets::button(ui, look, &no, false, true, width).clicked();
+            submit |= widgets::button(ui, look, &yes, true, ready, width).clicked();
         });
 
         if cancel {

@@ -122,7 +122,7 @@ fn run() -> Result<ExitCode, String> {
         let ending = Arc::clone(&ending);
         let class = request.subject.class;
         eframe::run_native(
-            text::APP_TITLE,
+            &text::app_title(),
             options,
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;

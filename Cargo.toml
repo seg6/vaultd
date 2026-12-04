@@ -21,6 +21,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 ciborium = "0.2"
 clap = { version = "4.6", features = ["derive"] }
 egui_system_font_provider = "0.38"
+fluent-bundle = "0.16"
 fontique = "0.13"
 image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
@@ -33,6 +34,7 @@ serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2.0"
 toml = "1.2"
+unic-langid = "0.9"
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 zeroize = "1.8"
 
