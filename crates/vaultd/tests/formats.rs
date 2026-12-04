@@ -196,7 +196,8 @@ fn every_format_ever_written_still_opens_with_everything_in_it() {
     let mut formats: Vec<u8> = std::fs::read_dir(fixtures())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .map(|name| name.strip_prefix("format-").unwrap().parse().unwrap())
+        // Other tests keep their fixtures next to these.
+        .filter_map(|name| Some(name.strip_prefix("format-")?.parse().unwrap()))
         .collect();
     formats.sort_unstable();
     assert_eq!(
