@@ -1,0 +1,71 @@
+//! The core's error type and its mapping onto protocol errors.
+
+use vaultd_proto::{ErrorBody, ErrorCode, Level};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the store is not initialised; run `vaultctl init`")]
+    Uninitialised,
+    #[error("the store is locked")]
+    Locked,
+    #[error("consent is required")]
+    NeedsConsent(Level),
+    #[error("{0}")]
+    Denied(String),
+    #[error("{0} not found")]
+    NotFound(&'static str),
+    #[error("{0} already exists")]
+    Exists(&'static str),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    RateLimited(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("stored {0} failed authentication")]
+    Corrupt(&'static str),
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("i/o: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Internal(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Error::Invalid(msg.into())
+    }
+
+    /// What the client is told. Storage and i/o details stay in the core's
+    /// own log.
+    pub fn body(&self) -> ErrorBody {
+        let (code, level) = match self {
+            Error::Uninitialised | Error::Invalid(_) => (ErrorCode::Invalid, None),
+            Error::Locked => (ErrorCode::Locked, None),
+            Error::NeedsConsent(level) => (ErrorCode::NeedsConsent, Some(*level)),
+            Error::Denied(_) => (ErrorCode::Denied, None),
+            Error::NotFound(_) => (ErrorCode::NotFound, None),
+            Error::Exists(_) => (ErrorCode::Exists, None),
+            Error::RateLimited(_) => (ErrorCode::RateLimited, None),
+            Error::Unsupported(_) => (ErrorCode::Unsupported, None),
+            Error::Corrupt(_) | Error::Db(_) | Error::Io(_) | Error::Internal(_) => {
+                (ErrorCode::Internal, None)
+            }
+        };
+        let msg = match self {
+            Error::Db(_) | Error::Io(_) | Error::Internal(_) => "internal error".to_owned(),
+            other => other.to_string(),
+        };
+        ErrorBody { code, msg, level }
+    }
+
+    pub fn is_internal(&self) -> bool {
+        matches!(
+            self,
+            Error::Corrupt(_) | Error::Db(_) | Error::Io(_) | Error::Internal(_)
+        )
+    }
+}
