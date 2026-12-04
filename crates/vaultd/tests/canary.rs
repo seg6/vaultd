@@ -15,6 +15,8 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,7 +79,30 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
     std::fs::create_dir_all(&elsewhere).unwrap();
     let socket = dir.join("s");
     let journal = UnixDatagram::bind(dir.join("journal")).unwrap();
-    journal.set_nonblocking(true).unwrap();
+    // Read as it comes, the way journald reads. A socket nobody reads holds
+    // only so many records, ten in a network namespace of a container, and
+    // the core does not wait for room.
+    journal
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let journal_done = Arc::new(AtomicBool::new(false));
+    let journal_reader = {
+        let done = journal_done.clone();
+        thread::spawn(move || {
+            let mut sent = Vec::new();
+            let mut datagram = vec![0u8; 64 * 1024];
+            loop {
+                match journal.recv(&mut datagram) {
+                    Ok(len) => {
+                        sent.extend_from_slice(&datagram[..len]);
+                        sent.push(b'\n');
+                    }
+                    Err(_) if done.load(Ordering::Relaxed) => return sent,
+                    Err(_) => {}
+                }
+            }
+        })
+    };
 
     let mut core = Command::new(env!("CARGO_BIN_EXE_vaultd"))
         .arg("--socket")
@@ -314,12 +339,8 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
     assert!(!status.core_dumped());
 
     // The journal.
-    let mut sent = Vec::new();
-    let mut datagram = vec![0u8; 64 * 1024];
-    while let Ok(len) = journal.recv(&mut datagram) {
-        sent.extend_from_slice(&datagram[..len]);
-        sent.push(b'\n');
-    }
+    journal_done.store(true, Ordering::Relaxed);
+    let sent = journal_reader.join().unwrap();
     let text = String::from_utf8_lossy(&sent).into_owned();
     assert!(text.matches("VAULTD_EVENT=").count() >= 15, "{text}");
     assert!(text.contains(&format!("VAULTD_ITEM={id}")), "{text}");
