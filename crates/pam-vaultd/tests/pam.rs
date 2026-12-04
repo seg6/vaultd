@@ -123,6 +123,8 @@ struct Stack {
     asker: &'static str,
     /// Give the module a helper that never finishes, and one second.
     stuck_helper: bool,
+    /// Give the module a helper that is not installed.
+    missing_helper: bool,
 }
 
 struct Rig {
@@ -170,6 +172,8 @@ impl Rig {
             std::fs::write(&helper, "#!/bin/sh\nexec sleep 60\n").unwrap();
             std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
             (helper, "timeout=1")
+        } else if stack.missing_helper {
+            (dir.join("not-installed"), "")
         } else {
             (built("vaultctl"), "")
         };
@@ -355,6 +359,33 @@ fn a_helper_that_hangs_is_cut_off() {
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(900), "{took:?}");
     assert!(took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(rig.state(), StoreState::Locked);
+}
+
+/// The helper is gone before the module writes the password to it. With
+/// nobody left to read, that write must not be what ends the program that
+/// is logging someone in, so the signal is given back its usual meaning
+/// for as long as this takes.
+#[test]
+fn a_helper_that_is_not_installed_leaves_the_login_alone() {
+    let rig = Rig::with(
+        "missing",
+        Stack {
+            missing_helper: true,
+            ..Stack::default()
+        },
+    );
+    rig.listen();
+    // SAFETY: changes how this process takes one signal and puts it back;
+    // nothing else in these tests writes to a pipe or socket nobody reads.
+    let before = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    for _ in 0..50 {
+        rig.types(&["login-pw"]);
+        assert_eq!(rig.authenticate(), PAM_SUCCESS);
+        assert_eq!(rig.open_session(), PAM_SUCCESS);
+    }
+    // SAFETY: as above.
+    unsafe { libc::signal(libc::SIGPIPE, before) };
     assert_eq!(rig.state(), StoreState::Locked);
 }
 

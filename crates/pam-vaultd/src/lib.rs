@@ -38,7 +38,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -185,6 +185,21 @@ impl Drop for Password {
     }
 }
 
+/// The passwords one to a line, as the helper reads them. Sized before
+/// anything is copied: a buffer that grew would leave what it held behind
+/// in memory this module can no longer wipe.
+fn lines(passwords: &[&Password]) -> Password {
+    let len = passwords.iter().fold(0usize, |len, password| {
+        len.saturating_add(password.0.len()).saturating_add(1)
+    });
+    let mut input = Password(Vec::with_capacity(len));
+    for password in passwords {
+        input.0.extend_from_slice(&password.0);
+        input.0.push(b'\n');
+    }
+    input
+}
+
 fn wipe(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         // SAFETY: a valid, exclusive reference. Volatile so the write is
@@ -209,6 +224,11 @@ fn password_item(pamh: *const PamHandle, item: c_int) -> Option<Password> {
 }
 
 /// Frees what `stash` put away.
+///
+/// # Safety
+///
+/// PAM calls this with the pointer `stash` handed to `pam_set_data`, or
+/// with null.
 unsafe extern "C" fn forget(_pamh: *mut PamHandle, data: *mut c_void, _status: c_int) {
     if data.is_null() {
         return;
@@ -307,23 +327,50 @@ fn run_helper(
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return false;
     }
-    let [read_end, write_end] = pipe;
     // SAFETY: opening a constant path.
     let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    // A program that closed its standard descriptors gets them back from
+    // the calls above, and the child would then be moving a descriptor
+    // onto itself, which leaves it marked to close on exec.
+    let [read_end, write_end, null] = [pipe[0], pipe[1], null].map(clear_of_standard);
+    if read_end < 0 || write_end < 0 || null < 0 {
+        // SAFETY: descriptors this function opened, where they are any.
+        unsafe {
+            for fd in [read_end, write_end, null] {
+                if fd >= 0 {
+                    libc::close(fd);
+                }
+            }
+        }
+        return false;
+    }
+    // The write below must return whatever the child does. The flag is on
+    // the writing end alone, which is an open file of its own.
+    // SAFETY: a descriptor this function opened.
+    unsafe { libc::fcntl(write_end, libc::F_SETFL, libc::O_NONBLOCK) };
 
     // The program that loaded this module may collect or ignore children
-    // itself. For the life of this one it must do neither.
-    // SAFETY: zeroed sigaction structs are valid, and both calls get
-    // pointers that outlive them.
+    // itself. For the life of this one it must do neither, or how the
+    // helper ended is lost. This is for the whole process, as it is in
+    // pam_unix: a child of the program's own that ends meanwhile is not
+    // reported to its handler, and two threads in here at once could each
+    // put back what the other set. PAM is not called that way.
+    // SAFETY: a zeroed sigaction is a valid one.
     let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
     default.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: as above.
     let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to the structs above, which outlive the
+    // call.
     let restored = unsafe { libc::sigaction(libc::SIGCHLD, &default, &mut previous) } == 0;
 
-    // SAFETY: the child only makes async-signal-safe calls before exec.
+    // SAFETY: the child gets a copy of this thread alone. Everything it
+    // needs was allocated above, and all it does before exec or _exit is
+    // make system calls.
     let child = unsafe { libc::fork() };
     if child == 0 {
-        // SAFETY: as above; every path ends in exec or _exit.
+        // SAFETY: system calls on descriptors and pointers made before the
+        // fork; every path ends in exec or _exit.
         unsafe {
             if libc::dup2(read_end, 0) < 0 || libc::dup2(null, 1) < 0 || libc::dup2(null, 2) < 0 {
                 libc::_exit(126);
@@ -340,29 +387,36 @@ fn run_helper(
             if libc::getuid() != user.uid || libc::geteuid() != user.uid {
                 libc::_exit(126);
             }
-            // Nothing of the login program's is passed on.
-            libc::syscall(libc::SYS_close_range, 3 as c_int, c_int::MAX, 0 as c_int);
+            // Nothing of the login program's is passed on, or nothing is
+            // started.
+            if libc::syscall(libc::SYS_close_range, 3 as c_uint, c_uint::MAX, 0 as c_uint) != 0 {
+                libc::_exit(126);
+            }
             libc::execve(helper.as_ptr(), argv.as_ptr(), envp.as_ptr());
             libc::_exit(127);
         }
     }
 
-    // SAFETY: descriptors this function opened.
-    unsafe {
-        libc::close(read_end);
-        if null >= 0 {
-            libc::close(null);
-        }
-    }
     let mut succeeded = false;
     if child > 0 {
-        // A password fits in the pipe, so this does not wait on the child.
+        // The reading end is still open here, so a child that is already
+        // gone means an unread pipe and not a signal that ends the login
+        // program. The passwords are far shorter than a pipe holds, and
+        // the writing end does not wait.
         // SAFETY: `input` is valid for its length.
         unsafe { libc::write(write_end, input.as_ptr().cast(), input.len()) };
     }
-    // SAFETY: the write end this function opened.
-    unsafe { libc::close(write_end) };
+    // SAFETY: descriptors this function opened.
+    unsafe {
+        libc::close(write_end);
+        libc::close(read_end);
+        libc::close(null);
+    }
     if child > 0 {
+        // A handle on the child that cannot come to mean another process,
+        // should something else in this program collect it first.
+        // SAFETY: a system call with integer arguments.
+        let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0 as c_uint) } as c_int;
         let mut status: c_int = 0;
         loop {
             // SAFETY: waiting on the child started above.
@@ -372,18 +426,37 @@ fn run_helper(
                 break;
             }
             if done < 0 {
+                // Collected by someone else: how it ended is not known.
                 break;
             }
             if Instant::now() >= deadline {
-                // SAFETY: the child started above, which is still ours to
-                // wait for.
+                // SAFETY: the handle is this function's, and with it the
+                // signal reaches the child or nobody. Without one the
+                // child was not collected a moment ago and is still ours.
                 unsafe {
-                    libc::kill(child, libc::SIGKILL);
-                    libc::waitpid(child, &mut status, 0);
+                    if handle >= 0 {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            handle,
+                            libc::SIGKILL,
+                            ptr::null::<c_void>(),
+                            0 as c_uint,
+                        );
+                    } else {
+                        libc::kill(child, libc::SIGKILL);
+                    }
+                    // Until it is collected, or is no longer there to be.
+                    while libc::waitpid(child, &mut status, 0) < 0
+                        && *libc::__errno_location() == libc::EINTR
+                    {}
                 }
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if handle >= 0 {
+            // SAFETY: the handle opened above.
+            unsafe { libc::close(handle) };
         }
     }
     if restored {
@@ -391,6 +464,20 @@ fn run_helper(
         unsafe { libc::sigaction(libc::SIGCHLD, &previous, ptr::null_mut()) };
     }
     succeeded
+}
+
+/// A descriptor that is not 0, 1 or 2: the one given, or a copy of it
+/// higher up with the one given closed. Negative when there is none.
+fn clear_of_standard(fd: c_int) -> c_int {
+    if !(0..3).contains(&fd) {
+        return fd;
+    }
+    // SAFETY: a descriptor the caller just opened, copied and closed.
+    unsafe {
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3 as c_int);
+        libc::close(fd);
+        copy
+    }
 }
 
 /// Opens the store with `password` if it is locked.
@@ -402,8 +489,7 @@ fn unlock(
     password: &Password,
     deadline: Instant,
 ) {
-    let mut input = Password(password.0.clone());
-    input.0.push(b'\n');
+    let input = lines(&[password]);
     let done = run_helper(
         options,
         user,
@@ -558,11 +644,7 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             log(pamh, &options, "the core's socket is not there");
             return;
         }
-        let mut input = Password(Vec::new());
-        input.0.extend_from_slice(&old.0);
-        input.0.push(b'\n');
-        input.0.extend_from_slice(&new.0);
-        input.0.push(b'\n');
+        let input = lines(&[&old, &new]);
         let done = run_helper(&options, &user, &socket, &[c"passwd"], &input.0, deadline);
         log(
             pamh,
