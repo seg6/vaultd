@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -239,7 +239,7 @@ impl Rig {
             },
         )
         .unwrap();
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = server::listen(&socket).unwrap();
         thread::spawn(move || server::serve(listener, Arc::new(core)));
         let (mut admin, _) = vaultd_proto::Client::connect(&socket, "test").unwrap();
         admin

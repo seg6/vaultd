@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -41,7 +41,7 @@ impl Daemon {
             },
         )
         .unwrap();
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = server::listen(&socket).unwrap();
         std::thread::spawn(move || server::serve(listener, Arc::new(core)));
         Daemon { dir, socket }
     }
@@ -910,7 +910,7 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
         },
     )
     .unwrap();
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = server::listen(&socket).unwrap();
     thread::spawn(move || server::serve(listener, Arc::new(core)));
     let mut tidy = Client::connect(&socket, "test").unwrap().0;
     unlock(&mut tidy, Credential::Password(Secret::from("pw"))).unwrap();

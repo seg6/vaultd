@@ -4,7 +4,6 @@
 //! the process environment, which is only sound while nothing else runs.
 
 use std::collections::BTreeMap;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,7 +47,7 @@ fn without_a_display_the_prompter_bows_out_and_a_terminal_answers() {
         },
     )
     .unwrap();
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = server::listen(&socket).unwrap();
     std::thread::spawn(move || server::serve(listener, Arc::new(core)));
 
     let (mut admin, _) = Client::connect(&socket, "admin").unwrap();

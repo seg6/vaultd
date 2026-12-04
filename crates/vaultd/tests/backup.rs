@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +40,7 @@ impl Daemon {
             },
         )
         .unwrap();
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = server::listen(&socket).unwrap();
         std::thread::spawn(move || server::serve(listener, Arc::new(core)));
         Daemon { dir, socket }
     }

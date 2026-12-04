@@ -19,7 +19,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -60,7 +59,7 @@ fn the_core_that_gets_killed() {
         },
     )
     .unwrap();
-    let listener = UnixListener::bind(dir.join("s")).unwrap();
+    let listener = server::listen(dir.join("s")).unwrap();
     server::serve(listener, Arc::new(core)).unwrap();
 }
 

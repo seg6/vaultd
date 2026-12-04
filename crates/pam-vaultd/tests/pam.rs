@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -229,7 +228,7 @@ impl Rig {
 
     /// Starts the core listening and sets the store up, locked.
     fn listen(&self) {
-        let listener = UnixListener::bind(&self.socket).unwrap();
+        let listener = server::listen(&self.socket).unwrap();
         let core = Arc::clone(&self.core);
         thread::spawn(move || server::serve(listener, core));
         let mut admin = self.client();

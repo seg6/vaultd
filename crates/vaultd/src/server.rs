@@ -2,8 +2,9 @@
 //! with events for the client sent in between.
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -27,8 +28,19 @@ impl Drop for Slot {
     }
 }
 
+/// A socket to [`serve`] on, set up before the first client can reach it
+/// to say who wrote each request.
+pub fn listen(path: impl AsRef<Path>) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    frame::tell_senders(listener.as_fd())?;
+    Ok(listener)
+}
+
 /// Accepts connections until the listener fails.
 pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
+    // For a listener that was made elsewhere, such as one the service
+    // manager passed in.
+    frame::tell_senders(listener.as_fd())?;
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = match listener.accept() {
@@ -93,13 +105,23 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
     if subject::peer_uid(sock)? != own_uid() {
         return Ok(());
     }
-    // The process that called connect(). Whoever holds the socket later, this
-    // is who the connection is attributed to.
-    let peer = subject::peer_pidfd(sock)?;
+    // A connection made before its listener was told to takes after the
+    // listener as it was then. What was written before it was accepted
+    // has its sender noted all the same.
+    frame::tell_senders(sock)?;
     let mut session = Session::new(Sink::new()?);
-    let result = converse(sock, peer.as_fd(), core, &mut session);
+    let result = converse(sock, core, &mut session);
     core.disconnect(&session);
     result
+}
+
+/// Tells a client why it is being disconnected.
+fn turn_away(sock: BorrowedFd<'_>, code: ErrorCode, why: &str) -> io::Result<()> {
+    let reply = frame::encode(&Response {
+        id: 0,
+        outcome: Outcome::Err(ErrorBody::new(code, why)),
+    })?;
+    frame::send(sock, &reply, None)
 }
 
 /// Answers requests and passes on events until the client leaves.
@@ -107,12 +129,12 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
 /// This thread is the only writer the socket has: the core queues events and
 /// they are sent from here, between requests, so a response is never
 /// interleaved with one and a client that stops reading stalls nobody else.
-fn converse(
-    sock: BorrowedFd<'_>,
-    peer: BorrowedFd<'_>,
-    core: &Core,
-    session: &mut Session,
-) -> io::Result<()> {
+fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Result<()> {
+    // The process the connection belongs to: whoever wrote its first
+    // request. Not whoever called connect(): that process may have handed
+    // the socket to another and become a program the store trusts, and
+    // the kernel would go on naming it.
+    let mut owner: Option<OwnedFd> = None;
     loop {
         for event in session.sink().take() {
             frame::send(sock, &frame::encode(&EventFrame { event })?, None)?;
@@ -131,17 +153,36 @@ fn converse(
             continue;
         }
 
-        let Some(request) = frame::recv(sock)? else {
+        let Some(mut request) = frame::recv(sock)? else {
+            return Ok(());
+        };
+        // One connection, one process. A request written by another one,
+        // such as a child that inherited the socket, ends it: what was
+        // established on the connection, the password above all, was
+        // established for its owner.
+        let Some(sender) = request.sender.take() else {
+            return turn_away(
+                sock,
+                ErrorCode::Denied,
+                "the kernel did not say who sent this",
+            );
+        };
+        match &owner {
+            None => owner = Some(sender),
+            Some(owner) if subject::same_process(owner.as_fd(), sender.as_fd()) => {}
+            Some(_) => {
+                return turn_away(
+                    sock,
+                    ErrorCode::Denied,
+                    "this connection belongs to another process",
+                );
+            }
+        }
+        let Some(peer) = owner.as_ref().map(AsFd::as_fd) else {
             return Ok(());
         };
         let Ok(Request { id, call }) = frame::decode::<Request>(&request.payload) else {
-            let body = ErrorBody::new(ErrorCode::Invalid, "malformed request");
-            let reply = frame::encode(&Response {
-                id: 0,
-                outcome: Outcome::Err(body),
-            })?;
-            frame::send(sock, &reply, None)?;
-            return Ok(());
+            return turn_away(sock, ErrorCode::Invalid, "malformed request");
         };
         let method = call.name();
 

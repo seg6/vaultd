@@ -8,7 +8,6 @@
 mod keyring;
 
 use std::io::Write;
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -49,7 +48,7 @@ impl Daemon {
             },
         )
         .unwrap();
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = server::listen(&socket).unwrap();
         std::thread::spawn(move || server::serve(listener, Arc::new(core)));
         Daemon { dir, socket }
     }

@@ -10,7 +10,7 @@ mod keyring;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -129,7 +129,7 @@ impl Vaultd {
             },
         )
         .unwrap();
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = server::listen(&socket).unwrap();
         thread::spawn(move || server::serve(listener, Arc::new(core)));
         let (mut admin, _) = Client::connect(&socket, "test").unwrap();
         let Reply::Init(init) = admin

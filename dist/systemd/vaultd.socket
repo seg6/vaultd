@@ -6,6 +6,9 @@ Documentation=https://github.com/seg6/vaultd
 ListenStream=%t/vaultd/core.sock
 SocketMode=0600
 DirectoryMode=0700
+# The core goes by who wrote each request, which the kernel notes from
+# the first byte on only if the socket asks for it from the start.
+PassCredentials=yes
 
 [Install]
 WantedBy=sockets.target

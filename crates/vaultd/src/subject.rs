@@ -135,27 +135,6 @@ impl Subject {
     }
 }
 
-/// The pidfd of the process that called `connect()` on `sock`.
-pub fn peer_pidfd(sock: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-    let mut fd: libc::c_int = -1;
-    let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `fd` and `len` describe a c_int the kernel may write.
-    let rc = unsafe {
-        libc::getsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERPIDFD,
-            (&raw mut fd).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: on success the kernel installed a new descriptor we now own.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 /// The effective uid of the process that called `connect()` on `sock`.
 pub fn peer_uid(sock: BorrowedFd<'_>) -> io::Result<u32> {
     // SAFETY: ucred is plain data.
@@ -309,6 +288,11 @@ fn readlinkat(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     }
     buf.truncate(n as usize);
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether two pidfds are for the same process.
+pub fn same_process(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
+    matches!((inode(a), inode(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The inode number of an open file, which for a pidfd is the number of
@@ -959,6 +943,27 @@ mod tests {
         ] {
             assert!(!is_generic_tool(exe), "{exe}");
         }
+    }
+
+    /// The pidfd of the process that called `connect()` on `sock`.
+    fn peer_pidfd(sock: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+        let mut fd: libc::c_int = -1;
+        let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `fd` and `len` describe a c_int the kernel may write.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&raw mut fd).cast(),
+                &mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: on success the kernel installed a new descriptor we now own.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     #[test]
