@@ -7,6 +7,16 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Incremental state is large and of no use to a build that starts from
+  # a cache of the dependencies.
+  CARGO_INCREMENTAL: 0
+
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -19,7 +29,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git gcc libc6-dev libpam0g-dev \
-            libxkbcommon-dev pkgconf \
+            libxkbcommon-dev pkgconf zstd \
             dbus-daemon libsecret-tools python3-keyring \
             sway wtype wl-clipboard \
             libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1
@@ -34,6 +44,24 @@ jobs:
         run: |
           runuser -u ci -- sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --profile minimal --component rustfmt,clippy'
+          echo "version=$(runuser -u ci -- sh -c '. ~/.cargo/env && rustc -V' | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+        id: rust
+      # The crates and what was built of them. A change to Cargo.lock or
+      # to the compiler starts from the nearest older cache and saves a
+      # new one.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/ci/.cargo/registry
+            /home/ci/.cargo/git
+            target
+          key: check-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            check-${{ steps.rust.outputs.version }}-
+      - name: Give the cache to the user
+        run: |
+          mkdir -p target
+          chown -R ci: /home/ci target
       - name: Format
         run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo fmt --all --check'
       - name: Lint
@@ -58,7 +86,19 @@ jobs:
             libpam0g-dev libxkbcommon-dev pkgconf libcap2-bin
       - uses: actions/checkout@v4
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal
+        run: |
+          rustup toolchain install stable --profile minimal
+          echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+        id: rust
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: system-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            system-${{ steps.rust.outputs.version }}-
       # As the packages build it, and with what that is for looked at:
       # no path of the machine it was built on in what gets installed.
       - name: Build
