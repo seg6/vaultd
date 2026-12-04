@@ -1,13 +1,13 @@
-//! The prompt window and its conversation with the core.
+//! The prompt and its conversation with the core, whatever it is shown in.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Ui, ViewportCommand};
+use eframe::egui::Ui;
 use vaultd_proto::frame;
 use vaultd_proto::prompt::{PromptAnswer, PromptVerdict};
 
@@ -16,7 +16,7 @@ use crate::view::{Action, State, View};
 /// How the prompt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
-    /// The window never got far enough to end any other way.
+    /// It has not ended, or never got far enough to end any other way.
     None,
     Accepted,
     Cancelled,
@@ -32,7 +32,9 @@ struct Link {
 }
 
 impl Link {
-    fn start(sock: OwnedFd, ctx: egui::Context) -> Link {
+    /// `wake` is called, from another thread, when the core has said
+    /// something and [`Dialog::poll`] should run.
+    fn start(sock: OwnedFd, wake: impl Fn() + Send + 'static) -> Link {
         let sock = Arc::new(sock);
         let reader = Arc::clone(&sock);
         let (tx, verdicts) = mpsc::channel();
@@ -46,7 +48,7 @@ impl Link {
                 if tx.send(verdict).is_err() {
                     break;
                 }
-                ctx.request_repaint();
+                wake();
                 if last {
                     break;
                 }
@@ -64,53 +66,67 @@ impl Link {
 pub struct Dialog {
     view: View,
     link: Link,
-    ending: Arc<Mutex<Ending>>,
+    ending: Ending,
 }
 
 impl Dialog {
-    pub fn new(ctx: &egui::Context, view: View, sock: OwnedFd, ending: Arc<Mutex<Ending>>) -> Self {
+    pub fn new(view: View, sock: OwnedFd, wake: impl Fn() + Send + 'static) -> Self {
         Dialog {
             view,
-            link: Link::start(sock, ctx.clone()),
-            ending,
+            link: Link::start(sock, wake),
+            ending: Ending::None,
         }
     }
 
-    fn ended(&self) -> bool {
-        *self.ending.lock().expect("ending lock") != Ending::None
+    /// How the prompt ended, once it has. Whatever shows it closes then.
+    pub fn ending(&self) -> Ending {
+        self.ending
     }
 
-    fn finish(&mut self, ctx: &egui::Context, ending: Ending) {
+    pub fn ended(&self) -> bool {
+        self.ending != Ending::None
+    }
+
+    /// Whether what is behind the prompt's corners shows through.
+    pub fn round(&self) -> bool {
+        self.view.round()
+    }
+
+    fn finish(&mut self, ending: Ending) {
         self.view.wipe();
-        let mut slot = self.ending.lock().expect("ending lock");
-        if *slot == Ending::None {
-            *slot = ending;
+        if self.ending == Ending::None {
+            self.ending = ending;
         }
-        ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn cancel(&mut self, ctx: &egui::Context) {
+    pub fn cancel(&mut self) {
+        if self.ended() {
+            return;
+        }
         // The core treats a closed socket as a cancel too, so a failed send
         // changes nothing.
         let _ = self.link.send(&PromptAnswer::Cancel);
-        self.finish(ctx, Ending::Cancelled);
+        self.finish(Ending::Cancelled);
     }
 
-    fn submit(&mut self, ctx: &egui::Context) {
+    fn submit(&mut self) {
         let answer = self.view.answer();
         match self.link.send(&answer) {
             Ok(()) => {
                 self.view.state = State::Checking;
                 self.view.wrong = false;
             }
-            Err(_) => self.finish(ctx, Ending::Closed),
+            Err(_) => self.finish(Ending::Closed),
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Takes in what the core has said since the last call. It does not
+    /// need the prompt to be drawn: an answer from the core must not wait
+    /// for a window to be looked at.
+    pub fn poll(&mut self) {
         while let Ok(verdict) = self.link.verdicts.try_recv() {
             match verdict {
-                Some(PromptVerdict::Accepted) => self.finish(ctx, Ending::Accepted),
+                Some(PromptVerdict::Accepted) => self.finish(Ending::Accepted),
                 Some(PromptVerdict::WrongPassword) => {
                     self.view.state = State::Editing;
                     self.view.wrong = true;
@@ -121,7 +137,7 @@ impl Dialog {
                     self.view.state = State::Throttled(until);
                     self.view.wrong = false;
                 }
-                Some(PromptVerdict::Closed) | None => self.finish(ctx, Ending::Closed),
+                Some(PromptVerdict::Closed) | None => self.finish(Ending::Closed),
             }
         }
         if let State::Throttled(until) = self.view.state
@@ -131,37 +147,16 @@ impl Dialog {
             self.view.focus_field = true;
         }
     }
-}
 
-impl eframe::App for Dialog {
-    /// Runs even while the window is hidden and the compositor sends it no
-    /// frames: an answer from the core must not wait for the window to be
-    /// looked at.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll(ctx);
-        let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && !self.ended() {
-            self.cancel(ctx);
-        }
-    }
-
-    /// Nothing of the prompt's own behind its round corners.
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.view.round() {
-            [0.0; 4]
-        } else {
-            visuals.panel_fill.to_normalized_gamma_f32()
-        }
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    /// Draws the prompt and acts on what the user did.
+    pub fn show(&mut self, ui: &mut Ui) {
         let (action, _) = self.view.show(ui);
         if self.ended() {
             return;
         }
         match action {
-            Action::Cancel => self.cancel(ui.ctx()),
-            Action::Submit => self.submit(ui.ctx()),
+            Action::Cancel => self.cancel(),
+            Action::Submit => self.submit(),
             Action::None => {}
         }
     }

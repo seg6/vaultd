@@ -13,12 +13,13 @@ mod text;
 mod theme;
 mod view;
 mod widgets;
+mod window;
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use eframe::egui::{self, TextureOptions};
+use eframe::egui::{self, ColorImage, TextureOptions};
 use vaultd_proto::Class;
 use vaultd_proto::frame;
 use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptRequest};
@@ -26,6 +27,7 @@ use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptRequest};
 use dialog::{Dialog, Ending};
 use view::View;
 use widgets::Face;
+use window::Window;
 
 const USAGE: &str = "\
 Usage: vault-prompt --fd N
@@ -105,6 +107,24 @@ fn run() -> Result<ExitCode, String> {
         .unwrap_or_else(|| text::fallback_name(&request.subject));
     let height = view::measure(&request, &fonts, &name);
 
+    let code = show_window(request, fonts, known.icon, &name, height, sock);
+    // The window owned the socket; it is closed by now, which ends a demo
+    // core.
+    if let Some(core) = core {
+        let _ = core.join();
+    }
+    Ok(code)
+}
+
+/// Shows the prompt as a window of its own and returns when it is closed.
+fn show_window(
+    request: PromptRequest,
+    fonts: theme::Fonts,
+    icon: Option<ColorImage>,
+    name: &str,
+    height: f32,
+    sock: OwnedFd,
+) -> ExitCode {
     // The prompt has no title bar or frame on any desktop: it draws its own
     // outline. Its corners are round where what is behind them can show
     // through, which a Wayland compositor always allows and an X server
@@ -133,42 +153,38 @@ fn run() -> Result<ExitCode, String> {
     };
     let shown = {
         let ending = Arc::clone(&ending);
-        let class = request.subject.class;
+        let name = name.to_owned();
         eframe::run_native(
             &text::app_title(),
             options,
             Box::new(move |cc| {
-                let ctx = &cc.egui_ctx;
-                fonts.install(ctx);
-                let strong = fonts.strong;
-                let face = match (known.icon, class) {
-                    (Some(icon), _) => {
-                        Face::Icon(ctx.load_texture("requester", icon, TextureOptions::LINEAR))
-                    }
-                    (None, Class::Interpreter) => Face::Unnamed(">_"),
-                    (None, Class::Opaque) => Face::Unnamed("?"),
-                    (None, _) => {
-                        Face::Letter(name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?'))
-                    }
-                };
-                let view = View::new(request, strong, name, face, round);
-                Ok(Box::new(Dialog::new(ctx, view, sock, ending)))
+                let ctx = cc.egui_ctx.clone();
+                fonts.install(&ctx);
+                let face = face_of(&ctx, icon, request.subject.class, &name);
+                let view = View::new(request, fonts.strong, name, face, round);
+                let wake = move || ctx.request_repaint();
+                Ok(Box::new(Window::new(Dialog::new(view, sock, wake), ending)))
             }),
         )
     };
-    // The dialog owned the socket; it is closed by now, which ends a demo core.
-    if let Some(core) = core {
-        let _ = core.join();
-    }
 
     let ending = *ending.lock().expect("ending lock");
     match (shown, ending) {
-        (_, Ending::Accepted | Ending::Cancelled | Ending::Closed) => Ok(ExitCode::SUCCESS),
-        (Ok(()), Ending::None) => Ok(ExitCode::SUCCESS),
         (Err(err), Ending::None) => {
             eprintln!("vault-prompt: cannot show a window: {err}");
-            Ok(ExitCode::from(EXIT_NO_DISPLAY))
+            ExitCode::from(EXIT_NO_DISPLAY)
         }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// What stands for the requesting program at the top of the prompt.
+fn face_of(ctx: &egui::Context, icon: Option<ColorImage>, class: Class, name: &str) -> Face {
+    match (icon, class) {
+        (Some(icon), _) => Face::Icon(ctx.load_texture("requester", icon, TextureOptions::LINEAR)),
+        (None, Class::Interpreter) => Face::Unnamed(">_"),
+        (None, Class::Opaque) => Face::Unnamed("?"),
+        (None, _) => Face::Letter(name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?')),
     }
 }
 
