@@ -9,16 +9,22 @@ publish.workspace = true
 description = "Consent prompt for the vaultd secret store"
 
 [dependencies]
+accesskit_unix.workspace = true
 eframe.workspace = true
 egui_system_font_provider.workspace = true
 fluent-bundle.workspace = true
 fontique.workspace = true
+glutin.workspace = true
 image.workspace = true
 libc.workspace = true
+raw-window-handle.workspace = true
+smithay-client-toolkit.workspace = true
 unic-langid.workspace = true
 vaultd-proto = { path = "../vaultd-proto" }
+wayland-backend.workspace = true
 zbus.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 vaultd = { path = "../vaultd" }

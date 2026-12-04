@@ -9,6 +9,8 @@ mod app;
 mod demo;
 mod dialog;
 mod field;
+mod keys;
+mod overlay;
 mod text;
 mod theme;
 mod view;
@@ -25,17 +27,21 @@ use vaultd_proto::frame;
 use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptRequest};
 
 use dialog::{Dialog, Ending};
+use overlay::Unavailable;
 use view::View;
 use widgets::Face;
 use window::Window;
 
 const USAGE: &str = "\
-Usage: vault-prompt --fd N
-       vault-prompt --demo KIND[:CLASS] [LABEL...]
+Usage: vault-prompt [--window] --fd N
+       vault-prompt [--window] --demo KIND[:CLASS] [LABEL...]
 
 Shows one consent prompt for the vaultd core.
 
   --fd N       Socket inherited from the core.
+  --window     Show an ordinary window even where the compositor would let
+               the prompt be an overlay that keeps the keyboard. Setting
+               VAULT_PROMPT_WINDOW in the core's environment does the same.
   --demo SPEC  Show a made-up request without a core. KIND is unlock or
                access; CLASS is package, system, sandboxed, user-binary,
                interpreter or opaque. The password is \"demo\".
@@ -55,7 +61,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    let window = args.next_if(|arg| arg == "--window").is_some()
+        || std::env::var_os("VAULT_PROMPT_WINDOW").is_some_and(|value| !value.is_empty());
     let (sock, core) = match args.next().as_deref() {
         Some("--fd") => {
             let fd: RawFd = args
@@ -107,13 +115,50 @@ fn run() -> Result<ExitCode, String> {
         .unwrap_or_else(|| text::fallback_name(&request.subject));
     let height = view::measure(&request, &fonts, &name);
 
-    let code = show_window(request, fonts, known.icon, &name, height, sock);
-    // The window owned the socket; it is closed by now, which ends a demo
-    // core.
+    // Where the compositor lets it, the prompt is an overlay that keeps the
+    // keyboard. Everywhere else, and when asked to, it is a window.
+    let overlay = if window {
+        Err(Unavailable::Absent)
+    } else {
+        overlay::open(height)
+    };
+    let overlay = match overlay {
+        Ok(overlay) => overlay,
+        Err(why) => {
+            if let Unavailable::Failed(why) = why {
+                eprintln!("vault-prompt: no overlay, showing a window: {why}");
+            }
+            let code = show_window(request, fonts, known.icon, &name, height, sock);
+            // The window owned the socket; it is closed by now, which ends
+            // a demo core.
+            if let Some(core) = core {
+                let _ = core.join();
+            }
+            return Ok(code);
+        }
+    };
+    let ctx = overlay.ctx().clone();
+    fonts.install(&ctx);
+    let face = face_of(&ctx, known.icon, request.subject.class, &name);
+    let view = View::new(request, fonts.strong, name, face, true);
+    let mut dialog = Dialog::new(view, sock, overlay.waker());
+    let shown = overlay.run(&mut dialog);
+    if shown.is_err() {
+        // Nobody can answer a prompt that is not there.
+        dialog.cancel();
+    }
+    let ending = dialog.ending();
+    drop(dialog);
     if let Some(core) = core {
         let _ = core.join();
     }
-    Ok(code)
+    match (shown, ending) {
+        (Err(err), _) => {
+            eprintln!("vault-prompt: the prompt went away: {err}");
+            Ok(ExitCode::from(EXIT_NO_DISPLAY))
+        }
+        (Ok(()), _) => Ok(ExitCode::SUCCESS),
+    }
 }
 
 /// Shows the prompt as a window of its own and returns when it is closed.

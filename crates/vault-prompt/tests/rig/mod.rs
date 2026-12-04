@@ -1,0 +1,316 @@
+//! A headless sway for a test to show the prompt in.
+//!
+//! The tests need `sway` and `wtype`, and say so and pass without them. With
+//! `VAULTD_REQUIRE_SWAY` set they fail instead, which is for machines that
+//! are meant to have both.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use smithay_client_toolkit::reexports::client::globals::{GlobalListContents, registry_queue_init};
+use smithay_client_toolkit::reexports::client::protocol::wl_pointer::ButtonState;
+use smithay_client_toolkit::reexports::client::protocol::wl_registry;
+use smithay_client_toolkit::reexports::client::{
+    Connection, Dispatch, EventQueue, QueueHandle, delegate_noop,
+};
+use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+
+pub const PROMPT: &str = env!("CARGO_BIN_EXE_vault-prompt");
+pub const PATIENCE: Duration = Duration::from_secs(15);
+const SCREEN: (u32, u32) = (1280, 800);
+/// The left button, as input devices number it.
+const BTN_LEFT: u32 = 0x110;
+
+pub fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+/// Says why a test is not run, or fails where it has to run.
+pub fn skip(why: &str) {
+    assert!(std::env::var_os("VAULTD_REQUIRE_SWAY").is_none(), "{why}");
+    eprintln!("{why}");
+}
+
+/// Waits until `done` says so, and gives up loudly.
+pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// A prompt that was started, and what it said when it ended.
+pub struct Prompt(Child);
+
+impl Prompt {
+    pub fn running(&mut self) -> bool {
+        self.0.try_wait().expect("wait for the prompt").is_none()
+    }
+
+    /// Waits for the prompt to end by itself and returns what the demo
+    /// core printed: `accepted`, `cancelled` or `closed`.
+    pub fn outcome(mut self) -> String {
+        wait_for("the prompt to end", || !self.running());
+        let mut said = String::new();
+        let mut stderr = self.0.stderr.take().expect("stderr");
+        stderr.read_to_string(&mut said).expect("read stderr");
+        said
+    }
+}
+
+impl Drop for Prompt {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A headless sway with a directory, a socket and a keyboard of its own.
+pub struct Sway {
+    pub dir: PathBuf,
+    sway: Child,
+    keyboard: Option<Child>,
+}
+
+impl Sway {
+    /// Starts one, or says why not and returns nothing.
+    pub fn start(name: &str) -> Option<Sway> {
+        let missing: Vec<&str> = ["sway", "swaymsg", "wtype"]
+            .into_iter()
+            .filter(|program| !on_path(program))
+            .collect();
+        if !missing.is_empty() {
+            skip(&format!(
+                "not run: no {} on this machine",
+                missing.join(", ")
+            ));
+            return None;
+        }
+
+        // Socket paths are short, so the directory is too.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sway-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("make a runtime directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("make it private");
+        let config = dir.join("config");
+        let (width, height) = SCREEN;
+        fs::write(
+            &config,
+            format!("output HEADLESS-1 resolution {width}x{height} scale 1\nxwayland disable\n"),
+        )
+        .expect("write sway's configuration");
+
+        let sway = Command::new("sway")
+            .arg("--config")
+            .arg(&config)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("SWAYSOCK", dir.join("sway.sock"))
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env_remove("I3SOCK")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start sway");
+        let mut rig = Sway {
+            dir,
+            sway,
+            keyboard: None,
+        };
+        wait_for("sway's sockets", || {
+            assert!(
+                rig.sway.try_wait().expect("wait for sway").is_none(),
+                "sway did not stay up"
+            );
+            rig.dir.join("wayland-1").exists() && rig.dir.join("sway.sock").exists()
+        });
+        // A headless seat has no keyboard until a program brings one, and
+        // `wtype` takes its own away again when it is done. This one stays
+        // for the whole test, the way a real keyboard does.
+        let keyboard = rig.command("wtype").args(["-s", "600000", ""]).spawn();
+        rig.keyboard = Some(keyboard.expect("start a keyboard"));
+        sleep(Duration::from_millis(300));
+        Some(rig)
+    }
+
+    /// A command that runs inside this compositor and nowhere else.
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .env("SWAYSOCK", self.dir.join("sway.sock"))
+            // The prompt asks the desktop for its colour scheme. There is
+            // no desktop here, and the one outside is none of its business.
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env_remove("AT_SPI_BUS_ADDRESS");
+        command
+    }
+
+    pub fn prompt(&self, args: &[&str]) -> Prompt {
+        let child = self
+            .command(PROMPT)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the prompt");
+        Prompt(child)
+    }
+
+    pub fn ask(&self, kind: &str) -> Value {
+        let output = self
+            .command("swaymsg")
+            .args(["--raw", "--type", kind])
+            .output()
+            .expect("ask sway");
+        serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
+    }
+
+    /// Where the prompt's overlays are: left, top, width and height.
+    pub fn overlays(&self) -> Vec<[i64; 4]> {
+        let outputs = self.ask("get_outputs");
+        let surfaces = outputs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|output| output["layer_shell_surfaces"].as_array())
+            .flatten();
+        surfaces
+            .filter(|surface| surface["namespace"] == "vault-prompt")
+            .filter(|surface| surface["layer"] == "overlay")
+            .map(|surface| {
+                let side = |name: &str| surface["extent"][name].as_i64().unwrap_or(0);
+                [side("x"), side("y"), side("width"), side("height")]
+            })
+            .collect()
+    }
+
+    /// How many windows the prompt has, and whether one has the focus.
+    pub fn windows(&self) -> (usize, bool) {
+        fn walk(node: &Value, found: &mut (usize, bool)) {
+            if node["app_id"] == "vault-prompt" {
+                found.0 += 1;
+                found.1 |= node["focused"] == true;
+            }
+            for children in ["nodes", "floating_nodes"] {
+                for child in node[children].as_array().into_iter().flatten() {
+                    walk(child, found);
+                }
+            }
+        }
+        let mut found = (0, false);
+        walk(&self.ask("get_tree"), &mut found);
+        found
+    }
+
+    /// Starts a prompt that is an overlay and waits until it is shown.
+    pub fn overlay(&self, args: &[&str]) -> Prompt {
+        let before = self.overlays().len();
+        let prompt = self.prompt(args);
+        wait_for("an overlay", || self.overlays().len() > before);
+        // Shown is not yet drawn and listening.
+        sleep(Duration::from_millis(300));
+        prompt
+    }
+
+    /// Starts a prompt that is a window and waits until it has the focus.
+    pub fn window(&self, args: &[&str]) -> Prompt {
+        let before = self.windows().0;
+        let mut with_window = vec!["--window"];
+        with_window.extend(args);
+        let prompt = self.prompt(&with_window);
+        wait_for("a window", || self.windows().0 > before);
+        sleep(Duration::from_millis(300));
+        prompt
+    }
+
+    pub fn wtype(&self, args: &[&str]) {
+        let status = self
+            .command("wtype")
+            .args(args)
+            .status()
+            .expect("run wtype");
+        assert!(status.success(), "wtype {args:?} failed");
+        sleep(Duration::from_millis(100));
+    }
+
+    pub fn type_text(&self, text: &str) {
+        self.wtype(&[text]);
+    }
+
+    pub fn press(&self, key: &str) {
+        self.wtype(&["-k", key]);
+    }
+
+    /// Clicks the left button at a place on the screen.
+    pub fn click(&self, x: i64, y: i64) {
+        let socket = UnixStream::connect(self.dir.join("wayland-1")).expect("reach sway");
+        let conn = Connection::from_socket(socket).expect("talk to sway");
+        let (globals, mut queue): (_, EventQueue<Mouse>) =
+            registry_queue_init(&conn).expect("sway's globals");
+        let qh = queue.handle();
+        let manager: ZwlrVirtualPointerManagerV1 =
+            globals.bind(&qh, 1..=2, ()).expect("a virtual pointer");
+        let pointer = manager.create_virtual_pointer(None, &qh, ());
+        let (width, height) = SCREEN;
+        let mut step = |act: &dyn Fn(&ZwlrVirtualPointerV1)| {
+            act(&pointer);
+            pointer.frame();
+            queue.roundtrip(&mut Mouse).expect("sway's answer");
+            sleep(Duration::from_millis(150));
+        };
+        step(&|pointer| pointer.motion_absolute(0, x as u32, y as u32, width, height));
+        step(&|pointer| pointer.button(10, BTN_LEFT, ButtonState::Pressed));
+        step(&|pointer| pointer.button(20, BTN_LEFT, ButtonState::Released));
+        pointer.destroy();
+        queue.roundtrip(&mut Mouse).expect("sway's answer");
+    }
+}
+
+impl Drop for Sway {
+    fn drop(&mut self) {
+        for child in self.keyboard.iter_mut().chain([&mut self.sway]) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The test's own Wayland client, which only moves a pointer.
+struct Mouse;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Mouse {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(Mouse: ZwlrVirtualPointerManagerV1);
+delegate_noop!(Mouse: ZwlrVirtualPointerV1);

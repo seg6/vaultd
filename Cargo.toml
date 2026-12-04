@@ -33,6 +33,7 @@ publish = false
 description = "A split secret store for the Linux desktop with per-client attribution, consent and grants"
 
 [workspace.dependencies]
+accesskit_unix = "0.24"
 aes = "0.9"
 argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
@@ -43,20 +44,24 @@ clap_complete = "4.6"
 egui_system_font_provider = "0.38"
 fluent-bundle = "0.16"
 fontique = "0.13"
+glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
 hkdf = "0.13"
 hmac = "0.13"
 libc = "0.2"
 num-bigint = "0.4"
+raw-window-handle = "0.6"
 rpassword = "7.5"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop", "xkbcommon"] }
 thiserror = "2.0"
 toml = "1.2"
 unic-langid = "0.9"
+wayland-backend = { version = "0.3", features = ["client_system"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 zeroize = "1.8"
 

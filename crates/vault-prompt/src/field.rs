@@ -16,7 +16,7 @@ use crate::theme::{BODY, CONTROL_HEIGHT, RADIUS};
 use crate::widgets::{Look, lock};
 
 /// Bytes of password accepted. The buffer is allocated once at this size.
-const LIMIT: usize = 1024;
+pub const LIMIT: usize = 1024;
 
 const HEIGHT: f32 = CONTROL_HEIGHT;
 const DOT_RADIUS: f32 = 3.5;
