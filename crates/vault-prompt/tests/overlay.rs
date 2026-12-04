@@ -74,11 +74,13 @@ fn the_keyboard_works_the_overlay_and_escape_gives_it_back() {
     let prompt = sway.overlay(&["--demo", "unlock"]);
     sway.press("Tab");
     sway.press("space");
-    assert!(prompt.outcome().contains("demo: cancelled"));
+    let said = prompt.outcome();
+    assert!(said.contains("demo: cancelled"), "{said}");
 
     let prompt = sway.overlay(&["--demo", "unlock"]);
     sway.press("Escape");
-    assert!(prompt.outcome().contains("demo: cancelled"));
+    let said = prompt.outcome();
+    assert!(said.contains("demo: cancelled"), "{said}");
     wait_for("the overlay to go", || sway.overlays().is_empty());
 
     // With the overlay gone, the keyboard is the next window's again.

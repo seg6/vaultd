@@ -5,7 +5,7 @@
 //! `demo`. What happened is reported on standard error, one line, never
 //! including the password.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::thread::{self, JoinHandle};
@@ -191,9 +191,16 @@ pub fn start(request: PromptRequest) -> io::Result<(OwnedFd, JoinHandle<()>)> {
             Ok(line) => line,
             Err(err) => format!("error: {err}"),
         };
-        eprintln!("demo: {line}");
+        say(&line);
     });
     Ok((ours.into(), core))
+}
+
+/// Writes one line of the stand-in's account to standard error in a
+/// single write. `eprintln!` writes its parts one by one, and the Wayland
+/// library's debug output, which the tests turn on, can land between them.
+fn say(line: &str) {
+    let _ = io::stderr().write_all(format!("demo: {line}\n").as_bytes());
 }
 
 fn serve(sock: &UnixStream, request: &PromptRequest) -> io::Result<String> {
@@ -217,7 +224,7 @@ fn serve(sock: &UnixStream, request: &PromptRequest) -> io::Result<String> {
                     return Ok(format!("accepted {lifetime:?}"));
                 }
                 wrong += 1;
-                eprintln!("demo: wrong password ({} bytes)", password.len());
+                say(&format!("wrong password ({} bytes)", password.len()));
                 if wrong % 3 == 0 {
                     send(PromptVerdict::Throttled { seconds: 3 })?;
                 } else {
