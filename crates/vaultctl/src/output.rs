@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::sync::OnceLock;
 
 use vaultd_proto::{
-    AuditEntry, ConsentInfo, GrantInfo, KeyUse, Lifetime, ObjectMatch, SubjectMatch, SubjectSummary,
+    AuditEntry, ConsentInfo, GrantInfo, KeyUse, ObjectMatch, SubjectMatch, SubjectSummary,
 };
 
 /// Number of id digits shown in tables. Commands accept any unique prefix.
@@ -126,6 +126,18 @@ pub fn error(message: &str) {
     );
 }
 
+/// The same for a message of several lines that this program wrote
+/// itself, about a file the user gave it. Only the line breaks are kept.
+pub fn error_lines(message: &str) {
+    let on = colour_err();
+    let lines: Vec<String> = message.lines().map(plain).collect();
+    eprintln!(
+        "{} {}",
+        styled(on, Paint::Red, &styled(on, Paint::Bold, "vaultctl:")),
+        lines.join("\n")
+    );
+}
+
 /// The colour of a word in a column that holds a state.
 fn tint(header: &str, cell: &str) -> Option<Paint> {
     if !matches!(header, "ACCESS" | "OUTCOME") {
@@ -187,14 +199,6 @@ pub fn done(message: &str) {
     println!("{}", paint(Paint::Green, &plain(message)));
 }
 
-/// The same, on a terminal only. For commands that scripts run and that
-/// have nothing to print but that they worked.
-pub fn quiet_done(message: &str) {
-    if std::io::stdout().is_terminal() {
-        done(message);
-    }
-}
-
 /// Prints `name: value` pairs with the values aligned.
 pub fn fields(pairs: &[(&str, String)]) {
     let width = pairs.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
@@ -253,16 +257,6 @@ pub fn count(n: usize, what: &str) -> String {
     match n {
         1 => format!("1 {what}"),
         n => format!("{n} {what}s"),
-    }
-}
-
-/// How long access of a lifetime lasts, to end a sentence with.
-pub fn lasting(lifetime: Lifetime) -> &'static str {
-    match lifetime {
-        Lifetime::Once => "for one use",
-        Lifetime::Process => "until the program exits",
-        Lifetime::Session => "until the store locks",
-        Lifetime::Persistent => "until revoked",
     }
 }
 

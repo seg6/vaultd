@@ -60,7 +60,9 @@ struct Cli {
     owner: Option<String>,
 
     /// Read the store password from this file descriptor instead of the
-    /// terminal
+    /// terminal. Each prompt reads the next line: the password first, then
+    /// a new password, recovery code or backup passphrase if the command
+    /// asks for one
     #[arg(long, global = true, value_name = "FD", help_heading = GLOBAL)]
     password_fd: Option<i32>,
 
@@ -526,8 +528,11 @@ fn pick(text: &str, known: impl Iterator<Item = Id>, what: &str) -> Result<Id> {
     if let Ok(id) = text.parse::<Id>() {
         return Ok(id);
     }
+    let typed = text;
     let text = text.to_ascii_lowercase();
     let mut matches = known.filter(|id| id.to_string().starts_with(&text));
+    // Messages show what the user typed, as they typed it.
+    let text = typed;
     match (matches.next(), matches.next()) {
         (Some(id), None) if text.len() >= 4 => Ok(id),
         (Some(_), None) => Err(Failure(format!(
@@ -654,8 +659,6 @@ fn run(cli: Cli) -> Result<()> {
             let password = session.new_password("New password")?;
             match session.call(Call::Init(Init { password }))? {
                 Reply::Init(init) => {
-                    output::done("Store created and unlocked.");
-                    println!();
                     println!(
                         "Recovery code: {}",
                         output::paint(Paint::Bold, &init.recovery_code)
@@ -695,13 +698,10 @@ fn run(cli: Cli) -> Result<()> {
             session.unlock(credential)?;
             if recovery {
                 println!("Store unlocked. Set a new password with `vaultctl passwd --recovery`.");
-            } else {
-                output::quiet_done("Store unlocked.");
             }
         }
         Command::Lock => {
             session.call(Call::Lock)?;
-            output::quiet_done("Store locked.");
         }
         Command::Passwd { recovery } => {
             if recovery {
@@ -712,7 +712,6 @@ fn run(cli: Cli) -> Result<()> {
             }
             let password = session.new_password("New password")?;
             session.call(Call::SetPassword(SetPassword { password }))?;
-            output::quiet_done("Password changed.");
         }
         Command::Collection(command) => collection(&mut session, command)?,
         Command::Item(command) => item(&mut session, command)?,
@@ -813,12 +812,9 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
         CollectionCommand::Delete { collection } => {
             let id = collection_id(session, &collection)?;
             session.request(|| Call::DeleteCollection(ById { id }))?;
-            output::quiet_done("Collection deleted.");
         }
         CollectionCommand::Alias {
-            name,
-            collection,
-            remove,
+            name, collection, ..
         } => {
             let target = match collection {
                 Some(text) => Some(collection_id(session, &text)?),
@@ -830,11 +826,6 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
                     collection: target,
                 })
             })?;
-            output::quiet_done(if remove {
-                "Alias removed."
-            } else {
-                "Alias set."
-            });
         }
     }
     Ok(())
@@ -957,7 +948,6 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
         ItemCommand::Rm { item } => {
             let id = item_id(session, &item)?;
             session.request(|| Call::DeleteItem(ById { id }))?;
-            output::quiet_done("Item deleted.");
         }
     }
     Ok(())
@@ -1015,7 +1005,6 @@ fn ssh(session: &mut Session, command: SshCommand) -> Result<()> {
                 None => pick(&key, keys.iter().map(|known| known.id), "key")?,
             };
             session.request(|| Call::DeleteItem(ById { id }))?;
-            output::quiet_done("Key deleted.");
         }
         SshCommand::Add { .. } | SshCommand::Socket => {
             unreachable!("handled before the core was reached")
@@ -1085,13 +1074,7 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
         other => return Err(unexpected(&other).into()),
     };
     match (done.state, answer) {
-        (ConsentState::Granted, _) if done.unlock => output::done("Store unlocked."),
-        (ConsentState::Granted, _) => output::done(&format!(
-            "Allowed {} {}.",
-            output::count(done.granted.len(), "item"),
-            done.lifetime.map_or("", output::lasting)
-        )),
-        (ConsentState::Dismissed, false) => output::done("Request denied."),
+        (ConsentState::Granted, _) | (ConsentState::Dismissed, false) => {}
         (ConsentState::Denied, _) => {
             return Err(Failure::new(
                 "request denied: the policy forbids it, or the program changed after it asked",
@@ -1117,7 +1100,6 @@ fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
             let known = list(session)?;
             let id = pick(&grant, known.iter().map(|g| g.id), "grant")?;
             session.request(|| Call::RevokeGrant(ById { id }))?;
-            output::quiet_done("Grant revoked.");
         }
         GrantCommand::Add {
             exe,
@@ -1157,10 +1139,20 @@ fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
         PolicyCommand::Set { file, allow_empty } => {
             let text = std::fs::read_to_string(&file)
                 .map_err(|err| Failure(format!("cannot read {}: {err}", file.display())))?;
-            let policy: Policy = toml::from_str(&text)
-                .map_err(|err| Failure(format!("{}: {err}", file.display())))?;
-            let rules = policy.rules.len();
-            if rules == 0 && !allow_empty {
+            let policy: Policy = match toml::from_str(&text) {
+                Ok(policy) => policy,
+                Err(err) => {
+                    // The parser points at the line of the user's own file
+                    // over several lines, and they are kept.
+                    output::error_lines(&format!(
+                        "{} is not valid, nothing was changed: {}",
+                        file.display(),
+                        err.to_string().trim_end()
+                    ));
+                    return Err(Failure::new(""));
+                }
+            };
+            if policy.rules.is_empty() && !allow_empty {
                 return Err(Failure(format!(
                     "{} has no rules. Pass --allow-empty if that is intended.",
                     file.display()
@@ -1171,16 +1163,18 @@ fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
                     policy: policy.clone(),
                 })
             })?;
-            output::done(&format!(
-                "Policy replaced: {} now apply.",
-                output::count(rules, "rule")
-            ));
         }
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
+    // Output that goes to a reader who stopped reading, as `head` does,
+    // ends the program quietly instead of failing every write after it.
+    // The socket to the core and the D-Bus connections send with
+    // MSG_NOSIGNAL and are not affected.
+    // SAFETY: before any thread is started; SIG_DFL is always valid.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure(msg)) => {

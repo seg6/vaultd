@@ -41,6 +41,8 @@ pub struct Session {
     client: Client,
     pub hello: HelloReply,
     password_fd: Option<i32>,
+    /// How many lines were read from the descriptor so far.
+    lines_read: usize,
     /// Whether the password was already presented on this connection.
     elevated: bool,
     /// The password that was presented, for the commands that need it
@@ -81,6 +83,15 @@ fn read_line(fd: i32) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
+/// Whether a read failed because this process has no terminal: started
+/// by a service, a cron job or another program without one.
+fn no_terminal(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENXIO | libc::ENOTTY | libc::ENODEV | libc::ENOENT)
+    )
+}
+
 impl Session {
     pub fn connect(socket: &Path, password_fd: Option<i32>) -> Result<Session> {
         // Before anything is opened here: a number that is not open now
@@ -102,6 +113,7 @@ impl Session {
             client,
             hello,
             password_fd,
+            lines_read: 0,
             elevated: false,
             presented: None,
         })
@@ -113,16 +125,29 @@ impl Session {
         if let Some(fd) = self.password_fd {
             let line = read_line(fd)
                 .map_err(|err| Failure(format!("cannot read file descriptor {fd}: {err}")))?;
+            self.lines_read += 1;
             if line.is_empty() {
-                return Err(Failure(format!(
-                    "file descriptor {fd} has no {} on it",
-                    prompt.to_lowercase()
-                )));
+                let what = prompt.to_lowercase();
+                return Err(Failure(match self.lines_read {
+                    1 => format!("file descriptor {fd} has no {what} on it"),
+                    nth => format!(
+                        "file descriptor {fd} has no {what} on it. Each prompt reads the \
+                         next line, so put it on line {nth}."
+                    ),
+                }));
             }
             return Ok(Secret::new(line));
         }
-        let typed = rpassword::prompt_password(format!("{prompt}: "))
-            .map_err(|err| Failure(format!("cannot read the {}: {err}", prompt.to_lowercase())))?;
+        let what = prompt.to_lowercase();
+        let typed = rpassword::prompt_password(format!("{prompt}: ")).map_err(|err| {
+            if no_terminal(&err) {
+                Failure(format!(
+                    "no terminal to ask for the {what} on. Pass it with --password-fd."
+                ))
+            } else {
+                Failure(format!("cannot read the {what}: {err}"))
+            }
+        })?;
         Ok(Secret::new(typed.into_bytes()))
     }
 
@@ -145,8 +170,13 @@ impl Session {
     /// typed without echo.
     pub fn secret_to_store(&self) -> Result<Secret> {
         if io::stdin().is_terminal() {
-            let typed = rpassword::prompt_password("Secret: ")
-                .map_err(|err| Failure(format!("cannot read the secret: {err}")))?;
+            let typed = rpassword::prompt_password("Secret: ").map_err(|err| {
+                if no_terminal(&err) {
+                    Failure::new("no terminal to type the secret on. Pipe it in on standard input.")
+                } else {
+                    Failure(format!("cannot read the secret: {err}"))
+                }
+            })?;
             return Ok(Secret::new(typed.into_bytes()));
         }
         // Room for the largest secret and one byte more, set aside at

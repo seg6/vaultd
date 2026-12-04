@@ -208,7 +208,7 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
     assert!(
         !daemon
             .with_password(&["item", "list"], "pw\n")
-            .contains("Mail")
+            .contains("Post")
     );
 }
 
@@ -279,14 +279,23 @@ fn policy_round_trips_as_toml_and_bad_files_change_nothing() {
     }
     assert_eq!(daemon.with_password(&["policy", "show"], "pw\n"), shown);
 
+    // What the parser says about the user's file keeps its lines.
+    std::fs::write(&file, "[[rule]]\naction = \"maybe\"\n").unwrap();
+    let ran = daemon.run(&["--password-fd", "0", "policy", "set", path], "pw\n");
+    assert!(!ran.ok);
+    assert!(
+        ran.stderr.contains("is not valid, nothing was changed")
+            && ran.stderr.contains("\n2 | action = \"maybe\"\n")
+            && !ran.stderr.contains('?'),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(ran.stderr.matches("vaultctl:").count(), 1, "{}", ran.stderr);
+
     // The shown policy is valid input; add a rule that refuses this tool.
     let deny = "\n[[rule]]\nsubject.exe = \"*/vaultctl\"\nop = [\"read\"]\naction = \"deny\"\n";
     std::fs::write(&file, format!("{shown}{deny}")).unwrap();
-    assert!(
-        daemon
-            .with_password(&["policy", "set", path], "pw\n")
-            .contains("4 rules")
-    );
+    assert_eq!(daemon.with_password(&["policy", "set", path], "pw\n"), "");
     let refused = daemon.run(&["--password-fd", "0", "item", "get", &id], "pw\n");
     assert!(!refused.ok);
     assert!(refused.stderr.contains("denies"), "{}", refused.stderr);
@@ -399,10 +408,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
         allowed.contains("wants to:") && allowed.contains("read 1 item"),
         "{allowed}"
     );
-    assert!(
-        allowed.contains("Allowed 1 item until the store locks."),
-        "{allowed}"
-    );
+    assert!(!allowed.contains("Allowed"), "{allowed}");
     let done = outcome(&mut program, &ticket.id);
     assert_eq!(done.state, ConsentState::Granted);
     assert_eq!(done.lifetime, Some(Lifetime::Session));
@@ -416,11 +422,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
     daemon.with_password(&["unlock"], "pw\n");
     let ticket = ask(&mut program);
     let denied = daemon.run(&["consent", "deny"], "");
-    assert!(
-        denied.ok && denied.stdout.contains("Request denied."),
-        "{}",
-        denied.stderr
-    );
+    assert!(denied.ok && denied.stdout.is_empty(), "{}", denied.stderr);
     assert_eq!(
         outcome(&mut program, &ticket.id).state,
         ConsentState::Dismissed
@@ -456,6 +458,17 @@ fn a_store_is_checked_backed_up_and_restored() {
         "{checked}"
     );
     assert!(checked.contains("Every item decrypts"), "{checked}");
+    // A store that was locked for the check is locked after it.
+    assert!(source.run(&["lock"], "").ok);
+    source.with_password(&["check"], "pw\n");
+    let status = source.run(&["status"], "").stdout;
+    assert!(
+        status.contains("locked") && !status.contains("unlocked"),
+        "{status}"
+    );
+    let wrong = source.run(&["--password-fd", "0", "check"], "nope\n");
+    assert!(!wrong.ok);
+    source.with_password(&["unlock"], "pw\n");
 
     // The backup: encrypted under the store password, readable by its
     // owner only, and nothing else left lying around.
@@ -535,6 +548,20 @@ fn a_store_is_checked_backed_up_and_restored() {
         "{listed}"
     );
     let again = target.with_password(&["import", "--passphrase", &path(&own)], "other\nphrase\n");
+    // The descriptor has one line for each prompt, and says which is
+    // missing.
+    let short = target.run(
+        &["--password-fd", "0", "import", "--passphrase", &path(&own)],
+        "other\n",
+    );
+    assert!(!short.ok);
+    assert!(
+        short.stderr.contains(
+            "has no backup passphrase on it. Each prompt reads the next line, so put it on line 2."
+        ),
+        "{}",
+        short.stderr
+    );
     assert!(again.contains("Nothing to import"), "{again}");
 
     let wrong = target.run(
@@ -1004,4 +1031,68 @@ fn doctor_tries_the_process_that_answers_and_not_the_one_that_made_the_socket() 
         maker.id(),
         looked.stdout
     );
+}
+
+#[test]
+fn output_to_a_reader_that_stopped_reading_ends_quietly() {
+    let daemon = Daemon::start("pipe");
+    daemon.init();
+    for args in [&["completions", "bash"][..], &["item", "list"][..]] {
+        // A pipe nobody reads from any more, as after `head` exits.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let ran = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+            .arg("--socket")
+            .arg(&daemon.socket)
+            .args(["--password-fd", "0"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ran = ran;
+        ran.stdin.take().unwrap().write_all(b"pw\n").unwrap();
+        let output = ran.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.is_empty(), "{args:?}: {said}");
+    }
+}
+
+#[test]
+fn without_a_terminal_the_password_is_asked_for_with_password_fd() {
+    let daemon = Daemon::start("notty");
+    daemon.init();
+    let id = daemon.add("Mail", &["service=mail"], "hunter2");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultctl"));
+    command
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args(["item", "get", &id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: setsid only, in the child, before the program is replaced:
+    // a process of a new session has no controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "vaultctl: no terminal to ask for the password on. Pass it with --password-fd.\n"
+    );
+}
+
+#[test]
+fn a_collection_that_is_not_there_is_named_as_typed() {
+    let daemon = Daemon::start("spelling");
+    daemon.init();
+    let ran = daemon.run(&["item", "list", "-c", "Work"], "");
+    assert!(!ran.ok);
+    assert_eq!(ran.stderr, "vaultctl: no collection matches Work\n");
 }

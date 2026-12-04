@@ -12,7 +12,7 @@ use vaultd_proto::client::unexpected;
 use vaultd_proto::{
     Backup, BackupCollection, BackupItem, Call, ClientError, ErrorCode, Export, Exported,
     GrantInfo, Import, Imported, MetadataMode, ObjectMatch, Ops, Origin, Policy, Reply, Secret,
-    SubjectMatch, frame,
+    StoreState, SubjectMatch, frame,
 };
 
 use crate::output::{self, count};
@@ -22,6 +22,20 @@ use crate::session::{Failure, Result, Session};
 const PLAIN_VERSION: u32 = 1;
 
 pub fn check(session: &mut Session) -> Result<()> {
+    // Checking needs the store open. One that was locked is locked again
+    // afterwards, whatever the check found.
+    let was_locked = session.hello.state == StoreState::Locked;
+    let checked = check_open(session);
+    if was_locked {
+        let locked = session.call(Call::Lock);
+        if checked.is_ok() {
+            locked?;
+        }
+    }
+    checked
+}
+
+fn check_open(session: &mut Session) -> Result<()> {
     session.elevate()?;
     let found = match session.call(Call::Check)? {
         Reply::Check(found) => found,
