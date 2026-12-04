@@ -1,22 +1,28 @@
-# Backups, the check, and the way out
+# Backups, the check and the plain export
 
-Two files can be made from a store. One is a backup: encrypted, complete
-enough to restore from, and only vaultd reads it. The other is a plain
-export: everything in the clear in a format anything can read, for leaving
-vaultd or for looking at what is in it.
+This document shows how to back up a vaultd store, restore it, check it,
+and write its contents out in the clear. The file formats are at the
+end.
+
+You can make two files from a store:
+
+| File | What it is |
+|---|---|
+| Backup | Encrypted, and complete enough to restore from. Only vaultd reads it. |
+| Plain export | Everything in the clear, as JSON that any tool can read. Use it to leave vaultd or to look at what the store holds. |
 
 ```sh
-vaultctl export backup.vaultd            # encrypted
+vaultctl export backup.vaultd            # encrypted backup
 vaultctl import backup.vaultd            # into a store that exists
 vaultctl export --plain everything.json  # every secret in the clear
 vaultctl check                           # read everything back
 ```
 
-All four ask for the store password first, whatever the store has let the
-caller do before: a backup holds every secret of every program, and an
-import can bring back permissions.
+All four commands ask for the store password first, whatever
+permissions the caller already has. A backup holds every secret of every
+program, and an import can bring back permissions.
 
-## What is in them
+## What the files hold
 
 | | Backup | Plain export |
 |---|---|---|
@@ -27,77 +33,172 @@ import can bring back permissions.
 | The audit log | no | no |
 | Passwords, the recovery code, keys | no | no |
 
-The audit log is the history of one installation and stays with it;
-`vaultctl audit` reads it. A restored store gets a password and a recovery
-code of its own from `vaultctl init`.
+The audit log is the history of one installation and stays with it. Read
+it with `vaultctl audit`. A restored store gets a new password and a new
+recovery code from `vaultctl init`.
 
-## Making a backup
+## Make a backup
 
 ```sh
 vaultctl export backup.vaultd
 ```
 
-The backup is encrypted under the store password as it is at that moment.
-Changing the store password later does not change what opens an old
-backup. `--passphrase` asks for a passphrase of its own instead, for a
-backup that is kept somewhere the store password should not open.
+`export` asks for the store password and prints what it wrote and where.
 
-The file is written under another name next to where it goes and moved
-into place when it is complete, so a backup that could not be finished
-never replaces one that was. It is readable by its owner only.
+The backup is encrypted under the store password as it is at that
+moment. If you change the store password later, the old password still
+opens the old backup.
 
-The export is one reading of the store: a program that stores something
-while it runs is in the backup completely or not at all.
-
-## Restoring
+To encrypt the backup under a separate passphrase, pass `--passphrase`.
+Use it for a backup that you keep somewhere the store password should
+not open.
 
 ```sh
-vaultctl init                  # a new store: new password, new recovery code
-vaultctl import backup.vaultd
+vaultctl export --passphrase backup.vaultd
 ```
 
-`import` tries the store password on the backup and asks for the passphrase
-of the backup when that does not open it. `--passphrase` asks right away.
+What you can rely on:
 
-`import` adds what the store does not have and changes nothing it has.
-Collections and items are matched by id, so importing the same backup twice
-does nothing the second time, and a backup can be imported into a store
-that has moved on since: what was deleted comes back, what was changed
-stays changed. It is all or nothing: an import that fails halfway leaves
-the store as it was.
+- `export` writes the file under another name next to its destination
+  and moves it into place when it is complete. A backup that could not
+  be finished never replaces a finished one.
+- Only the file's owner can read it.
+- The export is one reading of the store. If a program stores an item
+  while `export` runs, that item is in the backup completely or not at
+  all.
 
-Aliases move to the collections of the backup. In a store that was just
-created this leaves the collection `init` made empty and without a name,
-and it is removed, so the restored store has the collections the original
-had and no other.
+## Restore a backup
 
-Standing permissions come back too, so that a program which read its own
-secrets without a question before still does. That includes permissions
-that were revoked after the backup was made. `--no-permissions` leaves them
-out; every program then asks once, and an item that comes back belongs to
-no program until one is allowed to read it. Use it for a backup that
-someone else made: a backup says which programs may read what, and the
-store takes its word. `vaultctl grant list` shows what is in force.
+1. On a machine without a store, create one. It gets a new password and
+   a new recovery code.
 
-The policy is restored only into a store that has none of its own.
+   ```sh
+   vaultctl init
+   ```
 
-`import` prints what it added and what it left alone.
+2. Import the backup.
 
-## The check
+   ```sh
+   vaultctl import backup.vaultd
+   ```
+
+`import` tries the store password on the backup. If that does not open
+it, `import` asks for the backup's passphrase. `--passphrase` makes it
+ask for the passphrase right away.
+
+`import` prints what it added and what it left alone, for example:
+
+```
+Added 2 collections, 41 items and 12 standing permissions.
+```
+
+When the store already has everything, it prints `Nothing to add: the
+store already has everything in the backup.`
+
+### What import changes
+
+`import` adds what the store does not have and changes nothing the store
+has.
+
+- It matches collections and items by id. Importing the same backup
+  twice does nothing the second time.
+- You can import a backup into a store that has changed since. Items
+  that were deleted come back. Items that were changed stay changed.
+- It is all or nothing. An import that fails halfway leaves the store as
+  it was.
+- Aliases move to the collections of the backup. In a store that was
+  created a moment ago, this leaves the collection that `init` made
+  empty and without a name, and `import` removes it. The restored store
+  then has the collections the original had and no others.
+- The policy is restored only into a store that has no policy set.
+
+### Permissions in a backup
+
+`import` restores standing permissions too. A program that read its
+secrets without a prompt before the backup still does. This includes
+permissions that you revoked after the backup was made.
+
+`--no-permissions` leaves them out.
+
+```sh
+vaultctl import --no-permissions backup.vaultd
+```
+
+Every program then asks once. An item that comes back belongs to no
+program until you allow one to read it.
+
+Use `--no-permissions` for a backup that someone else made. A backup
+says which programs may read what, and the store accepts what it says.
+
+To see the permissions in force:
+
+```sh
+vaultctl grant list
+```
+
+## Check the store
 
 ```sh
 vaultctl check
 ```
 
-reads every row of the store the way a request would: every collection and
-item is decrypted, the search index is compared with the attributes it was
-made from, aliases with the collections that carry them, every standing
-permission with the item it is for, and the audit log's chain is walked
-from its start. SQLite's own check of the file runs as well. It prints one
-line for each thing that does not hold up and exits with a failure if there
-is one. It changes nothing.
+`check` reads every row of the store the way a request would. It changes
+nothing.
 
-## The backup file
+| What it checks | How |
+|---|---|
+| Collections and items | decrypts every one |
+| The search index | compares it with the attributes it was made from |
+| Aliases | compares them with the collections that carry them |
+| Standing permissions | compares each with the item it is for |
+| The audit log | walks the chain from its start |
+| The database file | runs SQLite's own check |
+
+When everything holds, `check` prints a count and this line:
+
+```
+everything reads back and the audit log is intact
+```
+
+Otherwise it prints one line for each thing that does not hold up, and
+exits with a failure.
+
+## Write a plain export
+
+```sh
+vaultctl export --plain everything.json
+```
+
+To write to standard output, give `-` as the file.
+
+```sh
+vaultctl export --plain - | jq '.collections[].items[].label'
+```
+
+The file holds every secret in the clear. `export` writes it with mode
+0600. Keep it only as long as you need it.
+
+vaultd does not read this file back. To restore a store, use a backup.
+
+### Put a plain export into another keyring
+
+Store each item with the other keyring's tools. This recipe uses
+`secret-tool` and `jq` in bash. It handles the items whose secrets are
+text.
+
+```bash
+jq -c '.collections[].items[] | select(.secret != null)' everything.json |
+while read -r item; do
+    label=$(jq -r .label <<<"$item")
+    mapfile -t attrs < <(jq -r '.attributes | to_entries[] | .key, .value' <<<"$item")
+    jq -j .secret <<<"$item" | secret-tool store --label "$label" "${attrs[@]}"
+done
+```
+
+`secret-tool` refuses an item without attributes. Move such an item by
+hand, and also any item whose secret is not text.
+
+## Backup file format
 
 ```
 "VAULTD-BACKUP\n"        14 bytes
@@ -107,8 +208,8 @@ header                   CBOR map
 body                     the rest of the file
 ```
 
-The header holds what is needed to make the key and nothing about the
-content:
+The header holds what is needed to make the key, and nothing about the
+content.
 
 | Field | Meaning |
 |---|---|
@@ -116,24 +217,28 @@ content:
 | `m_kib`, `t`, `p` | Argon2id memory in KiB, passes and lanes |
 | `created` | when the backup was made, seconds since 1970 |
 
-The key is Argon2id over the passphrase with those parameters. The body is
-XChaCha20-Poly1305 under that key: a 24-byte nonce, the ciphertext and the
-tag. Everything in the file before the body is authenticated with it, so a
-header that was edited fails like a wrong passphrase does.
+Encryption:
 
-The plaintext is CBOR, with a format number of its own. A file version or a
-format this vaultd does not know is refused before anything is changed.
-Each new format gets a new number, and every released vaultd reads the
-backups of every earlier release. A backup is at most 256 MiB.
+- The key is Argon2id over the passphrase with those parameters.
+- The body is XChaCha20-Poly1305 under that key: a 24-byte nonce, the
+  ciphertext and the tag.
+- Everything in the file before the body is authenticated with it. A
+  header that was edited fails the same way a wrong passphrase does.
 
-## The plain export
+The plaintext is CBOR and carries a separate format number.
 
-```sh
-vaultctl export --plain everything.json
-vaultctl export --plain - | jq '.collections[].items[].label'
-```
+Limits and compatibility:
 
-One JSON object. Times are seconds since 1970, ids are 32 hex digits.
+- vaultd refuses a file version or a format it does not know, before it
+  changes anything.
+- Each new format gets a new number.
+- Every released vaultd reads the backups of every earlier release.
+- A backup is at most 256 MiB.
+
+## Plain export format
+
+The plain export is one JSON object. Times are seconds since 1970. Ids
+are 32 hex digits.
 
 ```json
 {
@@ -175,29 +280,18 @@ One JSON object. Times are seconds since 1970, ids are 32 hex digits.
 }
 ```
 
-A secret that is text is in `secret`. One that is not valid UTF-8 is in
-`secret_base64` instead, and the item has no `secret` field. `policy` is
-`null` when the store uses the built-in rules, and otherwise the rules as
-`vaultctl policy show` prints them, as JSON. The `subject` of a permission
-has a `kind` of `package`, `digest` (one exact build of a program, with
-`sha256` and `exe`) or `sandbox` (with `engine` and `app_id`); its `object`
-is an `item` or a `collection`.
+| Field | Meaning |
+|---|---|
+| `secret` | The secret, when it is text. |
+| `secret_base64` | The secret, when it is not valid UTF-8. The item then has no `secret` field. |
+| `policy` | `null` when the store uses the built-in rules. Otherwise the rules that `vaultctl policy show` prints, as JSON. |
+| `permissions[].subject` | The program. Its `kind` is `package`, `digest` or `sandbox`. |
+| `permissions[].object` | An `item` or a `collection`. |
 
-The file is written with mode 0600 and holds every secret in the clear.
-Keep it only as long as it is needed.
+The kinds of `subject`:
 
-vaultd does not read this file back. To put its contents into another
-keyring, store each item with that keyring's tools. With `secret-tool` and
-`jq` in bash, for the items whose secrets are text:
-
-```bash
-jq -c '.collections[].items[] | select(.secret != null)' everything.json |
-while read -r item; do
-    label=$(jq -r .label <<<"$item")
-    mapfile -t attrs < <(jq -r '.attributes | to_entries[] | .key, .value' <<<"$item")
-    jq -j .secret <<<"$item" | secret-tool store --label "$label" "${attrs[@]}"
-done
-```
-
-`secret-tool` refuses an item without attributes; such an item, and one
-whose secret is not text, has to be moved by hand.
+| `kind` | Other fields | Meaning |
+|---|---|---|
+| `package` | `name`, `exe` | a program installed by a package |
+| `digest` | `sha256`, `exe` | one exact build of a program |
+| `sandbox` | `engine`, `app_id` | a program inside a sandbox |

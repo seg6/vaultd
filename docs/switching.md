@@ -1,110 +1,166 @@
-# Moving over from another keyring, and going back
+# Switching to vaultd from another keyring
 
-A desktop has one keyring that programs talk to: whichever program owns the
-name `org.freedesktop.secrets` on the session bus. Moving to vaultd is
-three things in this order: bring over what the old keyring holds, stop
-the old keyring from starting, and let vaultd take the name. Nothing in the
-old keyring is changed or deleted by any of it, so the way back stays open.
+This document moves you from GNOME Keyring, KWallet, oo7 or another
+keyring to vaultd, and back if you want.
+
+A desktop has one keyring that programs talk to. It is the program that
+owns the name `org.freedesktop.secrets` on the session bus. Switching has
+three parts, in this order:
+
+1. Import what the old keyring holds.
+2. Stop the old keyring from starting.
+3. Let vaultd take the name.
+
+None of this changes or deletes anything in the old keyring, so you can
+go back.
+
+## Before you start
+
+Install vaultd as the [README](../README.md#install) describes. Then
+find out which keyring runs now.
 
 ```sh
 busctl --user status org.freedesktop.secrets | grep -E '^(PID|Comm)='
 ```
 
-says which keyring is running now.
+The `Comm=` line names the program. Follow the procedure for it:
 
-## 1. Bring everything over
+- [From GNOME Keyring](#from-gnome-keyring)
+- [From oo7](#from-oo7)
+- [From KWallet](#from-kwallet)
+- [From KeePassXC](#from-keepassxc)
+- [From a desktop without its own keyring](#from-a-desktop-without-its-own-keyring)
 
-Do this while the old keyring is still the one that runs. The first line
-starts vaultd's core and nothing else: the old keyring keeps the name.
+You do every step as your own user. You undo a step by deleting the file
+it wrote or by running the opposite command. Only PAM lines need root,
+and the old keyring's PAM lines can stay.
+
+### What was tested
+
+The steps come from each project's source and packaging: gnome-keyring
+51.1, oo7 0.7.3, and KDE Frameworks 6 with `ksecretd`.
+
+| Steps | Tested, there and back, on |
+|---|---|
+| The bus file | Fedora 45 |
+| oo7, and gnome-keyring installed beside it | Fedora 45 |
+| GNOME Keyring | Ubuntu 26.04 (gnome-keyring 50) |
+| KWallet, the `apiEnabled` setting | Debian 13 (Frameworks 6.13) |
+| KWallet, the `KSecretD` setting | not tested |
+
+[compat.md](compat.md) has the details. The check at the end of
+[Turn vaultd on](#turn-vaultd-on) tells you whether the switch worked on
+your machine.
+
+## Import the old keyring
+
+Every procedure below starts with this. Do it while the old keyring
+still runs.
 
 ```sh
 systemctl --user enable --now vaultd.socket
-vaultctl init                           # once: a store, its password, its recovery code
+vaultctl init
 vaultctl import --from-secret-service
 ```
 
-`import` asks for the store password, then reads every collection and item
-the old keyring has: labels, attributes, secrets and the times it kept. If
-the old keyring is locked, or guards some items on their own, it shows its
-own window to unlock them; `import` waits for it.
+The first command starts vaultd's core and nothing else. The old keyring
+keeps the name. `vaultctl init` creates the store, asks for a new
+password and prints the recovery code once. Run it only if you have no
+store yet.
 
-What comes over:
+`import` asks for the store password. It then reads every collection and
+item the old keyring has: labels, attributes, secrets and the times the
+old keyring recorded. If the old keyring is locked, or protects some
+items separately, the old keyring shows its window to unlock them.
+`import` waits for it.
+
+`import` prints what it added, for example `Added 41 items and 2
+collections.` It lists anything it could not read under `Not brought
+over:`, with the old keyring's reason. If it lists anything, it exits
+with a failure. Everything else is in the store all the same.
+
+You can run `import` again at any time. It adds only what the store does
+not have yet from that keyring. It never changes an item that is already
+in the store.
+
+### What comes over
 
 - The old keyring's default collection (GNOME's "Login", the default
-  wallet) goes into the store's default collection, because that is where
-  programs look. Other collections come over under their own labels.
+  wallet) goes into the store's default collection. Programs look there.
+- Other collections come over under their labels.
 - Attributes are kept exactly. Programs find their items by them.
-- The collection some keyrings keep in memory for one login is left out.
-- An item is skipped when the store already has a different item with
-  exactly the same attributes: that one was stored since, and is the newer
-  of the two.
 
-`import` prints what it added and lists anything it could not read, with
-the keyring's reason. If something is listed it exits with a failure, and
-everything else is in the store all the same. It can be run again at any
-time: it adds only what the store does not have yet from that keyring, and
-never changes an item that is already there.
+### What does not come over
 
-What does not come over, because it is not in the Secret Service: SSH and
-GPG keys an old keyring's agent served, and the old keyring's own password.
+- The collection that some keyrings keep in memory for one login.
+- An item, when the store already has a different item with exactly the
+  same attributes. The item in the store was stored since and is the
+  newer of the two.
+- SSH and GPG keys that the old keyring's agent served. They are not in
+  the Secret Service.
+- The old keyring's password. It is not in the Secret Service either.
 
-### Programs that will not wait to be asked
+### Let browsers and the portal read their keys
 
-Nothing that comes over belongs to a program yet. The first time a program
-wants one of its old items, vaultd asks you, once, and remembers the answer.
+No imported item belongs to a program yet. The first time a program
+wants one of its old items, vaultd asks you once and remembers the
+answer.
 
-Two kinds of item are keys to something their program encrypted itself,
-and the program does not wait for an answer:
+Two kinds of item are keys to data that the program encrypted itself.
+These programs do not wait for an answer.
 
-- **The key of Chromium, Chrome or Brave.** A browser that is refused its
-  key starts without it and throws away the cookies and passwords it can no
-  longer decrypt.
-- **The keys of sandboxed (Flatpak) programs** that keep their own keyring
-  file. They are fetched by the desktop portal, and a portal that may not
-  read a program's old key is handed a new one, which does not open the
-  program's file.
+- The key of Chromium, Chrome or Brave. A browser that is refused its
+  key starts without it. It then throws away the cookies and passwords
+  it can no longer decrypt.
+- The keys of sandboxed (Flatpak) programs that keep their own keyring
+  file. The desktop portal fetches these keys. If the portal may not
+  read a program's old key, the portal is handed a new key, and the new
+  key does not open the program's file.
 
-`import` recognises both. On a terminal it asks, once for each program,
-whether the browser or the portal may read its keys without being asked;
-say yes unless you have a reason not to. `--allow-known` answers yes
-without asking. In a script without it, `import` prints the commands
-instead:
+`import` recognises both kinds.
+
+| How you run `import` | What it does |
+|---|---|
+| On a terminal | It asks, once for each program, whether the browser or the portal may read its keys without being asked. Say yes unless you have a reason not to. |
+| With `--allow-known` | It answers yes without asking. |
+| In a script, without `--allow-known` | It prints the commands and gives no permission. |
+
+The printed commands look like this.
 
 ```sh
 vaultctl grant add --exe /usr/lib/chromium/chromium --item 788a159621ce…
 ```
 
-The same command lets any other program in beforehand. It takes the path of
-the program's executable, not of a launcher script, and an item or
-`--collection`. `vaultctl grant list` shows what is in force and
-`vaultctl grant revoke` takes it back.
+The same command lets any other program in beforehand. `--exe` takes the
+path of the program's executable. A launcher script does not work. Give
+it `--item` or `--collection`.
 
-## 2. Turn the old keyring off
+```sh
+vaultctl grant list
+vaultctl grant revoke 3f9a…
+```
 
-A keyring is started in up to four ways, and each has to be closed or the
-old keyring comes back at the next login and takes the name first: a
-service of your user session, the message bus starting it on first use, an
-autostart entry of the desktop, and a PAM module at login. The sections
-below go through them for each keyring.
+`grant list` shows the permissions in force. `grant revoke` takes one
+back.
 
-What follows was taken from each project's source and packaging as they
-stood in December 2026 (gnome-keyring 51.1, oo7 0.7.3, KDE Frameworks 6
-with `ksecretd`). Since then they were run, there and back: the steps
-for the message bus, for oo7 and for gnome-keyring beside it on Fedora
-45, those for GNOME Keyring on Ubuntu 26.04 (gnome-keyring 50), and
-KWallet's `apiEnabled` on Debian 13 (Frameworks 6.13)
-([compat.md](compat.md)). KWallet's other setting, for `ksecretd`, was
-not. The check at the end of section 3 is what says whether it worked. Everything here is done as your own user
-and is undone by deleting the file or running the opposite command; only
-the PAM lines need root, and they can stay.
+## How a keyring gets started
 
-### The message bus, for every keyring
+A keyring is started in up to four ways:
 
-The bus starts a keyring when a program asks for the name and nobody has
-it. Which program it starts is written in a file named
-`org.freedesktop.secrets.service`; gnome-keyring installs one for the whole
-system, and a file of the same name in your own directory is used instead
-of it. Put vaultd's there:
+- a service of your user session,
+- the message bus, on first use of the name,
+- an autostart entry of the desktop,
+- a PAM module at login.
+
+Close each one that applies. If one stays open, the old keyring comes
+back at the next login and takes the name first.
+
+The message bus matters for every keyring. The bus starts a keyring when
+a program asks for the name and no program has it. The file
+`org.freedesktop.secrets.service` says which program the bus starts.
+gnome-keyring installs one for the whole system. A file of the same name
+in your home directory is used in place of the system's file. Every
+procedure below puts vaultd's file there.
 
 ```sh
 install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
@@ -114,168 +170,308 @@ install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
 From the next login on, the bus starts `vault-session` for that name and
 nothing else.
 
-### GNOME Keyring
+## From GNOME Keyring
 
-It is started by a socket unit of your user session (enabled for everyone
-on Arch and Debian), by the bus, by autostart entries on GNOME, Unity, MATE
-and Cinnamon, and by `pam_gnome_keyring.so` under GDM and, on some
-distributions, SDDM.
+GNOME Keyring is started by:
 
-```sh
-systemctl --user mask --now gnome-keyring-daemon.socket gnome-keyring-daemon.service
+- a socket unit of your user session (enabled for everyone on Arch and
+  Debian),
+- the bus,
+- autostart entries on GNOME, Unity, MATE and Cinnamon,
+- `pam_gnome_keyring.so` under GDM and, on some distributions, SDDM.
 
-# Two more names the bus starts gnome-keyring for.
-for name in org.gnome.keyring org.freedesktop.impl.portal.Secret; do
-    printf '[D-BUS Service]\nName=%s\nExec=/bin/false\n' "$name" \
-        > ~/.local/share/dbus-1/services/"$name".service
-done
+Step 3 turns off the whole daemon. The daemon also keeps a PKCS#11
+certificate store and, in builds before 48 and still on Fedora, an SSH
+agent. If you use either, skip step 3 and do the other steps. Whether
+the daemon then stays off the name is not tested.
 
-# Only on the desktops named above.
-mkdir -p ~/.config/autostart
-printf '[Desktop Entry]\nHidden=true\n' > ~/.config/autostart/gnome-keyring-secrets.desktop
-```
+1. Import. See [Import the old keyring](#import-the-old-keyring).
 
-This turns off the whole daemon, which also kept a PKCS#11 certificate
-store and, in builds before 48 and still on Fedora, an SSH agent. If you
-use either, leave the units alone and do only the other two steps; whether
-the daemon then stays off the name was not tried.
+   ```sh
+   systemctl --user enable --now vaultd.socket
+   vaultctl init
+   vaultctl import --from-secret-service
+   ```
 
-The PAM lines (`pam_gnome_keyring.so` in `/etc/pam.d`, or
-`pam-auth-update` on Debian and Ubuntu) can stay: the daemon they start
-waits to be picked up by the session and gives up when nothing does. On
-Ubuntu 26.04 it was gone within two minutes of the login and never had
+2. Put vaultd's bus file into your home directory.
+
+   ```sh
+   install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+       -t ~/.local/share/dbus-1/services
+   ```
+
+3. Mask the units. This also stops the daemon now.
+
+   ```sh
+   systemctl --user mask --now gnome-keyring-daemon.socket gnome-keyring-daemon.service
+   ```
+
+4. Block the two other names that the bus starts gnome-keyring for.
+
+   ```sh
+   for name in org.gnome.keyring org.freedesktop.impl.portal.Secret; do
+       printf '[D-BUS Service]\nName=%s\nExec=/bin/false\n' "$name" \
+           > ~/.local/share/dbus-1/services/"$name".service
+   done
+   ```
+
+5. On GNOME, Unity, MATE and Cinnamon only, hide the autostart entry.
+
+   ```sh
+   mkdir -p ~/.config/autostart
+   printf '[Desktop Entry]\nHidden=true\n' > ~/.config/autostart/gnome-keyring-secrets.desktop
+   ```
+
+6. [Turn vaultd on](#turn-vaultd-on).
+
+The PAM lines can stay (`pam_gnome_keyring.so` in `/etc/pam.d`, or
+`pam-auth-update` on Debian and Ubuntu). The daemon they start waits for
+the session to pick it up and gives up when nothing does. On Ubuntu
+26.04 that daemon exits within two minutes of the login and never has
 the name. Removing the lines is cleaner and needs root.
 
-Its files are in `~/.local/share/keyrings` and are not touched.
+GNOME Keyring's files are in `~/.local/share/keyrings`. Nothing here
+touches them.
 
-To undo: `systemctl --user unmask gnome-keyring-daemon.socket
-gnome-keyring-daemon.service`, and delete the files written above.
-
-### oo7
-
-GNOME 51 and Fedora 45 use oo7. It is a service of your user session that
-GNOME's session asks for; since 0.7 the bus does not start it.
+To undo, unmask the units and delete the files that steps 4 and 5
+wrote.
 
 ```sh
-systemctl --user mask --now oo7-daemon.service dbus-org.freedesktop.secrets.service
+systemctl --user unmask gnome-keyring-daemon.socket gnome-keyring-daemon.service
 ```
 
-The second name is an alias older versions were started through. With 0.4
-to 0.6 the bus could start oo7 too, and the file from "The message bus"
-above is what stops that. `pam_oo7.so` only holds your password for the
-daemon to collect and starts nothing; its lines can stay.
+## From oo7
 
-If gnome-keyring is still installed next to oo7, do its steps as well: the
-bus can still start it.
+GNOME 51 and Fedora 45 use oo7. It is a service of your user session
+that GNOME's session asks for. Since 0.7 the bus does not start it.
 
-Its files are in `~/.local/share/keyrings/v1`. oo7 took over
-gnome-keyring's and KWallet's files when it first ran and left the
-originals in place, each with an empty `.migrated` file beside it.
+1. Import. See [Import the old keyring](#import-the-old-keyring).
 
-To undo: `systemctl --user unmask oo7-daemon.service
-dbus-org.freedesktop.secrets.service`.
+   ```sh
+   systemctl --user enable --now vaultd.socket
+   vaultctl init
+   vaultctl import --from-secret-service
+   ```
 
-### KWallet
+2. Put vaultd's bus file into your home directory. With oo7 0.4 to 0.6
+   the bus could start oo7 too, and this file stops that.
+
+   ```sh
+   install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+       -t ~/.local/share/dbus-1/services
+   ```
+
+3. Mask the service. The second name is an alias that older versions
+   were started through.
+
+   ```sh
+   systemctl --user mask --now oo7-daemon.service dbus-org.freedesktop.secrets.service
+   ```
+
+4. If gnome-keyring is still installed next to oo7, do steps 3 to 5 of
+   [From GNOME Keyring](#from-gnome-keyring) as well. The bus can still
+   start gnome-keyring.
+
+5. [Turn vaultd on](#turn-vaultd-on).
+
+The PAM lines can stay. `pam_oo7.so` only holds your password for the
+daemon to collect and starts nothing.
+
+oo7's files are in `~/.local/share/keyrings/v1`. When oo7 first ran, it
+took over gnome-keyring's and KWallet's files and left the originals in
+place, each with an empty `.migrated` file beside it.
+
+To undo:
+
+```sh
+systemctl --user unmask oo7-daemon.service dbus-org.freedesktop.secrets.service
+```
+
+## From KWallet
 
 On Plasma, `pam_kwallet5.so` starts `ksecretd` at login (Frameworks 6.14
-and later; `kwalletd6` before), and the bus starts either when a KDE
-program asks for its wallet. It has no unit and no autostart entry to turn
-off; it has a setting, in `~/.config/kwalletrc`.
+and later, `kwalletd6` before). The bus starts either one when a KDE
+program asks for its wallet. KWallet has no unit and no autostart entry
+to turn off. It has a setting in `~/.config/kwalletrc`.
 
-With Frameworks 6.14 or later, the way KDE documents for using another
-keyring:
+1. Import. See [Import the old keyring](#import-the-old-keyring).
+
+   ```sh
+   systemctl --user enable --now vaultd.socket
+   vaultctl init
+   vaultctl import --from-secret-service
+   ```
+
+2. Put vaultd's bus file into your home directory.
+
+   ```sh
+   install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+       -t ~/.local/share/dbus-1/services
+   ```
+
+3. Change one of the two settings below.
+
+   Option A, with Frameworks 6.14 or later. This is the way KDE
+   documents for using another keyring.
+
+   ```sh
+   kwriteconfig6 --file kwalletrc --group KSecretD --key Enabled false
+   ```
+
+   `ksecretd` then exits when it is started. `kwalletd6` passes what KDE
+   programs ask of the wallet on to the keyring that has the name.
+
+   Option B, on any version since Frameworks 5.97. This keeps KDE
+   programs on KWallet and only takes KWallet off the name.
+
+   ```sh
+   kwriteconfig6 --file kwalletrc --group org.freedesktop.secrets --key apiEnabled false
+   ```
+
+   `kwalletd6` then keeps running, without the name.
+
+4. Log out and in. With option B, `kwalletd6` still has the name in the
+   session where you changed the setting.
+
+5. [Turn vaultd on](#turn-vaultd-on).
+
+With option A, vaultd sees `kwalletd6` as the program that asks,
+whichever KDE program is behind it. What you allow `kwalletd6`, you
+allow all KDE programs.
+
+With either option, an entry that a program stored through KWallet's own
+interface, and not through the Secret Service, stays KWallet's business:
+
+- `import` brings such an entry over as an item named after its folder
+  and key, with no attributes. No program looks for it in vaultd under
+  that name.
+- A program that prefers KWallet's own interface on Plasma, as
+  python-keyring does, goes on storing in KWallet after the switch.
+
+To have vaultd answer KWallet's own interface as well, see
+[Answer for KWallet](guide.md#answer-for-kwallet) in the guide.
+
+The PAM lines can stay. KWallet's files are in
+`~/.local/share/kwalletd`.
+
+To undo, run the same command with `true`.
+
+## From KeePassXC
+
+1. Import. See [Import the old keyring](#import-the-old-keyring).
+
+   ```sh
+   systemctl --user enable --now vaultd.socket
+   vaultctl init
+   vaultctl import --from-secret-service
+   ```
+
+2. Put vaultd's bus file into your home directory.
+
+   ```sh
+   install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+       -t ~/.local/share/dbus-1/services
+   ```
+
+3. In KeePassXC's settings, turn off "Enable KeePassXC Freedesktop.org
+   Secret Service integration". KeePassXC has the name only while it runs
+   with that setting on.
+
+4. [Turn vaultd on](#turn-vaultd-on).
+
+## From a desktop without its own keyring
+
+On sway, Hyprland, Xfce and similar desktops, a keyring is started only
+by:
+
+- the bus,
+- gnome-keyring's socket unit, where the distribution enables it,
+- the PAM lines that the login manager has.
+
+Follow the procedure for the keyring that is installed. There is nothing
+else to do. If no keyring is installed, put vaultd's bus file in place
+and [turn vaultd on](#turn-vaultd-on).
 
 ```sh
-kwriteconfig6 --file kwalletrc --group KSecretD --key Enabled false
+install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+    -t ~/.local/share/dbus-1/services
 ```
 
-`ksecretd` then exits when started, and `kwalletd6` passes what KDE
-programs ask of the wallet on to the keyring that has the name. vaultd
-therefore sees `kwalletd6` as the program asking, whichever KDE program is
-behind it, and what you allow `kwalletd6` you allow all of them.
+## Turn vaultd on
 
-On any version since Frameworks 5.97, to keep KDE programs on KWallet and
-only take it off the name:
+This is the last step of every procedure. The bus file must be in place.
 
-```sh
-kwriteconfig6 --file kwalletrc --group org.freedesktop.secrets --key apiEnabled false
-```
+1. If the old keyring still runs in this session, stop it or log out and
+   in.
 
-`kwalletd6` then keeps running, without the name. It still has the name
-in the session the setting was changed in, so log out and in before
-section 3.
+2. Enable and start vaultd.
 
-Either way, what a program stored through KWallet's own interface and
-not through the Secret Service stays KWallet's business. `import` brings
-such an entry over as an item named after its folder and key, with no
-attributes, and nothing will look for it in vaultd under that name. A
-program that prefers KWallet's own interface on Plasma, as python-keyring
-does, goes on storing there after the switch.
+   ```sh
+   systemctl --user enable --now vaultd.socket vault-session.service
+   ```
 
-The PAM lines can stay. Its files are in `~/.local/share/kwalletd`.
+3. Check which program has the name.
 
-To undo: the same commands with `true`.
+   ```sh
+   busctl --user status org.freedesktop.secrets | grep -E '^(PID|Comm)='
+   ```
 
-### KeePassXC
+   The `Comm=` line shows `vault-session`. If `vault-session` cannot
+   take the name, its log says which program holds it.
 
-Turn off "Enable KeePassXC Freedesktop.org Secret Service integration" in
-its settings. It has the name only while it runs with that setting on.
+   ```sh
+   journalctl --user -u vault-session
+   ```
 
-### Desktops without a keyring of their own
+4. For sandboxed programs, point the portal at vaultd. Put the line from
+   `/usr/share/vaultd/vaultd-portals.conf` into the `[preferred]`
+   section of `~/.config/xdg-desktop-portal/portals.conf`.
 
-On sway, Hyprland, Xfce and the like nothing starts a keyring except the
-bus, gnome-keyring's socket unit where the distribution enables it, and
-whatever PAM lines the login manager has. The steps above for the keyring
-that is installed are all there is to do.
+   ```ini
+   [preferred]
+   org.freedesktop.impl.portal.Secret=vaultd
+   ```
 
-## 3. Turn vaultd on
+   The portal reads one such file and no other. If you do not have one
+   yet, start from a copy of your desktop's file
+   (`/usr/share/xdg-desktop-portal/gnome-portals.conf`,
+   `kde-portals.conf`, `sway-portals.conf` and so on). Otherwise you
+   lose every other portal choice your desktop made.
 
-With the files installed as in the [README](../README.md#installing), and
-the bus's file in place as in section 2:
+   Then restart the portal.
 
-```sh
-systemctl --user enable --now vaultd.socket vault-session.service
-```
+   ```sh
+   systemctl --user restart xdg-desktop-portal
+   ```
 
-If the old keyring is still running in this session, stop it first or log
-out and in; `vault-session` says which program holds the name when it
-cannot take it. Then:
+5. Run the check.
 
-```sh
-busctl --user status org.freedesktop.secrets | grep -E '^(PID|Comm)='
-```
+   ```sh
+   vaultctl doctor
+   ```
 
-names `vault-session`.
+   `doctor` reports what is still wrong: which program has the name,
+   which program the bus would start for it, which units are on, and
+   whether another keyring is still set to start.
 
-For sandboxed programs, put the line from
-`/usr/share/vaultd/vaultd-portals.conf` into `~/.config/xdg-desktop-portal/portals.conf`, so the portal asks vaultd
-for their keys, and restart the portal
-(`systemctl --user restart xdg-desktop-portal`). The portal reads one such
-file and no other: if you do not have one yet, start from a copy of your
-desktop's (`/usr/share/xdg-desktop-portal/gnome-portals.conf`,
-`kde-portals.conf`, `sway-portals.conf` and so on), or every other portal
-choice your desktop made is lost.
+To have logging in open the store, see
+[Unlock at login](guide.md#unlock-at-login) in the guide.
 
-To have logging in open the store, see the [guide](guide.md#unlocking).
+## Import later
 
-`vaultctl doctor` looks over all of this and says what is still wrong: who
-has the name, whom the bus would start for it, which units are on, and
-whether another keyring is still set to start.
-
-## Importing later
-
-The old keyring does not have to be the session's keyring to be read. Any
-time later, start it on a message bus of its own and import from there;
-`vaultctl` finds the store by its socket, not by the bus:
+The old keyring does not have to be the session's keyring to be read. At
+any later time you can start it on a separate message bus and import
+from there. `vaultctl` finds the store by its socket and does not need
+the bus for that.
 
 1. In one terminal, start a bus that prints its address and runs the old
-   keyring:
+   keyring.
 
    ```sh
    dbus-run-session -- sh -c 'echo "$DBUS_SESSION_BUS_ADDRESS"; exec OLD-KEYRING'
    ```
 
-   where `OLD-KEYRING` is one of
+   Replace `OLD-KEYRING` with one of these.
 
    ```sh
    gnome-keyring-daemon --foreground --components=secrets --control-directory="$(mktemp -d)"
@@ -283,40 +479,79 @@ time later, start it on a message bus of its own and import from there;
    ksecretd                           # shows its own window to unlock
    ```
 
-2. In another, give `import` the address the first one printed:
+2. In another terminal, give `import` the address that the first one
+   printed.
 
    ```sh
    vaultctl import --from-secret-service --bus 'unix:path=/tmp/dbus-…,guid=…'
    ```
 
-3. Stop the first with Ctrl-C.
+3. Stop the first terminal's command with Ctrl-C.
 
-The bus and `--bus` were tried this way with a second vaultd standing in
-for the old keyring; the three commands in step 1 are from each project's
-source and were not run. `ksecretd` exits at once while the setting from
-section 2 turns it off, so set that back to `true` for as long as this
-takes.
+Limits:
+
+- The separate bus and `--bus` are tested with a second vaultd standing
+  in for the old keyring. The three commands for `OLD-KEYRING` come from
+  each project's source and are not tested.
+- `ksecretd` exits at once while the `KSecretD` setting from
+  [From KWallet](#from-kwallet) turns it off. Set that back to `true`
+  for as long as the import takes.
 
 ## Going back
 
-Everything in the store can be written out and put into another keyring.
+You can write out everything in the store and put it into another
+keyring.
 
-1. `vaultctl export --plain everything.json` writes every item with its
-   secret in the clear ([backup.md](backup.md) has the format).
-2. Turn vaultd off and the old keyring on again: disable the units, delete
-   the bus's file, and undo what section 2 did for your keyring.
+1. Write every item, with its secret in the clear, to a file.
+   [backup.md](backup.md#plain-export-format) has the format.
+
+   ```sh
+   vaultctl export --plain everything.json
+   ```
+
+2. Turn vaultd off and delete the bus file.
 
    ```sh
    systemctl --user disable --now vault-session.service vaultd.socket vaultd.service
    rm ~/.local/share/dbus-1/services/org.freedesktop.secrets.service
    ```
 
-3. Log out and in, check that the old keyring holds the name, and pour the
-   export into it with the recipe at the end of [backup.md](backup.md).
-   What the old keyring still has from before is untouched, so only what
-   was stored since needs to go back; the recipe stores each item under its
-   attributes, which replaces the old keyring's copy of the same item.
-4. Delete `everything.json`. Remove the line from `portals.conf` and the
-   PAM lines if you added them.
+3. Turn the old keyring on again. Follow "To undo" in the procedure for
+   your keyring.
 
-The store itself stays in `~/.local/share/vaultd` until you delete it.
+4. Log out and in, and check that the old keyring holds the name.
+
+   ```sh
+   busctl --user status org.freedesktop.secrets | grep -E '^(PID|Comm)='
+   ```
+
+5. Put the export into the old keyring with the recipe in
+   [backup.md](backup.md#put-a-plain-export-into-another-keyring).
+
+   The old keyring still has everything it had before the switch. Only
+   items stored since need to go back. The recipe stores each item under
+   its attributes, and that replaces the old keyring's copy of the same
+   item.
+
+6. Delete `everything.json`. It holds every secret in the clear.
+
+7. If you added them, remove the line from `portals.conf` and the
+   `pam_vaultd.so` lines from the PAM files.
+
+The store stays in `~/.local/share/vaultd` until you delete it.
+
+## What can go wrong
+
+Run `vaultctl doctor` first. It checks most of the following.
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `busctl` still names the old keyring after step 3 of "Turn vaultd on" | The old keyring still runs in this session and holds the name. | Stop it, or log out and in. The log of `vault-session` says which program holds the name. |
+| The old keyring is back after the next login | One of the four ways it gets started is still open. | Read [How a keyring gets started](#how-a-keyring-gets-started) and redo the procedure for your keyring. Check that the bus file is in `~/.local/share/dbus-1/services`. |
+| `kwalletd6` still has the name | You changed `apiEnabled` in this session. | Log out and in. |
+| `import` exits with a failure and lists items under `Not brought over:` | The old keyring did not hand those items out. The line gives its reason. | Everything else is in the store. Fix the cause and run `import` again. |
+| A Chromium, Chrome or Brave profile lost its cookies and saved passwords | The browser was refused its key, or left waiting, and started without it. | The browser needs the permission before it starts. See [Let browsers and the portal read their keys](#let-browsers-and-the-portal-read-their-keys). |
+| A Flatpak program no longer opens its keyring file | The portal could not read the program's old key and was handed a new one. | The portal needs the permission before the program starts. See the same section. |
+| Your desktop's other portal choices are gone | Your new `portals.conf` holds only vaultd's line. | Start the file from a copy of your desktop's portals file and add the line to it. |
+| A KDE program still stores in KWallet | It uses KWallet's own interface. | See [From KWallet](#from-kwallet). |
+| `ksecretd` exits at once when you import later | The `KSecretD` setting turns it off. | Set `Enabled` back to `true` for the import. |
