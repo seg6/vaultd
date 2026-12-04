@@ -352,6 +352,9 @@ impl Sway {
     pub fn wtype(&self, args: &[&str]) {
         let status = self
             .command("wtype")
+            // wtype decodes its arguments by the locale, and refuses
+            // anything past ASCII in the C locale.
+            .env("LC_ALL", "C.UTF-8")
             .args(args)
             .status()
             .expect("run wtype");
