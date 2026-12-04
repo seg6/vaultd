@@ -4,7 +4,7 @@
 //! is the client, on the bus under one name or two.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -1320,4 +1320,104 @@ fn python_keyring_stores_and_reads_through_its_kwallet_backend() {
     assert_eq!(said(&stored), "three\n", "{stored:?}");
     assert_eq!(rig.stub.seen()[3].what, PromptWhat::Unlock);
     assert_eq!(rig.state(), StoreState::Unlocked);
+}
+
+#[test]
+fn chromium_keeps_the_key_to_its_cookies_in_the_wallet() {
+    let installed = Command::new("chromium")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !installed {
+        eprintln!("skipped: chromium is not installed");
+        return;
+    }
+    let mut rig = Rig::start("chromium");
+
+    // A page that sets a cookie: cookies are what the browser encrypts
+    // with the key it keeps in the wallet.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = "<p>hello</p>";
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                     Set-Cookie: seen=yes; Max-Age=3600\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+
+    // Without a window, with a profile of the test's own, and stopped if
+    // it does not come back.
+    let profile = rig.dir.join("profile");
+    let browse = |rig: &Rig| {
+        rig.run(
+            Command::new("timeout")
+                .args(["--kill-after=5", "60", "chromium"])
+                .args([
+                    "--headless=new",
+                    "--password-store=kwallet6",
+                    "--no-first-run",
+                    "--disable-gpu",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--dump-dom",
+                ])
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg(&url)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("DISPLAY"),
+        )
+    };
+    let first = browse(&rig);
+    assert!(first.status.success(), "{first:?}");
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains("hello"),
+        "{first:?}"
+    );
+
+    // Its key is an entry of the wallet, and the browser's own: to this
+    // test it is another program's, there and not to be read.
+    let app = rig.client();
+    let handle = app.open("kdewallet");
+    let (folder, key) = ("Chromium Keys", "Chromium Safe Storage");
+    assert!(app.has_entry(handle, folder, key), "{first:?}");
+    assert_eq!(app.entry_type(handle, folder, key), 1);
+    assert!(app.entries(handle, folder).is_empty());
+    assert!(rig.stub.seen().is_empty(), "storing a key asks nobody");
+    let stored = |rig: &mut Rig| {
+        let search = vaultd_proto::Search {
+            attrs: [("server", folder), ("user", key)]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+            collection: None,
+        };
+        let Reply::Items(items) = rig.admin.call(Call::Search(search)).unwrap() else {
+            panic!("not items");
+        };
+        assert_eq!(items.len(), 1);
+        rig.admin_secret(items[0].id).unwrap()
+    };
+    let made = stored(&mut rig);
+    assert!(!made.is_empty());
+
+    // Started again it finds the key and makes no other, and nobody is
+    // asked: the entry is its own.
+    let second = browse(&rig);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(stored(&mut rig), made);
+    assert!(rig.stub.seen().is_empty());
 }
