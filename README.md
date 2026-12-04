@@ -23,9 +23,11 @@ Secret Service front end work, and programs such as `secret-tool`, git,
 ([docs/compat.md](docs/compat.md) has what each one does). A PAM module
 opens the store with the login password, and the store locks before the
 machine sleeps and at logout. A store can be backed up, restored, checked
-and written out in the clear ([docs/backup.md](docs/backup.md)). There is no
-import from another keyring yet and no hardware keys. It has not been
-through a trial or an outside review: keep a backup of what you put in.
+and written out in the clear ([docs/backup.md](docs/backup.md)), and what
+another keyring holds can be brought over
+([docs/switching.md](docs/switching.md)). There are no hardware keys yet.
+It has not been through a trial or an outside review: keep a backup of what
+you put in.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
@@ -92,14 +94,19 @@ install -Dm755 target/release/vaultd target/release/vault-prompt target/release/
 setcap cap_ipc_lock+ep /usr/bin/vaultd
 install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service \
     dist/systemd/vault-session.service -t /usr/lib/systemd/user
-install -Dm644 dist/dbus/*.service -t /usr/share/dbus-1/services
+install -Dm644 dist/dbus/org.freedesktop.impl.portal.desktop.vaultd.service \
+    -t /usr/share/dbus-1/services
+install -Dm644 dist/dbus/org.freedesktop.secrets.service -t ~/.local/share/dbus-1/services
 install -Dm644 dist/portal/vaultd.portal -t /usr/share/xdg-desktop-portal/portals
 install -Dm755 target/release/libpam_vaultd.so /usr/lib/security/pam_vaultd.so
 systemctl --user enable --now vaultd.socket vault-session.service
 ```
 
 `vault-session` takes `org.freedesktop.secrets`, so no other keyring may be
-set up to answer for that name. It runs from the start of your session
+set up to answer for that name. The file that tells the message bus whom to
+start for it goes into your own directory, where it is used instead of the
+one another keyring may have installed for the system under the same file
+name. It runs from the start of your session
 because it is also what locks the store before the machine sleeps and when
 you log out. For Flatpak apps that get their key through the portal, add the
 line in `dist/portal/vaultd-portals.conf` to your portal configuration.
@@ -130,6 +137,21 @@ A backup restores into a new store item for item, with the permissions
 programs had, and can be imported into a store that has moved on since. The
 plain export is the way out to another keyring.
 [docs/backup.md](docs/backup.md) has the details and both file formats.
+
+## Moving over from another keyring
+
+```sh
+vaultctl import --from-secret-service
+```
+
+reads everything the keyring that is running holds (GNOME Keyring, KWallet,
+KeePassXC, anything that answers the Secret Service) and adds it to the
+store. It is run while the old keyring is still the one programs talk to,
+before vaultd takes its place. Nothing in the old keyring is changed, and
+running it again adds only what is new. Programs ask once for what they
+kept in the old keyring; `vaultctl grant add --exe PROGRAM --item ID` lets
+one in beforehand. [docs/switching.md](docs/switching.md) goes through the
+switch for each desktop, and the way back.
 
 ## What stays the same
 
@@ -173,6 +195,7 @@ versions refuse each other with the first message instead of guessing.
 | `docs/design.md` | design, threat model and decisions |
 | `docs/compat.md` | what real programs do with vaultd |
 | `docs/backup.md` | backups, the check, the plain export and their formats |
+| `docs/switching.md` | moving over from another keyring, and going back |
 
 ## Tests
 
@@ -193,6 +216,11 @@ The PAM module is loaded by the real libpam (one that has
 module from this repository standing in for the one that asks for the
 password, so it needs no root and no file in `/etc`. logind is played by the
 test. No test opens a window or touches the session or system bus.
+
+Reading another keyring is tested against a second vaultd on a bus of its
+own and against a stand-in keyring in the tests that can be locked, refuse
+an item and offer plain sessions only. GNOME Keyring, oo7 and KWallet are
+not started by any test.
 
 Two tests are about what is on disk. One opens a store written by each
 format there has been (`crates/vaultd/tests/fixtures`) and expects

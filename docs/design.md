@@ -228,11 +228,12 @@ searching for it first.
 | `RequestAccess` | Turn a consent into a grant. | per policy |
 | `GetSecret` | Release a secret. | grant or per policy |
 | `ListGrants`, `RevokeGrant` | | fresh password |
+| `AddGrant` | Let a program, named by the path of its executable, use an item or a collection without being asked. Direct channel only. | fresh password |
 | `GetPolicy`, `SetPolicy` | | fresh password |
 | `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
 | `Check` | Read every row back and list what does not hold up. Changes nothing. | fresh password |
 | `Export` | Write a backup, or everything in the clear, into the file whose descriptor comes with the request. Direct channel only. | fresh password |
-| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request. Direct channel only. | fresh password |
+| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request: an encrypted backup with its passphrase, or the same contents in the clear. Direct channel only. | fresh password |
 | `Subscribe` | Receive store events on this connection. | |
 | `StartConsent` | Ask the user to unlock the store, or for access to items. Returns a ticket at once. | |
 | `GetConsent` | A ticket's state, while it waits and for a minute after. | |
@@ -378,9 +379,15 @@ Rules:
    so leave to change or delete an item once is good for one change.
 5. `session` and shorter grants live in memory only and end when the store
    locks. `persistent` grants are stored encrypted, one row each.
-6. Imported items have no creator. The importer assigns grants for schemas it
-   recognises (for example Chromium's storage key to the installed Chromium
-   package) under one password consent; anything else asks on first use.
+6. **What is brought over from another keyring has no creator**, and so no
+   grant: each program asks once for what used to be its own.
+7. **The password can name a program.** `AddGrant` takes the path of an
+   executable and gives the program found there a `persistent` grant of
+   origin `admin`: the package that owns the file where a package does, and
+   otherwise that exact file by its digest. It is refused for a script and
+   for a program that runs whatever it is handed, for the reason such
+   programs never keep a grant. Said again for the same program and object
+   it widens the grant it made.
 
 ## 7. Policy
 
@@ -709,6 +716,49 @@ The session bus is reachable by the attacker, so everything arriving on this
 path is attribution-grade in both modes. Secrets that need more belong in a
 gesture-protected collection or behind a broker endpoint.
 
+### 10.2 Reading another keyring
+
+`vaultctl import --from-secret-service` is the front end's interface used
+from the other side: a client of whatever owns `org.freedesktop.secrets`
+at that moment. It opens a session, encrypted where the keyring offers it
+and plain where not, asks the keyring to unlock what is locked and waits
+for its prompt, and reads every collection and item. The collection a
+keyring keeps for one login (`session`) is left out. What cannot be read
+is listed and does not stop the rest. A keyring that is vaultd's own
+front end is refused.
+
+What was read goes to the core as the contents of a backup, in the clear,
+in a memory file: one `Import`, so one transaction. Three things differ
+from a restore:
+
+- **Ids are worked out, not carried.** An item's id is a hash of its
+  collection, label, attributes and creation time, and a collection's of
+  its object path. Reading the same keyring again therefore adds only what
+  is new in it, and changing a secret over there does not change the item
+  here.
+- **The keyring's default collection becomes the store's.** Programs look
+  for their items there. Other collections come over under their labels.
+- **An item the store already holds another item for, with exactly the
+  same attributes, stays out.** That one was stored after the switch, and
+  a program that finds its item by attributes must not find the old one
+  next to it.
+
+Nothing that comes over carries a grant. One exception is offered, not
+taken, for items that are keys to something their program encrypted
+itself, because such a program does not wait to be let in:
+
+- the key a Chromium-family browser encrypts its profile with (recognised
+  by its schema and `application` attribute): refused, the browser carries
+  on without it and destroys what it cannot decrypt
+  ([compat.md](compat.md));
+- the keys of sandboxed programs (schema `org.freedesktop.portal.Secret`):
+  the portal backend hands out only a key its caller can already read
+  (10.1), so without a grant the portal is given a new key, which does not
+  open the keyring file the program encrypted under the old one.
+
+For these the importer offers an `AddGrant` for the installed executable
+of the browser or of the desktop portal.
+
 ## 11. Unlock, locking and enrolment
 
 `vaultctl init` creates the store, a password keyslot and a recovery
@@ -814,7 +864,7 @@ misuse through programs that hold grants.
 | Stage | Contents | State |
 |---|---|---|
 | Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
-| Desktop integration | `vault-prompt`, `vault-session`, PAM unlock (done), import from other keyrings | in progress |
+| Desktop integration | `vault-prompt`, `vault-session`, PAM unlock, import from other keyrings | done |
 | Data safety | backup and restore, check, plain export, format upgrades, crash tests | done |
 | Brokers | SSH agent served by the core, git and cloud credential helpers | |
 | Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |

@@ -144,6 +144,55 @@ the build in `org.freedesktop.Platform` 25.08 has no file backend, so on that
 runtime libsecret never uses the portal and an app needs the permission
 above. Apps on the GNOME runtime have not been tried.
 
+## Moving over from another keyring
+
+### A keyring with real programs' items in it, and two browser profiles
+
+Works. The keyring that was read held what the programs above had put
+there: python-keyring's, git's and gh's passwords, the keys of Chromium and
+Chrome, and the keys of three sandboxed programs, eleven items. Two browser
+profiles had been made under it, each with a cookie in the `v11` format,
+which is the one encrypted with the browser's key.
+
+`vaultctl import --from-secret-service --allow-known` into a new store, with
+that keyring still running:
+
+- The keyring asked its own user once, for all eleven items, before it gave
+  them to `vaultctl`. Answered, all eleven came over with their labels and
+  attributes.
+- Chromium and Chrome were given a permission for their keys, and
+  `/usr/lib/xdg-desktop-portal` for the three keys of sandboxed programs,
+  each as the package that owns the file.
+- A second run added nothing.
+
+Then the old keyring was stopped and vault-session started on the same bus.
+Chromium and Chrome, started with their old profiles, sent the cookie they
+had been given under the old keyring and showed no prompt. The audit log has
+each browser reading its key through its permission, and the portal
+(xdg-desktop-portal 1.22.1) reading the key of the sandboxed program it was
+asked for.
+
+The keyring that was read was a second vaultd whose front end ran under
+another name, because no other keyring is installed on this machine: the
+importer talks to it over the bus like to any other and refuses one that
+is vaultd's own. Against GNOME Keyring, oo7 and KWallet themselves the
+import has not been run.
+
+### An old keyring read later, on a bus of its own
+
+Works, as [switching.md](switching.md) describes it: the same old keyring
+started under `dbus-run-session`, and `vaultctl import --from-secret-service
+--bus ADDRESS` from outside, while vault-session kept the name on the
+session's own bus. It read the same eleven items and added none.
+
+### Which file the message bus goes by
+
+With dbus-daemon 1.16.4 on a bus of its own, and a file for
+`org.freedesktop.secrets` in both the user's and the system's directory,
+the bus started the program named in the user's. That is what the guide's
+step for the bus relies on. dbus-broker reads the same directories in the
+same order according to its source; it was not run for this.
+
 ## Not run
 
 | Program | Why |
@@ -152,6 +201,7 @@ above. Apps on the GNOME runtime have not been tried.
 | nm-applet 1.36.0 | It would register as the secret agent of the NetworkManager that is running this machine. |
 | VS Code, Element, a mail client | Not installed here. |
 | A Snap app | snapd is not installed here. |
+| Import from GNOME Keyring, oo7, KWallet, KeePassXC | None of them is installed here. The importer was run against a second vaultd and against a stand-in keyring in the tests. |
 | Apps on `org.gnome.Platform` using libsecret's portal backend | The runtime is not installed here. |
 
 ## Known rough edges
