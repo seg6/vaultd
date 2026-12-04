@@ -176,6 +176,36 @@ fn user(pamh: *mut PamHandle) -> Option<User> {
     })
 }
 
+/// What a fuzzer can reach of the module without a login going on: how it
+/// reads the arguments on its line of the PAM configuration, and how it
+/// lays out the passwords for the helper. Built only for the targets in
+/// `fuzz/`.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    use std::ffi::CString;
+
+    use super::*;
+
+    /// `data` cut at every NUL: two passwords, then the arguments.
+    pub fn input(data: &[u8]) {
+        let mut parts = data.split(|byte| *byte == 0);
+        let first = Password(parts.next().unwrap_or_default().to_vec());
+        let second = Password(parts.next().unwrap_or_default().to_vec());
+        let args: Vec<CString> = parts.filter_map(|part| CString::new(part).ok()).collect();
+        let argv: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+        // SAFETY: as many C strings as the count says, alive for the call.
+        let options = unsafe { Options::parse(argv.len() as c_int, argv.as_ptr()) };
+        assert!((1..=30).contains(&options.timeout.as_secs()));
+
+        let len = first.0.len() + second.0.len() + 2;
+        let input = lines(&[&first, &second]);
+        assert_eq!(input.0.len(), len);
+        // Never grown, so never moved with a copy left behind.
+        assert_eq!(input.0.capacity(), len);
+        assert!(input.0.iter().filter(|byte| **byte == b'\n').count() >= 2);
+    }
+}
+
 /// A copy of one of PAM's password items, wiped when dropped.
 struct Password(Vec<u8>);
 

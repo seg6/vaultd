@@ -20,3 +20,7 @@ libc.workspace = true
 pam-asker = { path = "fixtures/asker" }
 vaultd = { path = "../vaultd" }
 vaultd-proto = { path = "../vaultd-proto" }
+
+# Set by the fuzzer's build of the targets in fuzz/.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

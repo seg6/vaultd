@@ -1,0 +1,79 @@
+[package]
+name = "vaultd-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libc = "0.2"
+libfuzzer-sys = "0.4"
+pam-vaultd = { path = "../crates/pam-vaultd" }
+vault-session = { path = "../crates/vault-session" }
+vaultd = { path = "../crates/vaultd" }
+vaultd-proto = { path = "../crates/vaultd-proto" }
+
+# A workspace of its own: these build with a fuzzer's compiler flags and
+# have no business in a release build.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup"
+path = "fuzz_targets/backup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bus"
+path = "fuzz_targets/bus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exchange"
+path = "fuzz_targets/exchange.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pam"
+path = "fuzz_targets/pam.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seeds"
+path = "seeds.rs"
+test = false
+doc = false
+bench = false

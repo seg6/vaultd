@@ -8,6 +8,8 @@ members = [
     "crates/pam-vaultd",
     "crates/pam-vaultd/fixtures/asker",
 ]
+# The fuzz targets are a workspace of their own, built with a fuzzer's flags.
+exclude = ["fuzz"]
 # Everything but the fixture: a module that takes any password must not end
 # up next to the ones a release build makes. The tests that need it build it.
 default-members = [
