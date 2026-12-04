@@ -37,7 +37,7 @@ fn without_a_display_the_prompter_bows_out_and_a_terminal_answers() {
         &dir.join("data"),
         Config {
             kdf: Some(KdfParams::TESTING),
-            journal: false,
+            journal: None,
             relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: None,
             consent: Settings {

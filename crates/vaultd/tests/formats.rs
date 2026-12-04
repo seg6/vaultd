@@ -44,7 +44,7 @@ impl Daemon {
             &data,
             Config {
                 kdf: Some(KdfParams::TESTING),
-                journal: false,
+                journal: None,
                 relayers: vec![std::env::current_exe().unwrap()],
                 audit_keep: None,
                 consent: Settings::default(),

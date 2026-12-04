@@ -38,8 +38,8 @@ const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct Config {
     /// Fixed password-hashing cost. `None` measures the machine on first use.
     pub kdf: Option<KdfParams>,
-    /// Copy audit records to the journal.
-    pub journal: bool,
+    /// The socket of the journal, to copy audit records to it.
+    pub journal: Option<PathBuf>,
     /// How long audit records are kept. `None` keeps them for ever.
     pub audit_keep: Option<Duration>,
     /// How the user is asked for consent.

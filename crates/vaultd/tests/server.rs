@@ -34,7 +34,7 @@ impl Daemon {
             &dir.join("data"),
             Config {
                 kdf: Some(KdfParams::TESTING),
-                journal: false,
+                journal: None,
                 relayers: vec![std::env::current_exe().unwrap()],
                 audit_keep: None,
                 consent: Settings::default(),
@@ -903,7 +903,7 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
         &daemon.dir.join("data"),
         Config {
             kdf: Some(KdfParams::TESTING),
-            journal: false,
+            journal: None,
             relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: Some(Duration::ZERO),
             consent: Settings::default(),

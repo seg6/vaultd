@@ -29,6 +29,8 @@ usage: vaultd [options]
                            installed next to vaultd)
   --audit-keep-days N      remove audit records older than N days; 0 keeps
                            them for ever (default: 365)
+  --journal-socket PATH    copy audit records to the journal listening here
+                           (default: /run/systemd/journal/socket)
   --require-secure-exec    exit unless started in secure-execution mode
   -h, --help               show this text
   -V, --version            show the version
@@ -42,6 +44,7 @@ struct Options {
     /// `None` looks for the front end next to this program.
     front_end: Option<PathBuf>,
     audit_keep_days: u64,
+    journal: PathBuf,
     require_secure_exec: bool,
 }
 
@@ -52,6 +55,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         prompter: None,
         front_end: None,
         audit_keep_days: 365,
+        journal: vaultd::audit::JOURNAL_SOCKET.into(),
         require_secure_exec: false,
     };
     let mut args = std::env::args_os().skip(1);
@@ -76,6 +80,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                     .and_then(|days| days.parse().ok())
                     .ok_or("--audit-keep-days needs a number of days")?;
             }
+            Some("--journal-socket") => options.journal = value("--journal-socket")?,
             Some("--require-secure-exec") => options.require_secure_exec = true,
             Some("-h" | "--help") => {
                 print!("{USAGE}");
@@ -249,7 +254,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         &data_dir,
         Config {
             kdf: None,
-            journal: true,
+            journal: Some(options.journal),
             audit_keep: match options.audit_keep_days {
                 0 => None,
                 days => Some(Duration::from_secs(days.saturating_mul(24 * 60 * 60))),

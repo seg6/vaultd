@@ -6,6 +6,7 @@
 
 use std::fmt::Write;
 use std::os::unix::net::UnixDatagram;
+use std::path::PathBuf;
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{AuditEntry, AuditRecord, AuditVerifyReply};
@@ -16,10 +17,12 @@ use crate::error::{Error, Result};
 use crate::secmem::Key;
 use crate::vault::{Vault, now};
 
-const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+/// Where journald takes records.
+pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 
 pub struct Audit {
-    journal: Option<UnixDatagram>,
+    /// The socket records are copied to, and one to send them from.
+    journal: Option<(UnixDatagram, PathBuf)>,
 }
 
 fn chain(key: &Key, previous: &[u8], seq: u64, ts: i64, record: &[u8]) -> [u8; 32] {
@@ -46,9 +49,9 @@ fn base(vault: &Vault) -> Result<(u64, Vec<u8>)> {
 }
 
 impl Audit {
-    pub fn new(journal: bool) -> Audit {
+    pub fn new(journal: Option<PathBuf>) -> Audit {
         Audit {
-            journal: journal.then(|| UnixDatagram::unbound().ok()).flatten(),
+            journal: journal.and_then(|to| Some((UnixDatagram::unbound().ok()?, to))),
         }
     }
 
@@ -159,7 +162,7 @@ impl Audit {
     }
 
     fn to_journal(&self, record: &AuditRecord) {
-        let Some(socket) = &self.journal else {
+        let Some((socket, journal)) = &self.journal else {
             return;
         };
         let quiet = matches!(record.outcome.as_str(), "ok" | "released" | "granted");
@@ -215,7 +218,7 @@ impl Audit {
         }
         // Losing the copy must not block the store; the chained log is the
         // record of truth.
-        let _ = socket.send_to(datagram.as_bytes(), JOURNAL_SOCKET);
+        let _ = socket.send_to(datagram.as_bytes(), journal);
     }
 }
 
@@ -245,7 +248,7 @@ mod tests {
     #[test]
     fn the_chain_notices_edits_and_gaps() {
         let (dir, mut vault, _code, _default) = new_vault("audit");
-        let audit = Audit::new(false);
+        let audit = Audit::new(None);
         for event in ["GetSecret", "DeleteItem", "GetSecret"] {
             audit.append(&vault, &record(event)).unwrap();
         }
@@ -277,7 +280,7 @@ mod tests {
     #[test]
     fn old_records_go_and_the_rest_still_verifies() {
         let (dir, vault, _code, _default) = new_vault("audit-prune");
-        let audit = Audit::new(false);
+        let audit = Audit::new(None);
         let day = 24 * 60 * 60;
         let today = now();
         for age in [400, 399, 30, 1] {
@@ -309,7 +312,7 @@ mod tests {
     #[test]
     fn a_log_that_was_emptied_goes_on_where_it_stopped() {
         let (_dir, vault, _code, _default) = new_vault("audit-empty");
-        let audit = Audit::new(false);
+        let audit = Audit::new(None);
         let long_ago = now() - 1000;
         for _ in 0..3 {
             audit
