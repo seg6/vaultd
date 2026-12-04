@@ -68,7 +68,7 @@ impl Provider {
 
     /// Whether it is this very service: there is nothing to bring over
     /// from the store into itself.
-    fn ours(&self) -> bool {
+    pub fn ours(&self) -> bool {
         self.program
             .as_deref()
             .and_then(|path| path.rsplit('/').next())
@@ -156,16 +156,24 @@ fn text(value: Option<&OwnedValue>) -> Option<String> {
     value.and_then(|value| <&str>::try_from(value).ok().map(str::to_owned))
 }
 
+/// The unique name of whoever owns the Secret Service name on `bus`.
+fn owner(bus: &Connection) -> Option<String> {
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(NAME,))
+        .ok()?
+        .body()
+        .deserialize::<String>()
+        .ok()
+}
+
+/// Who owns the Secret Service name on `bus` right now. Nobody is started
+/// to find out.
+pub fn holder(bus: &Connection) -> Option<Provider> {
+    owner(bus).map(|owner| described(bus, &owner))
+}
+
 /// Who owns the Secret Service name on `bus`, starting the keyring the bus
 /// knows how to start when none is running.
 pub fn provider(bus: &Connection) -> Result<Provider, String> {
-    let owner = |bus: &Connection| -> Option<String> {
-        bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(NAME,))
-            .ok()?
-            .body()
-            .deserialize::<String>()
-            .ok()
-    };
     let owner = match owner(bus) {
         Some(owner) => owner,
         None => {
@@ -181,20 +189,24 @@ pub fn provider(bus: &Connection) -> Result<Provider, String> {
                 .ok_or_else(|| format!("no keyring is running: nothing on this bus owns {NAME}"))?
         }
     };
+    Ok(described(bus, &owner))
+}
+
+fn described(bus: &Connection, owner: &str) -> Provider {
     let pid = bus
         .call_method(
             Some(BUS),
             BUS_PATH,
             Some(BUS),
             "GetConnectionUnixProcessID",
-            &(owner.as_str(),),
+            &(owner,),
         )
         .ok()
         .and_then(|reply| reply.body().deserialize::<u32>().ok());
     let program = pid
         .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
         .map(|path| path.to_string_lossy().into_owned());
-    Ok(Provider { pid, program })
+    Provider { pid, program }
 }
 
 impl<'a> Reader<'a> {
