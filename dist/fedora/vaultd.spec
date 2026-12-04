@@ -1,0 +1,76 @@
+# The release profile strips the binaries, so there is nothing to make a
+# debuginfo package from.
+%global debug_package %{nil}
+
+Name:           vaultd
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        A secret store for the desktop that knows which program is asking
+License:        MIT
+URL:            https://github.com/seg6/vaultd
+Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
+
+# Built with cargo as it is and the crates named in Cargo.lock, which
+# takes a build with network access or a vendored copy of them.
+BuildRequires:  cargo
+BuildRequires:  rust
+BuildRequires:  gcc
+BuildRequires:  pam-devel
+BuildRequires:  systemd-rpm-macros
+Requires:       dbus
+Requires:       pam
+Recommends:     xdg-desktop-portal
+
+%description
+vaultd keeps passwords and tokens for the programs of a desktop session.
+It serves the freedesktop.org Secret Service, so existing programs use it
+unmodified, and unlike the keyrings before it it looks at which program is
+asking: a program reads what it stored itself, and for anything else the
+user is asked.
+
+%prep
+%autosetup
+
+%build
+export CARGO_TARGET_DIR=target
+cargo build --locked --release
+
+%install
+DESTDIR=%{buildroot} PAMDIR=%{_libdir}/security CARGO_TARGET_DIR=target dist/install.sh
+# %%doc and %%license put these where Fedora has them.
+rm -r %{buildroot}%{_datadir}/doc/vaultd
+
+%check
+export CARGO_TARGET_DIR=target
+# The tests of the core and the protocol. The others want a message bus,
+# a PAM stack and a display of their own.
+cargo test --locked --release -p vaultd-proto -p vaultd --lib
+
+%files
+%license LICENSE
+%doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
+# The capability is what makes the kernel start the core closed to other
+# programs of the same user.
+%caps(cap_ipc_lock=ep) %{_bindir}/vaultd
+%{_bindir}/vaultctl
+%{_bindir}/vault-session
+%{_bindir}/vault-prompt
+%{_libdir}/security/pam_vaultd.so
+%{_userunitdir}/vaultd.socket
+%{_userunitdir}/vaultd.service
+%{_userunitdir}/vault-session.service
+%{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.vaultd.service
+%{_datadir}/xdg-desktop-portal/portals/vaultd.portal
+%{_datadir}/vaultd/
+%{_mandir}/man1/vaultd.1*
+%{_mandir}/man1/vaultctl.1*
+%{_mandir}/man1/vault-session.1*
+%{_mandir}/man1/vault-prompt.1*
+%{_mandir}/man8/pam_vaultd.8*
+%{_datadir}/bash-completion/completions/vaultctl
+%{_datadir}/zsh/site-functions/_vaultctl
+%{_datadir}/fish/vendor_completions.d/vaultctl.fish
+
+%changelog
+* Fri Dec 04 2026 seg6 <hi@seg6.space> - 0.1.0-1
+- First package.

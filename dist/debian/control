@@ -1,0 +1,21 @@
+Source: vaultd
+Section: admin
+Priority: optional
+Maintainer: seg6 <hi@seg6.space>
+# cargo and rustc are not named here: the build takes a toolchain newer
+# than the one Debian 13 ships, from rustup, found on the PATH.
+Build-Depends: debhelper-compat (= 13), libpam0g-dev
+Standards-Version: 4.7.2
+Homepage: https://github.com/seg6/vaultd
+Rules-Requires-Root: no
+
+Package: vaultd
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, libcap2-bin, dbus-user-session
+Recommends: xdg-desktop-portal
+Description: secret store for the desktop that knows which program is asking
+ vaultd keeps passwords and tokens for the programs of a desktop session.
+ It serves the freedesktop.org Secret Service, so existing programs use it
+ unmodified, and unlike the keyrings before it it looks at which program is
+ asking: a program reads what it stored itself, and for anything else the
+ user is asked.

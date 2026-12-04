@@ -1,0 +1,19 @@
+# The file capability is what makes the kernel start the core closed to
+# other programs of the same user. A package cannot carry it in its files.
+_capability() {
+    setcap cap_ipc_lock+ep usr/bin/vaultd
+}
+
+post_install() {
+    _capability
+    cat <<'MSG'
+==> vaultd is installed and not yet anybody's keyring. As your own user:
+        vaultctl doctor
+    says what is still to do. /usr/share/doc/vaultd/switching.md has the
+    way over from another keyring, and the README the rest.
+MSG
+}
+
+post_upgrade() {
+    _capability
+}

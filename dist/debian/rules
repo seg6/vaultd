@@ -1,0 +1,36 @@
+#!/usr/bin/make -f
+include /usr/share/dpkg/architecture.mk
+export CARGO_TARGET_DIR = target
+
+# Nothing here is built with autotools.
+%:
+	dh $@ --without autoreconf
+
+override_dh_auto_build:
+	cargo build --locked --release
+
+# The tests of the core and the protocol. The others want a message bus, a
+# PAM stack and a display of their own.
+override_dh_auto_test:
+	cargo test --locked --release -p vaultd-proto -p vaultd --lib
+
+override_dh_auto_install:
+	DESTDIR=$(CURDIR)/debian/vaultd PAMDIR=/usr/lib/$(DEB_HOST_MULTIARCH)/security \
+		dist/install.sh
+
+override_dh_auto_clean:
+	rm -rf target
+
+# The units are not enabled for anybody by installing the package: taking
+# the keyring's name is each user's decision.
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
+# The guide and the others are read where they lie, and `vaultctl doctor`
+# names them by path.
+override_dh_compress:
+	dh_compress -X.md
+
+# Already stripped by the release profile.
+override_dh_strip:
+override_dh_dwz:
