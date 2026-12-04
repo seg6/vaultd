@@ -18,9 +18,10 @@ The store is split into two processes:
   the session bus and translates it to the core protocol. Holds no keys and no
   persistent state.
 
-Today both run as the logged-in user ("user mode"). The split exists so the
-core can later move under its own system UID ("system mode") with no change to
-the storage format or the protocol.
+By default both run as the logged-in user ("user mode"). Root can have the
+core for a user run as a system user of its own instead ("system mode",
+section 12), with no change to the storage format or the protocol: the
+split exists for that.
 
 ### What user mode gives
 
@@ -82,19 +83,21 @@ Non-goals:
 
 | Component | Runs as | Holds keys | Persistent state | State |
 |---|---|---|---|---|
-| `vaultd` | user | yes | `store.db`, `service.key` | implemented |
+| `vaultd` | user, or the system user `vaultd` (section 12) | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
+| `vaultd-system` | root | no | none | implemented |
 
-Rules that keep system mode possible:
+Rules that system mode rests on:
 
 1. The core acts on no environment variables (other than the socket-activation
    pair `LISTEN_FDS`/`LISTEN_PID`) and reads no user-writable file other than
    its own data directory. Paths come from its command line, which in system
    mode is a root-owned unit. A fixed list of variables that say where the
-   session's display is gets handed on to the prompter untouched (5.5).
+   session's display is gets handed on to the prompter untouched (5.5); in
+   system mode the core does not start the prompter and hands on nothing.
 2. The core never draws UI and never connects to a bus.
 3. The core treats everything a front end says about a caller as a claim. The
    only caller evidence it accepts is a pidfd.
@@ -105,11 +108,17 @@ Rules that keep system mode possible:
 
 ### Process hardening
 
-- The packaged binary carries `cap_ipc_lock+ep`. A binary with file
+- The packaged binary carries `cap_ipc_lock=ep`. A binary with file
   capabilities starts in secure-execution mode and non-dumpable, before its
   first instruction runs. Checked on Linux 7.3 with `fs.suid_dumpable=2`: the
   owning user cannot read such a process's `/proc/<pid>/environ`, `mem`, `fd`
   or `exe`.
+- The same file capability names `cap_setuid,cap_setgid=ei`. To a user who
+  starts the binary that gives nothing: a file's inheritable capabilities
+  count only where the process already has them as inheritable, and a
+  user's processes have none. It is there for system mode (12.1): a file
+  capability makes the kernel clear the ambient capabilities a unit gave,
+  and these two get through because the file names them.
 - `--require-secure-exec` makes the core exit unless it was started that way.
   Without it (development runs) the core falls back to
   `prctl(PR_SET_DUMPABLE, 0)`, which leaves a window between exec and the call.
@@ -129,7 +138,6 @@ Every connection has a channel, fixed at `Hello`:
 |---|---|---|---|
 | `direct` | The peer is the requester. | The process that wrote the request (`SCM_PIDFD`). | Attribution. |
 | `relayed` | The peer forwards requests for others. Only the front end installed with the core may. | The process behind the pidfd attached to each request. | Attribution, as good as the front end's source for it (4.3). |
-| `helper` | The peer is the setgid helper (system mode). | The helper's reported invoker. | Kernel-verified channel. |
 
 Policy can match on channel.
 
@@ -159,7 +167,8 @@ so does the core. A process can name another as the writer only with
 `CAP_SYS_ADMIN` over its PID namespace, which an unprivileged process has
 only inside a user namespace of its own, and a process in one is `opaque`.
 
-Every caller has to be a live process of the store's owner.
+Every caller has to be a live process of the store's owner. That holds in
+system mode as well, where the core is not: root is not answered either.
 
 ### 4.2 Subject record
 
@@ -213,11 +222,11 @@ Notes:
 - A snap is known by the name of its control group
   (`snap.<snap>.<app>-<uuid>.scope`), the way snapd itself tells them
   apart, and only if snapd has a snap of that name installed. Any program
-  can ask the user's service manager for a scope of that name, so outside
-  system mode this says no more than a path does.
+  can ask the user's service manager for a scope of that name, so this
+  says no more than a path does.
 - All of this is attribution: it is used for display, trust-on-first-use and
   audit, and can be defeated by a program that injects into or scripts the
-  named executable. Only the `helper` channel of system mode is more.
+  named executable. That is so in system mode as well.
 
 ### 4.3 What an identity is worth
 
@@ -226,7 +235,8 @@ Elsewhere the core goes by what something else says, and three of those
 things can be made to say what a program wants. None of them helps a
 program that simply asks. Each lets a program that sets out to borrow
 another program's standing grant do so, and none can be closed from user
-mode.
+mode. System mode closes none of them either: the bus, the sandboxes and
+the front end are where they were.
 
 - **The message bus names whoever opened the connection.** The front end
   asks the bus for the pidfd of each caller (`GetConnectionCredentials`,
@@ -422,6 +432,19 @@ How a request is handled:
 - **The prompter** inherits its socket and no other descriptor. It never
   holds keys and never touches the store. It is the binary installed next to
   `vaultd`, never one found through `PATH`.
+- **A core that cannot start it.** In system mode the core is another user
+  and has no way to the owner's display. It then tells its subscribers that
+  a prompt is wanted (`PromptWanted`), and the front end, which runs in the
+  session, starts `vault-prompt --attach <socket>`. The prompt connects to
+  the core like any client and says `ShowConsent`; if a request is waiting,
+  the connection is the prompt's from then on and carries what the socket
+  pair carries otherwise. The core takes this only from the program it
+  would have started itself, which keeps other programs from holding up
+  the queue and is no defence: a program of the user's can start that very
+  binary, and can draw a prompt of its own in any case. If no prompt comes
+  within ten seconds the request waits for `vaultctl consent`, as with no
+  prompter at all. A prompt with nowhere to show a window says so on the
+  connection, with the same result.
 - **Where the prompt is shown.** On a compositor with the layer shell it is
   a surface of the overlay layer that asks for the keyboard to itself, so a
   window that opens while it is up does not get what is typed. Anywhere
@@ -665,9 +688,10 @@ transaction. [backup.md](backup.md) describes both files field by field.
 - **Rollback.** In user mode a same-user process can replace the database
   with an older copy, undoing a revocation. It can also put back one older
   row: a secret, a grant, a keyslot or the policy as the store once wrote
-  it still checks out. System mode fixes this by file ownership.
-- **Deletion.** A same-user process can delete rows or the file. This is
-  denial of service, not disclosure. Deleting the stored policy brings back
+  it still checks out. In system mode the files are not the user's to
+  touch, and this is gone.
+- **Deletion.** A same-user process can delete rows or the file (in user
+  mode). This is denial of service, not disclosure. Deleting the stored policy brings back
   the default rules, which allow nothing without the password; grants are
   separate rows and are not affected.
 - **Lockout.** A same-user process can keep the password throttle tripped by
@@ -682,8 +706,11 @@ transaction. [backup.md](backup.md) describes both files field by field.
   the queue (16 waiting, 4 from one process) or take every connection.
   Denial of service: the same program can stop the core outright.
 - **Who answers.** A client does not check what is listening on the core's
-  socket. Whatever a program of the user's puts there is handed what the
-  client sends, the login password from the PAM module included.
+  socket. In user mode the socket is in the user's runtime directory, and
+  whatever a program of the user's puts there is handed what the client
+  sends, the login password from the PAM module included. In system mode
+  the socket is in a directory of root's, and clients look nowhere else
+  once the system keeps the store (12.2).
 - **Copies in memory.** Keys and secrets are kept in memory that is wiped
   and, where the kernel allows, hidden. Two kinds of intermediate copy are
   not wiped: what the CBOR decoder buffers for a message with flattened
@@ -892,7 +919,7 @@ gnome-keyring. `pam_vaultd.so` carries the one to the other:
 
 | PAM step | What the module does |
 |---|---|
-| `auth` | Takes the password PAM already has. If the user's core socket exists (a screen being unlocked), opens the store with it now. Otherwise keeps it for the next step, in memory that is wiped when PAM is done. |
+| `auth` | Takes the password PAM already has. If the user's core socket exists (a screen being unlocked, or any login in system mode, where the socket is there from boot), opens the store with it now. Otherwise keeps it for the next step, in memory that is wiped when PAM is done. |
 | `session` | Waits up to two seconds for the socket, which appears with the user's service manager, and opens the store with the kept password. |
 | `password` | After the login password has been changed, changes the store's from the old one to the new one. Without both (root setting a password) it does nothing, and the store keeps its old password. |
 
@@ -930,7 +957,7 @@ service is busy with, and gives the core three seconds to answer:
 | When | How it is noticed |
 |---|---|
 | Before suspend or hibernate | logind's `PrepareForSleep`. The service holds a delay lock so the machine waits until the keys are gone, then lets go. |
-| Logout | logind's `SessionRemoved`, when the user is left with no session (state `lingering`, `closing` or `offline`). On most machines logging out also stops the user's services and the core with them; this is for users whose services are kept running. |
+| Logout | logind's `SessionRemoved`, when the user is left with no session (state `lingering`, `closing` or `offline`). On most machines logging out also stops the user's services and the core with them; this is for users whose services are kept running. In system mode the core's unit is stopped once the user's service manager has stopped (`PartOf=`, `Before=user@<uid>.service`). |
 | The service is stopped | `SIGTERM`, `SIGINT` or `SIGHUP`, which is what the service manager sends when a graphical session ends. |
 | The session bus goes away | The service's connection closes. |
 
@@ -961,23 +988,125 @@ store open.
 FIDO2 keyslots using `hmac-secret` with user verification, and import from
 the running Secret Service provider.
 
-## 12. System mode (planned)
+## 12. System mode
+
+Off unless root turns it on, for one user at a time: `vaultd-system on
+USER`. `vaultd-system off USER` goes back. The store moves between the two
+as the files it is.
 
 | Aspect | User mode | System mode |
 |---|---|---|
-| Core runs as | the user | dedicated system user, socket-activated |
-| Socket | `/run/user/<uid>/vaultd/core.sock` | `/run/vaultd/core.sock` |
-| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/` |
-| Service key, FIDO2 parameters | user-readable | readable only by the core |
-| Native clients | `direct` channel | `helper` channel through a setgid binary |
-| Prompter | spawned by the core | spawned by the front end; the core verifies password and touch itself |
+| Core runs as | the user | the system user `vaultd`, one core for each store owner (`vaultd@<uid>.service`), started by its socket |
+| Socket | `/run/user/<uid>/vaultd/core.sock`, in a directory of the user's | `/run/vaultd/<uid>.sock`, in a directory of root's; the socket itself is the owner's, mode 0600 |
+| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, `vaultd`'s |
+| Who is answered | the user | the store's owner and nobody else, root included |
+| Native clients | `direct` channel | the same |
+| Front end | the user's, `relayed` channel | the same |
+| Prompter | started by the core | started by the front end, connects to the core (5.5) |
+| Protocol, storage format, password | | the same |
 
-Removed by system mode: copying the database, forging or rolling back grants,
-truncating the log, replacing the core's binary or unit, tracing the core, and
-racing a FIDO2 touch.
+### 12.1 Seeing the owner's programs
 
-Remaining: bus-name takeover of the front end, a look-alike password prompt,
-misuse through programs that hold grants.
+The core decides by what a caller is: the file it runs, its package, its
+sandbox. The kernel shows those things of a process (`/proc/<pid>/exe` and
+the rest) to the process's own user, and to nobody else without
+`CAP_SYS_PTRACE`. That capability would show the core every process on the
+machine, so it is not used.
+
+What the kernel goes by is the reader's file-system identity, and that
+belongs to a thread. When the core starts with `--owner`, four threads take
+the owner's (`setfsuid`, `setfsgid`), which is the one thing the core needs
+`CAP_SETUID` and `CAP_SETGID` for. Those threads inspect callers and read
+the files callers run, and do nothing else. Then every thread gives up
+every capability and sets `no_new_privs`, before the first request is read.
+There is no way back: the test that shows the boundary also shows that no
+thread holds or can regain a capability, on threads started later as well.
+
+The rest of the core, the threads that hold keys and talk to clients
+included, has nothing of the owner's. A caller is told apart exactly as in
+user mode: the same class and the same matcher, so a grant made in one mode
+holds in the other.
+
+The unit gives the two capabilities as ambient ones and nothing else, with
+a bounding set that holds only them and the one the file capability asks
+for. It sets `NoNewPrivileges=`, allows no address family but `AF_UNIX` and
+no IP traffic, and has the usual restrictions that work by system call
+filter. It has none of the settings that give a service its own view of
+files or processes (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`,
+`ProtectProc=`, `PrivateUsers=`): the core has to see the owner's programs
+where the owner runs them.
+
+### 12.2 What it takes away
+
+Of what a program of the user's can do in user mode (section 1):
+
+- **Copy the encrypted store, or the service key.** The files are another
+  user's, in a directory it cannot enter. An offline guess at the password
+  needs them.
+- **Roll the store back, put back an old row, delete it.** The same.
+- **Stop, pause or trace the core, or read its memory.** A process of
+  another user: no signals, no tracing, nothing of it in `/proc`.
+- **Stand in for the core.** The unit is root's. The socket is in
+  `/run/vaultd`, where only root makes anything, and once there is a
+  store in `/var/lib/vaultd/<uid>` the user's clients and the PAM module
+  look at `/run/vaultd/<uid>.sock` and nowhere else, also while that core
+  is stopped. So the login password is handed to the system's core or to
+  nothing. The user's own units carry a condition and do not start.
+
+### 12.3 What it leaves
+
+- **The password is still everything.** A program that draws a window like
+  the prompt and gets the password typed into it can then ask the core for
+  whatever it likes. The prompt runs as the user, where the display is,
+  and a program of the user's can watch or replace it. This ends when
+  consent can be a touch on a hardware key that the core talks to itself.
+- **Identity is as good as its source** (4.3). The message bus still names
+  whoever opened a connection, a sandbox is still what it says it is, and
+  the front end is still a program of the user's that can be started with
+  a library preloaded into it.
+- **A program that holds a grant can be used.** Another program of the same
+  user can trace it, or change what it loads, and ask in its name.
+- **The bus name.** The front end can be pushed off
+  `org.freedesktop.secrets` and another program can take the name.
+- **Denial of service through the protocol.** Wrong guesses on purpose to
+  trip the throttle, a full queue of questions, dismissing a question that
+  waits (8.7). Not by stopping the core any more.
+- **Root.**
+
+### 12.4 A core that was broken into
+
+Suppose a request makes the core do what it was not written to. What that
+core has:
+
+- The store it keeps, with the keys if it is open. As in user mode.
+- **The owner's files, to read and to write**, through the four threads
+  that read as the owner. They are not confined to reading: Landlock, which
+  would do it, also forbids a thread to look at any process outside its
+  own domain, and looking at other processes is what these threads are
+  for. So such a core can do to the owner's files what a program of the
+  owner's can, and to the owner's processes what one could through
+  `/proc`. That is what the user-mode core has, and no more.
+- **The files of other users' stores on the machine.** Every core runs as
+  the one user `vaultd`. It can remove or put back another store's files.
+  It cannot read what is in them, which is encrypted under that owner's
+  password, and it cannot get at another core's memory: the cores are not
+  dumpable, and it has no capability. It can stop another core.
+- No capability, no way to one, no network.
+
+A user for each core would take the third point away. It needs a range of
+user ids set aside or a way to hand them out, and is not done.
+
+### 12.5 Limits
+
+- A caller that runs under another group than the owner's own (`newgrp`,
+  `sg`) cannot be looked at and is `opaque`. `--owner-group` names the
+  group if it is not the one the user database has.
+- A program that runs as another user than the owner, a setuid one
+  included, is not answered.
+- Tried on Arch (Linux 7.3, systemd 262), in a container that runs the
+  machine's own service manager. Not tried: a machine with SELinux
+  enforcing, `/proc` mounted with `hidepid=`, a home directory on a
+  network file system, and a real desktop session, which is the trial's.
 
 ## 13. Roadmap
 
@@ -988,7 +1117,7 @@ misuse through programs that hold grants.
 | Data safety | backup and restore, check, plain export, format upgrades, crash tests | done |
 | Brokers | SSH agent served by the core, git and cloud credential helpers | |
 | Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
-| System mode | dedicated UID, setgid helper | |
+| System mode | the core as a system user, per store owner; `vaultd-system` | done; the first run on a real desktop is the trial's |
 
 ## 14. Decisions
 
@@ -1020,6 +1149,20 @@ secrets unattended should go through a broker helper.
 
 **Framing.** Length-prefixed CBOR, not Varlink or JSON, so secrets travel as
 byte strings and never pass through string types that are hard to zeroize.
+
+**No helper between a program and the system's core.** The first plan for
+system mode had native clients go through a setgid helper, which would
+have told the core who started it. The kernel already says who wrote each
+request (4.1), across users as well, so a program talks to the system's
+core over the same socket and is identified the same way. What the core
+lacked as another user was sight of the caller, and that is what 12.1 is
+about.
+
+**Reading as the owner, not `CAP_SYS_PTRACE`.** The capability would have
+let the core look at every process on the machine and trace it, for as
+long as it runs. Reading as the owner takes two capabilities for the
+first moments only and shows the core nothing the owner's own programs do
+not see.
 
 **Hardening checks.** Both assumptions were tested on the development
 machine (Linux 7.3, `fs.suid_dumpable=2`, `ptrace_scope=1`): a
