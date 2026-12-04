@@ -51,7 +51,15 @@ impl Client {
         name: &str,
         channel: Channel,
     ) -> Result<(Self, HelloReply), ClientError> {
-        let sock = UnixStream::connect(path)?;
+        Client::over(UnixStream::connect(path)?, name, channel)
+    }
+
+    /// Introduces the client on a connection that already exists.
+    pub fn over(
+        sock: UnixStream,
+        name: &str,
+        channel: Channel,
+    ) -> Result<(Self, HelloReply), ClientError> {
         let mut client = Client {
             sock,
             next_id: 1,

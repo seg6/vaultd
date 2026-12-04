@@ -15,13 +15,61 @@ use crate::MAX_FRAME;
 /// One received frame.
 pub struct Frame {
     pub payload: Zeroizing<Vec<u8>>,
-    /// Descriptor that arrived with the first byte of the frame, if any.
+    /// Descriptor that arrived with the frame, if any; the first, when
+    /// there were several.
     pub fd: Option<OwnedFd>,
+    /// The process that wrote the frame, as a pidfd, on a socket that was
+    /// asked to say with [`tell_senders`]. The kernel notes it for every
+    /// write, so this is whoever sent these bytes and not whoever opened
+    /// the connection or holds it now.
+    pub sender: Option<OwnedFd>,
 }
 
-/// Room for the control message of a few descriptors, so that extras can be
-/// received and closed instead of being silently truncated.
-const CONTROL_WORDS: usize = 8;
+/// `SO_PASSPIDFD` and the control message it brings, Linux 6.5.
+const SO_PASSPIDFD: libc::c_int = 76;
+const SCM_PIDFD: libc::c_int = 0x04;
+
+/// Asks for the sender of everything received on `sock` from now on. Set
+/// on a listening socket, it holds for every connection accepted from it,
+/// from the connection's first byte.
+pub fn tell_senders(sock: BorrowedFd<'_>) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: a live socket and a pointer to an int of the size given.
+    let set = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PASSPIDFD,
+            (&raw const on).cast(),
+            mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Whether two pidfds, or two absences of one, are the same process.
+fn same_process(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> bool {
+    let inode = |fd: &OwnedFd| {
+        // SAFETY: a zeroed stat is a valid one to have filled in.
+        let mut stat: libc::stat = unsafe { mem::zeroed() };
+        // SAFETY: a live descriptor and a struct that outlives the call.
+        (unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } == 0)
+            .then_some((stat.st_dev, stat.st_ino))
+    };
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => inode(a).is_some_and(|a| Some(a) == inode(b)),
+        _ => false,
+    }
+}
+
+/// Room for the sender's pidfd and the control message of a few passed
+/// descriptors, so that extras can be received and closed. Where even
+/// that is not enough the frame is refused.
+const CONTROL_WORDS: usize = 16;
 
 /// Serialises `msg` to CBOR.
 ///
@@ -139,23 +187,40 @@ pub fn send(sock: BorrowedFd<'_>, payload: &[u8], pass: Option<BorrowedFd<'_>>) 
 
 /// Receives one frame. Returns `None` when the peer closed the connection
 /// between frames.
+///
+/// A frame is one process's: the kernel does not hand out bytes of two
+/// senders in one read, every read here says whose bytes it got, and a
+/// frame put together from more than one sender is refused. So nobody can
+/// have part of a request written by a program it started for the purpose.
 pub fn recv(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
     let mut header = [0u8; 4];
     let mut got = 0;
     let mut fd = None;
-
-    while got < header.len() {
-        let (n, passed) = recv_with_fd(sock, &mut header[got..])?;
+    let mut sender = None;
+    // What a part of the frame brought with it, kept or checked.
+    let mut take = |part: Part, first: bool| {
         // Keep the first descriptor; any further one is closed by dropping it.
         if fd.is_none() {
-            fd = passed;
+            fd = part.fd;
         }
+        if first {
+            sender = part.sender;
+        } else if !same_process(sender.as_ref(), part.sender.as_ref()) {
+            return Err(invalid("a frame written by more than one process"));
+        }
+        Ok(())
+    };
+
+    while got < header.len() {
+        let part = recv_part(sock, &mut header[got..])?;
+        let n = part.len;
         if n == 0 {
             if got == 0 {
                 return Ok(None);
             }
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+        take(part, got == 0)?;
         got += n;
     }
 
@@ -167,33 +232,33 @@ pub fn recv(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
     let mut payload = Zeroizing::new(vec![0u8; len]);
     let mut filled = 0;
     while filled < len {
-        // SAFETY: the pointer and length describe the unfilled tail.
-        let n = unsafe {
-            libc::recv(
-                sock.as_raw_fd(),
-                payload[filled..].as_mut_ptr().cast(),
-                len - filled,
-                0,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
+        let part = recv_part(sock, &mut payload[filled..])?;
+        if part.len == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        filled += n as usize;
+        filled += part.len;
+        take(part, false)?;
     }
 
-    Ok(Some(Frame { payload, fd }))
+    Ok(Some(Frame {
+        payload,
+        fd,
+        sender,
+    }))
 }
 
-/// Reads bytes and at most one passed descriptor. Extra descriptors are closed.
-fn recv_with_fd(sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+/// What one read brought.
+struct Part {
+    len: usize,
+    /// The first descriptor passed with these bytes.
+    fd: Option<OwnedFd>,
+    /// Who wrote these bytes, where the socket says.
+    sender: Option<OwnedFd>,
+}
+
+/// Reads bytes, at most one passed descriptor and the sender. Extra
+/// descriptors are closed.
+fn recv_part(sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Part> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -220,15 +285,17 @@ fn recv_with_fd(sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, Opti
     };
 
     let mut first = None;
+    let mut sender = None;
     // SAFETY: the kernel filled `control` up to msg_controllen; the CMSG
     // macros only walk inside that range. Every descriptor found is owned by
     // this process and is wrapped exactly once.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(cmsg);
-                let bytes = (*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize;
+            let of_socket = (*cmsg).cmsg_level == libc::SOL_SOCKET;
+            let data = libc::CMSG_DATA(cmsg);
+            let bytes = ((*cmsg).cmsg_len).saturating_sub(libc::CMSG_LEN(0) as usize);
+            if of_socket && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                 for i in 0..bytes / mem::size_of::<RawFd>() {
                     let raw = ptr::read_unaligned(data.cast::<RawFd>().add(i));
                     let owned = OwnedFd::from_raw_fd(raw);
@@ -236,12 +303,30 @@ fn recv_with_fd(sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, Opti
                         first = Some(owned);
                     }
                 }
+            } else if of_socket
+                && (*cmsg).cmsg_type == SCM_PIDFD
+                && bytes >= mem::size_of::<RawFd>()
+            {
+                // Written by the kernel alone: a sender cannot put one in.
+                let raw = ptr::read_unaligned(data.cast::<RawFd>());
+                if raw >= 0 {
+                    sender = Some(OwnedFd::from_raw_fd(raw));
+                }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
+    // More came with the bytes than there was room for. What was cut off
+    // is gone, and it is not known what it was.
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(invalid("too many descriptors with one frame"));
+    }
 
-    Ok((n, first))
+    Ok(Part {
+        len: n,
+        fd: first,
+        sender,
+    })
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
