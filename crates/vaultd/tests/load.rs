@@ -137,8 +137,7 @@ fn answered(client: &mut Client) -> Duration {
 }
 
 /// What "at once" is allowed to mean on a busy machine running an
-/// unoptimised build. A person would call all of these instant; the
-/// numbers a run printed are in docs/plan.md.
+/// unoptimised build. A person would call all of these instant.
 const AT_ONCE: Duration = Duration::from_secs(2);
 const ALL_OF_IT: Duration = Duration::from_secs(20);
 

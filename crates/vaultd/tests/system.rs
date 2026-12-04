@@ -366,7 +366,7 @@ fn threads(pid: u32) -> Vec<Thread> {
     threads
 }
 
-/// Bar 41: no thread of the core holds a capability or can gain one, and
+/// No thread of the core holds a capability or can gain one, and
 /// only the reading threads have anything of the owner's.
 fn powerless(core: &Core) {
     let threads = threads(core.pid());
@@ -589,7 +589,7 @@ fn closed(path: &str) -> bool {
     !matches!(file.read(&mut start), Ok(n) if n > 0)
 }
 
-/// Bar 40, as the owner: everything a program of theirs might try on the
+/// As the owner: everything a program of theirs might try on the
 /// store's files and on the core's process.
 fn owner_boundary(dir: &Path) {
     let mut client = connect();
@@ -683,8 +683,8 @@ fn owner_contrast(dir: &Path) {
     assert_eq!(unsafe { libc::kill(core_pid(), 0) }, 0);
 }
 
-/// Bar 42, as far as it is the core's: what a program does with the
-/// store, done by a program of the owner's.
+/// What a program does with the store, done by a program of the
+/// owner's.
 fn owner_works(dir: &Path) {
     let (mut client, hello) = Client::connect(&socket(), "stage").unwrap();
     assert_eq!(hello.mode, Mode::System);
