@@ -311,7 +311,9 @@ GNOME Shell 51.1, GDM 51.1.1, oo7 0.7.3, Orca 51.2, xdg-desktop-portal
 from the source archive, with the spec's tests passing. Installed with
 `dnf`: 32 files, `cap_ipc_lock=ep` on `/usr/bin/vaultd`, nothing enabled,
 `rpm -V` finds nothing altered. `rpm -U` by itself refuses the package for
-having no signature, which is rpm 6's default for any package.
+having no signature, which is rpm 6's default for any package. `dnf
+remove` takes the files away and leaves the store's as they were, byte
+for byte.
 
 **The whole test suite** was run there as an ordinary user with cargo
 1.100: 215 passed, none failed. That cargo keeps what it builds in other
@@ -405,41 +407,198 @@ which is all that was tried here: a Flatpak runtime was not installed in
 this machine. The sandboxed case is under "An install from the package"
 above.
 
-### Debian 13 (its userland, on this machine's kernel)
+### Debian 13 (KDE Plasma 6.3, SDDM, KWallet, AppArmor)
 
-The core's unit tests, built here, were run inside the `debian:trixie-slim`
-image as an ordinary user with no network. 60 of 61 pass; the one that
-does not expects the test to have a parent process other than PID 1, which
-a container does not give it. Among those that pass, the lookup in the
-system's own package database, which there is dpkg's: the shell,
-`/usr/bin/dash`, belongs to `dash`. Packages that list a file under `/bin`
-where that is a link into `/usr`, as Debian 12's do, are covered by the
-test `dpkg_names_the_owning_package_under_either_name_of_a_merged_directory`.
+A virtual machine from Debian's cloud image (`debian-13-generic-amd64`),
+with network, AppArmor enabled as it comes, and KDE Plasma and SDDM from
+Debian's repositories: Debian 13.8, Linux 6.12.118, dbus-daemon 1.16.2,
+glibc 2.41, Plasma 6.3.6 with KWin on Wayland and on X11, KDE Frameworks
+6.13 (`kwalletd6`), SDDM 0.21.
 
-The same binaries do not start on Debian 12: they need glibc 2.39. Packages
-are built on the distribution they are for.
+**The package.** `dpkg-buildpackage -us -uc -b` builds it there, with
+`dist/debian` linked as `debian` and Rust 1.100 from rustup, Debian's own
+being too old; the tests the build runs pass. Installed with `apt-get
+install ./vaultd_0.1.0-1_amd64.deb`: 55 files, `cap_ipc_lock=ep` set by the
+package's script, nothing enabled, `dpkg --verify` finds nothing altered.
+It asks for `libc6 (>= 2.39)`, `libgcc-s1`, `libpam0g`, `libcap2-bin` and
+`dbus-user-session`. `apt-get remove` and `purge` take the files away and
+leave the store's as they were, byte for byte.
+
+**The README, followed as written** on a console login: `doctor` names
+four problems before and none after.
+
+**A kernel without `PIDFD_GET_INFO`.** Debian 13's is one. Everything in
+this section went the way the core goes on kernels from 6.9 to 6.12.
+
+**Closed to other programs.** With `ptrace_scope` 0, as Debian has it:
+`gdb -p`, `/proc/<pid>/mem` and `process_vm_readv` are refused against the
+core, where a `sleep` of the same user could be read all three ways. The
+kernel log has no AppArmor denial that names vaultd.
+
+**Programs.** `secret-tool store` went through 40 times of 40;
+python-keyring stores and reads. A program from a `.deb` made for the
+purpose is told apart as belonging to its package, so the lookup in dpkg's
+database works against an installed Debian.
+
+**A standing permission and a package update.** That program, allowed
+with "until revoked" from a terminal, was not asked again after the core
+restarted, nor after `dpkg -i` replaced it with a version whose file
+differs.
+
+**Logging in.** Debian's PAM files are made of `@include common-…` lines.
+Console: the three lines at the end of `/etc/pam.d/login`; a login opens
+the store and logging out locks it 0.3 s after the session closes. SDDM:
+the `auth` and `session` lines after the `pam_kwallet5.so` lines of the
+same kind in `/etc/pam.d/sddm`, the `password` line at its end; a login
+through SDDM into Plasma opens the store within the same second. The lock
+screen: Plasma's asks PAM for a service named `kde`, Debian has no file of
+that name, and PAM falls back to `other`. With an `/etc/pam.d/kde` that
+has the four includes of `other` and the `auth` line after the first,
+typing the password at the lock screen opens the store again.
+
+**`passwd`.** `/etc/pam.d/passwd` is one line, `@include common-password`.
+With the `password` line after it, changing the login password changes
+the store's.
+
+**Moving over from KWallet.** In a Plasma session `kwalletd6 --pam-login`
+has `org.freedesktop.secrets`. With two items `secret-tool` had stored in
+it and one python-keyring had, `vaultctl import --from-secret-service`
+read all three (`Read 3 items in 1 collection from kwalletd6`).
+python-keyring picks KWallet's own interface on Plasma, not the Secret
+Service, and KWallet shows such an entry as an item named after its
+folder and key (`rigpy/deb`) with no attributes; it came over like that.
+After `apiEnabled false` and the file for the bus, `vault-session` could
+not take the name in the running session and said who had it (`another
+service owns org.freedesktop.secrets (/usr/bin/kwalletd6, process 1133);
+stop it first`). After logging out and in through SDDM it has the name,
+`kwalletd6` runs beside it without it, and `doctor` has nothing left to
+say but the note about the portal. Programs that use KWallet's own
+interface stay with KWallet: what python-keyring stored after the switch
+was in KWallet and not in vaultd.
+
+**Going back to KWallet.** With one more item stored since the switch:
+`vaultctl export --plain`, the guide's steps backwards with `apiEnabled
+true`, logging out and in. `kwalletd6` has the name again with its own
+three items, and has the new one after the recipe at the end of
+[backup.md](backup.md). The recipe stops at the item without attributes
+with `secret-tool`'s refusal, as that page says it will; that one had
+never left KWallet.
+
+**The prompt on Plasma.** On Wayland it comes up in the middle of the
+screen in front of a focused Konsole, without a frame and with round
+corners, has the keyboard without a click and takes the password as
+typed. In Plasma's X11 session (`kwin_x11`) the same, with square corners:
+an X11 window is only see-through when a compositor is running, which the
+prompt does not count on. The task bar shows it with a stand-in icon.
+
+The core's unit tests were also run inside the `debian:trixie-slim` image
+on the development machine: 60 of 61 pass, and the one that does not
+expects a parent process other than PID 1, which a container does not
+give it. Packages that list a file under `/bin` where that is a link into
+`/usr`, as Debian 12's do, are covered by the test
+`dpkg_names_the_owning_package_under_either_name_of_a_merged_directory`.
+The same binaries do not start on Debian 12: they need glibc 2.39.
+Packages are built on the distribution they are for.
+
+### Ubuntu 26.04 (GNOME Keyring 50, greetd, labwc, Snap, AppArmor)
+
+A virtual machine from Ubuntu's cloud image (`resolute-server-cloudimg-amd64`),
+with network and AppArmor as it comes, and the rest from Ubuntu's
+repositories: Ubuntu 26.04.1, Linux 7.0.0-43, systemd 259.9, dbus-daemon
+1.16.2, glibc 2.43, snapd 2.77.1, gnome-keyring 50.0, libsecret 0.21.7,
+greetd 0.10.3, labwc 0.9.3, foot 1.25.
+
+**The package.** Ubuntu's `cargo` is 1.93, and the prompt's toolkit wants
+1.95 and one of its dependencies 1.96; the build stops and says so.
+Ubuntu also has `cargo-1.97` and `rustc-1.97`, and with
+`PATH=/usr/lib/rust-1.97/bin:$PATH` `dpkg-buildpackage -us -uc -b` builds
+the package from Ubuntu's own packages alone. Installed with `apt-get
+install`: 55 files, the capability set, nothing enabled, `dpkg --verify`
+finds nothing altered; it asks for `libc6 (>= 2.43)`.
+
+**The whole test suite** was run there as an ordinary user with cargo
+1.97: 216 passed, none failed. `/usr/bin/sleep` is a link there, to
+Ubuntu's build of the Rust coreutils, and three tests that expected the
+core to name `/usr/bin/sleep` were wrong about that; the first of them
+stopped the package build. The core names the file a process runs, and
+`vaultctl grant add --exe` follows a link to the same file.
+
+**Closed to other programs.** `ptrace_scope` is 1 there, which keeps a
+process from reading another that is not its child, the core or not. Set
+to 0, `gdb -p`, `/proc/<pid>/mem` and `process_vm_readv` are still refused
+against the core and all three read a `sleep`. The kernel log's AppArmor
+denials name `who` and `fusermount3` and nothing of vaultd's.
+
+**Moving over from GNOME Keyring.** With `pam_gnome_keyring.so` in the
+console login's file the way GDM's has it, `gnome-keyring-daemon` 50 has
+`org.freedesktop.secrets` after a login, with its login keyring open.
+With an item from `secret-tool` and one from python-keyring in it,
+`vaultctl import --from-secret-service` read both (`Read 2 items in 1
+collection from gnome-keyring-daemon`). After the guide's steps for
+GNOME Keyring and for the bus, `vault-session` had the name at once and
+`doctor` went from seven problems to none. At the next login
+`pam_gnome_keyring.so` started a daemon of its own again, as the guide
+says it will: it never had the name, and it was gone within two minutes.
+
+**Logging in.** The three lines at the end of `/etc/pam.d/login`: a
+console login opens the store, logging out locks it. greetd's file is
+`@include login` and two lines for other keyrings, so the lines in
+`login` did for it too: logging in through greetd into labwc opened the
+store in the same second.
+
+**`passwd`.** `/etc/pam.d/passwd` is `@include common-password`; with the
+`password` line after it, changing the login password changes the
+store's.
+
+**A Snap app.** A strictly confined snap made for the purpose, on the
+`core26` base with the `password-manager-service` interface connected,
+holding the Secret Service client from this repository's examples. snapd
+runs it in `snap.rigsnap.rigsnap-<uuid>.scope`, and the core takes it for
+what that says: `/snap/rigsnap/x1/bin/rigsnap (sandboxed app rigsnap)`.
+It stored an item and read it back from another process without a
+question. For an item `secret-tool` had stored it had to ask; allowed
+with "until revoked" from a terminal it was not asked again, and
+`vaultctl grant list` has both permissions under `snap rigsnap`.
+
+**The prompt on labwc.** In the labwc session that greetd started,
+labwc having told the service manager where its display is: the prompt
+comes up in the middle of the screen in front of a focused foot, without
+a frame and with round corners, has the keyboard without a click and
+takes the password as typed. Asked by the snap, it says "Sandboxed app
+rigsnap" and that a sandbox's name is the sandbox's own word. With
+DejaVu, the only font that machine has, the line of facts under the path
+was too long for one line and wrapped with one word left over; the title
+and that line are now broken where they read well.
+
+**Going back to GNOME Keyring.** With one more item stored since the
+switch and the one the snap stored: `vaultctl export --plain`, the guide's
+steps backwards, logging out and in. `gnome-keyring-daemon` has the name
+again with its own two items, and has the other two after the recipe at
+the end of [backup.md](backup.md) is run as written.
 
 ### Kernels from 6.9 to 6.12
 
-Not run on such a kernel. The way the core goes there (no
-`PIDFD_GET_INFO`) is forced in the test
-`a_kernel_without_the_info_call_gives_the_same_answers`, which compares
-it with the way it goes here for this process and a child, and for a
-process that has exited.
+Debian 13 has 6.12, and the Debian section above ran on it. The way the
+core goes there (no `PIDFD_GET_INFO`) is also forced on newer kernels in
+the test `a_kernel_without_the_info_call_gives_the_same_answers`, which
+compares it with the way it goes here for this process and a child, and
+for a process that has exited.
 
 ### rpm
 
 The lookup was run against a database that rpm 6.0.1 wrote for two
-packages made for the purpose (`crates/vaultd/tests/fixtures/pkgdb`), and
-against the same file with its headers cut short. Not run against the
-database of an installed Fedora.
+packages made for the purpose (`crates/vaultd/tests/fixtures/pkgdb`),
+against the same file with its headers cut short, and against the
+database of an installed Fedora 45, which rpm 6.1 keeps (see above).
 
 ### Snap
 
-Not run: snapd is not installed here. The names snapd gives its units are
+Run on Ubuntu 26.04 with snapd 2.77.1 (see above): a strictly confined
+snap is known by its snap. The names snapd gives its units were first
 taken from its source (`sandbox/cgroup`), and the test
 `a_snap_is_known_by_the_unit_snapd_runs_it_in` goes through them and
-through names that only look like them.
+through names that only look like them. A snap from the store, and a
+classic one, were not run.
 
 ### X11
 
@@ -447,22 +606,21 @@ The prompt was shown on a bare X server (Xvfb 21.1.26, no window manager, no
 Wayland): it comes up in the middle of the screen at its own size and looks
 as it does on Wayland. Through Xwayland under sway it is placed and
 focused like the Wayland one and takes the password as typed (see "An
-install from the package" above). A session whose window manager is an
-X11 one has not been tried.
+install from the package" above). With an X11 window manager it was
+shown in Plasma's X11 session on Debian 13 (see above).
 
 ## Not run
 
-| Program | Why |
+| What | Why |
 |---|---|
 | Discord 1.0.172, 1Password 8.12.48 | Installed, but they only touch the keyring once signed in to a real account, and no real secret goes into the store before stage D. |
 | nm-applet 1.36.0 | It would register as the secret agent of the NetworkManager that is running this machine. |
 | VS Code, Element, a mail client | Not installed here. |
-| A Snap app | snapd is not installed here. |
-| Debian 13, Fedora, Ubuntu and openSUSE as installed systems; GNOME, KDE Plasma, a second wlroots compositor, an X11 desktop; GDM, SDDM and greetd | They need virtual machines, whose images and packages have to be downloaded, and root inside them. The one machine that was run is a copy of this system. |
-| SELinux and AppArmor | Neither is active on this machine. |
-| Import from GNOME Keyring, oo7, KWallet, KeePassXC | None of them is installed here. The importer was run against a second vaultd and against a stand-in keyring in the tests. |
-| A real suspend and wake-up | The virtual machine's kernel refuses to sleep, and this machine has no vaultd installed. |
-| Orca | Not installed here. |
+| openSUSE; Hyprland, niri and other compositors than sway and labwc; Xfce and other X11 desktops than Plasma's | Not tried. The four distributions above are the ones that were. |
+| A snap from the store, a classic snap | The one snap that was run was made for the purpose. |
+| Import from KeePassXC | Not installed in any of the machines. GNOME Keyring, oo7 and KWallet were each read for real. |
+| The lock screen after a real sleep | The one machine that really slept (Fedora) did not get its display back, which is the virtual graphics card's doing. The store was locked before the sleep and after the wake-up. |
+| Fuzzing for the hours the plan asks | Stopped on the development machine; the totals so far are in the plan. |
 
 ## Known rough edges
 
@@ -471,6 +629,12 @@ X11 one has not been tried.
   top as a floating window but has to be clicked before typing. An ordinary
   Wayland window cannot take focus back; this needs layer-shell on wlroots
   and KDE, and the shell's own prompter on GNOME.
+- **A prompt that opens under GNOME's overview has to be clicked.** The
+  overview is what GNOME shows right after a login. A prompt that opens
+  while it is up does not have the keyboard once it is left. One that
+  opens on the desktop, or in front of another window, has it.
+- **Task bars show the prompt with a stand-in icon.** It has no desktop
+  file and no icon of its own.
 - **AppImages prompt on every run.** They run from a FUSE mount their own
   runtime serves, and what a program serves cannot vouch for itself. Not
   run here; it follows from how the core classifies such a file, which a
