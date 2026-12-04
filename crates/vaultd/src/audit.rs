@@ -51,7 +51,14 @@ fn base(vault: &Vault) -> Result<(u64, Vec<u8>)> {
 impl Audit {
     pub fn new(journal: Option<PathBuf>) -> Audit {
         Audit {
-            journal: journal.and_then(|to| Some((UnixDatagram::unbound().ok()?, to))),
+            journal: journal.and_then(|to| {
+                let socket = UnixDatagram::unbound().ok()?;
+                // A journal that has stopped reading holds only so many
+                // records for one socket, and the next send would wait
+                // for room that may never come.
+                socket.set_nonblocking(true).ok()?;
+                Some((socket, to))
+            }),
         }
     }
 
@@ -243,6 +250,30 @@ mod tests {
             grant: None,
             detail: None,
         }
+    }
+
+    #[test]
+    fn a_journal_that_reads_nothing_does_not_hold_the_store_up() {
+        let dir = std::env::temp_dir().join(format!("vaultd-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal");
+        let _ = std::fs::remove_file(&path);
+        // Bound and never read: what journald is while it is stopped.
+        let _journal = UnixDatagram::bind(&path).unwrap();
+        let audit = Audit::new(Some(path));
+
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // More than the kernel queues for one socket anywhere: 10 where
+            // nothing raised the limit, 512 on most installed systems.
+            for _ in 0..2000 {
+                audit.to_journal(&record("item.read"));
+            }
+            let _ = done.send(());
+        });
+        let finished = waited.recv_timeout(std::time::Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(finished.is_ok(), "sending to a full journal waited");
     }
 
     #[test]
