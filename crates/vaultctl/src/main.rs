@@ -86,6 +86,11 @@ enum Command {
     Audit(AuditCommand),
     /// Read everything back and say what does not hold up
     Check,
+    /// Print the completion script for a shell
+    Completions {
+        /// bash, zsh, fish, elvish or powershell
+        shell: clap_complete::Shell,
+    },
     /// Look over this install and say what is wrong with it
     Doctor {
         /// Look at the bus at this address instead of the session's own
@@ -404,6 +409,11 @@ fn run(cli: Cli) -> Result<()> {
     // The commands that have to work when the core does not.
     match &cli.command {
         Command::Doctor { bus } => return doctor::run(&socket, bus.as_deref()),
+        Command::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            clap_complete::generate(*shell, &mut command, "vaultctl", &mut io::stdout());
+            return Ok(());
+        }
         _ => {}
     }
     let mut session = Session::connect(&socket, cli.password_fd)?;
@@ -495,7 +505,7 @@ fn run(cli: Cli) -> Result<()> {
             other => return Err(unexpected(&other).into()),
         },
         Command::Check => backup::check(&mut session)?,
-        Command::Doctor { .. } => {
+        Command::Doctor { .. } | Command::Completions { .. } => {
             unreachable!("handled before the core was reached")
         }
         Command::Export {

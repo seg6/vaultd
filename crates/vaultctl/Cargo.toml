@@ -9,6 +9,7 @@ description = "Command-line client for the vaultd secret store"
 
 [dependencies]
 clap.workspace = true
+clap_complete.workspace = true
 libc.workspace = true
 rpassword.workspace = true
 serde.workspace = true
