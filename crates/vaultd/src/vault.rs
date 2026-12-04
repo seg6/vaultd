@@ -627,16 +627,50 @@ impl Vault {
         })
     }
 
+    /// The collection the alias `name` is on.
+    ///
+    /// While the store is unlocked this is read from the collections' own
+    /// sealed descriptions. The table of aliases is a copy kept in the
+    /// clear so that a locked store can still say where `default` is, and
+    /// anyone who can write the file can write that table: believing it
+    /// would let them send a program's new secrets to a collection of
+    /// their choosing, or put a collection under a name that a rule
+    /// allows.
+    pub fn alias(&self, name: &str) -> Result<Option<Id>> {
+        if self.open.is_none() {
+            return self.db.alias_get(name);
+        }
+        for row in self.db.collections()? {
+            if self
+                .collection_meta(&row)?
+                .aliases
+                .iter()
+                .any(|a| a == name)
+            {
+                return Ok(Some(row.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The aliases on `collection`, from the same place as [`Vault::alias`].
+    pub fn aliases_of(&self, collection: &Id) -> Result<Vec<String>> {
+        if self.open.is_none() {
+            return self.db.aliases_of(collection);
+        }
+        match self.db.collection(collection)? {
+            Some(row) => Ok(self.collection_meta(&row)?.aliases),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn resolve(&self, collection: &CollectionRef) -> Result<Id> {
         match collection {
             CollectionRef::Id(id) => match self.db.collection(id)? {
                 Some(_) => Ok(*id),
                 None => Err(Error::NotFound("collection")),
             },
-            CollectionRef::Alias(name) => self
-                .db
-                .alias_get(name)?
-                .ok_or(Error::NotFound("collection")),
+            CollectionRef::Alias(name) => self.alias(name)?.ok_or(Error::NotFound("collection")),
         }
     }
 
@@ -1099,7 +1133,7 @@ impl Vault {
             let mut lost = Vec::new();
             for collection in collections {
                 for alias in &collection.aliases {
-                    let had = vault.db.alias_get(alias)?;
+                    let had = vault.alias(alias)?;
                     if had != Some(collection.id) {
                         vault.set_alias(alias, Some(collection.id))?;
                         lost.extend(had);
@@ -1123,7 +1157,7 @@ impl Vault {
                 }
             }
             for id in lost {
-                if vault.db.item_count(Some(&id))? == 0 && vault.db.aliases_of(&id)?.is_empty() {
+                if vault.db.item_count(Some(&id))? == 0 && vault.aliases_of(&id)?.is_empty() {
                     vault.delete_collection(&id)?;
                     done.collections_removed.push(id);
                 }

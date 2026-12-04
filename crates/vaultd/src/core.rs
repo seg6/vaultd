@@ -720,7 +720,7 @@ impl State {
                 // Taking an alias away from another collection is an
                 // administrative change, like SetAlias.
                 if let Some(alias) = &new.alias
-                    && self.vault.db().alias_get(alias)?.is_some()
+                    && self.vault.alias(alias)?.is_some()
                 {
                     cx.require_fresh()?;
                 }
@@ -978,7 +978,7 @@ impl State {
         op: Op,
     ) -> Result<Verdict> {
         let mut names = vec![collection.to_string()];
-        names.extend(self.vault.db().aliases_of(collection)?);
+        names.extend(self.vault.aliases_of(collection)?);
         let decision = policy::evaluate(
             &self.policy,
             &Query {
