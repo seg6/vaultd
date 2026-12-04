@@ -109,6 +109,11 @@ jobs:
           done
       # Three users and a core that is none of the other two: the test
       # is told how it gets to be root here, and not to pass unrun.
+      # Ubuntu keeps unprivileged programs out of user namespaces of
+      # their own unless AppArmor names them. One test plays a Flatpak
+      # app, which makes one as the owner does.
+      - name: Let users make namespaces as Flatpak does
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: The core as a user of its own
         run: VAULTD_SYSTEM_TESTS=sudo VAULTD_REQUIRE_SYSTEM=1 cargo test --locked -p vaultd --test system
       - name: Install
