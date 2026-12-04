@@ -54,9 +54,22 @@ const GENERIC_EXACT: &[&str] = &[
     "gdb",
     "lldb",
     "strace",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    // Anything can be sent through these to a socket.
+    "socat",
+    "nc",
+    "ncat",
+    "netcat",
+    "curl",
 ];
+/// The last group are the dynamic loaders: `ld-linux-x86-64.so.2 PROGRAM`
+/// runs any program at all as a process whose executable is the loader.
 const GENERIC_PREFIX: &[&str] = &[
-    "python", "pypy", "ruby", "perl", "php", "lua", "electron", "qdbus",
+    "python", "pypy", "ruby", "perl", "php", "lua", "electron", "qdbus", "ld-linux", "ld-musl",
+    "ld.so",
 ];
 
 fn is_generic_tool(exe: &str) -> bool {
@@ -290,6 +303,18 @@ fn readlinkat(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Whether `file` is on a FUSE file system. There the contents of a file
+/// are whatever the serving program answers each time it is asked, so it
+/// can hand the kernel one program to run and the core another to
+/// identify, and what the core read says nothing about what runs.
+fn served_by_a_program(file: &File) -> bool {
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    // SAFETY: a zeroed statfs is a valid one to have filled in.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor and a struct that outlives the call.
+    unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && fs.f_type as i64 == FUSE_SUPER_MAGIC }
+}
+
 /// Whether two pidfds are for the same process.
 pub fn same_process(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
     matches!((inode(a), inode(b)), (Ok(a), Ok(b)) if a == b)
@@ -489,6 +514,9 @@ impl Inspector {
         if let Ok(exe) = openat(dir, c"exe", libc::O_RDONLY).map(File::from)
             && let Ok(meta) = exe.metadata()
         {
+            if served_by_a_program(&exe) {
+                subject.flags.push("fuse");
+            }
             subject.sha256 = self.digest(exe, &meta);
             // The link is a path in the peer's mount namespace. It only
             // means something if it names the same file in ours.
@@ -547,6 +575,12 @@ impl Inspector {
             return Err(refuse(
                 "it is a script, and the process that runs it is its interpreter; \
                  name the program the script starts",
+            ));
+        }
+        if served_by_a_program(&file) {
+            return Err(refuse(
+                "it is on a file system that a program serves (FUSE), where a file can \
+                 be one thing when it is run and another when it is looked at",
             ));
         }
         if is_generic_tool(&exe) {
@@ -984,6 +1018,20 @@ mod tests {
     }
 
     #[test]
+    fn a_loader_or_a_tool_that_runs_what_it_is_handed_has_no_identity() {
+        for exe in [
+            "/usr/lib/ld-linux-x86-64.so.2",
+            "/lib/ld-musl-x86_64.so.1",
+            "/usr/bin/ld.so",
+            "/usr/bin/gawk",
+            "/usr/bin/socat",
+            "/usr/bin/curl",
+        ] {
+            assert!(is_generic_tool(exe), "{exe}");
+        }
+    }
+
+    #[test]
     fn an_application_id_has_the_shape_flatpak_gives_one() {
         for id in [
             "org.mozilla.firefox",
@@ -1006,6 +1054,26 @@ mod tests {
             long.as_str(),
         ] {
             assert!(!is_app_id(id), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_on_disk_is_not_served_by_a_program_and_one_on_fuse_is() {
+        let here = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(!served_by_a_program(&here));
+        let proc = File::open("/proc/self/status").unwrap();
+        assert!(!served_by_a_program(&proc));
+        // The document portal keeps a FUSE mount in the runtime directory
+        // of a session that runs one.
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && let Ok(portal) = File::open(Path::new(&dir).join("doc"))
+        {
+            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: a live descriptor and a struct that outlives the call.
+            unsafe { libc::fstatfs(portal.as_raw_fd(), &mut fs) };
+            if fs.f_type as i64 == 0x6573_5546 {
+                assert!(served_by_a_program(&portal));
+            }
         }
     }
 
