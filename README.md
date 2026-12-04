@@ -16,10 +16,15 @@ what is and is not claimed.
 
 ## Status
 
-Early. The core and the `vaultctl` command line work; the D-Bus front end,
-the prompter and hardware keyslots do not exist yet, so nothing that speaks
-Secret Service can use it. Do not keep secrets in it that you cannot afford
-to lose.
+Early. The core, the `vaultctl` command line and the consent prompt work.
+The D-Bus front end does not exist yet, so nothing that speaks Secret Service
+can use it, and neither do unlock at login, backup or hardware keys. Do not
+keep secrets in it that you cannot afford to lose.
+
+One limit is worth knowing before anything else: consent is given by typing
+the store password into a window, and any program running as you can draw a
+window that looks the same. vaultd makes a program ask and records the
+answer. It cannot stop you from typing the password into the wrong window.
 
 ## Trying it
 
@@ -40,10 +45,26 @@ vaultctl whoami                                # how the core classifies the cal
 can run it, so it is never given a standing grant. A program that talks to
 the core itself reads back what it stored without asking.
 
+Any other program has to ask. `ask` is the smallest client that does:
+
+```sh
+cargo build --release --example ask
+./target/release/examples/ask <item id> /tmp/vaultd-demo/core.sock
+```
+
+A prompt opens, naming the program and the item, and offers how long the
+access should last. Without a display, or with `vaultd --no-prompter`, the
+request waits instead and is answered from a terminal:
+
+```sh
+vaultctl consent list
+vaultctl consent allow --for session    # or: vaultctl consent deny
+```
+
 ## Installing
 
 ```sh
-install -Dm755 target/release/vaultd target/release/vaultctl -t /usr/bin
+install -Dm755 target/release/vaultd target/release/vault-prompt target/release/vaultctl -t /usr/bin
 setcap cap_ipc_lock+ep /usr/bin/vaultd
 install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service -t /usr/lib/systemd/user
 systemctl --user enable --now vaultd.socket
@@ -52,7 +73,7 @@ systemctl --user enable --now vaultd.socket
 The file capability is what makes the kernel start the core non-dumpable, so
 other programs of the same user cannot attach to it or read its memory. The
 unit passes `--require-secure-exec`, and the core refuses to start without
-it.
+it. The core starts the `vault-prompt` that sits next to it and no other.
 
 ## Layout
 
@@ -61,6 +82,7 @@ it.
 | `crates/vaultd-proto` | wire types, framing and a blocking client |
 | `crates/vaultd` | the core daemon |
 | `crates/vaultctl` | command line client |
+| `crates/vault-prompt` | the window that asks for consent |
 | `dist/systemd` | user units for socket activation |
 | `docs/design.md` | design, threat model and decisions |
 
@@ -71,5 +93,7 @@ cargo test
 ```
 
 The tests serve a core from the test process and drive it over its socket,
-both through the client library and through the `vaultctl` binary. They
-expect Linux 6.13 or later (`PIDFD_GET_INFO`) and a mounted `/proc`.
+both through the client library and through the `vaultctl` binary. Consent
+is tested with a prompter that follows a script, and once with the real one
+where there is no display. They expect Linux 6.13 or later
+(`PIDFD_GET_INFO`) and a mounted `/proc`. No test opens a window.

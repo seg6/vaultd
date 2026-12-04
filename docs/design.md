@@ -84,19 +84,22 @@ Non-goals:
 | `vaultd` | user | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
 | `vault-session` | user | no | none | planned |
-| `vault-prompt` | user | no | none | planned |
+| `vault-prompt` | user | no | none | implemented |
 
 Rules that keep system mode possible:
 
-1. The core reads no environment variables (other than the socket-activation
-   pair `LISTEN_FDS`/`LISTEN_PID`) and no user-writable file other than its own
-   data directory. Paths come from its command line, which in system mode is a
-   root-owned unit.
+1. The core acts on no environment variables (other than the socket-activation
+   pair `LISTEN_FDS`/`LISTEN_PID`) and reads no user-writable file other than
+   its own data directory. Paths come from its command line, which in system
+   mode is a root-owned unit. A fixed list of variables that say where the
+   session's display is gets handed on to the prompter untouched (5.5).
 2. The core never draws UI and never connects to a bus.
 3. The core treats everything a front end says about a caller as a claim. The
    only caller evidence it accepts is a pidfd.
-4. Prompt text is composed by the core from its own data. Clients supply no
-   display strings.
+4. A prompt is made from facts the core established itself: who is asking,
+   for how many items, with which names. The prompter owns every sentence.
+   Clients supply no display strings; the one thing of theirs a prompt can
+   show is the label of an item they stored.
 
 ### Process hardening
 
@@ -188,7 +191,7 @@ Notes:
 ```
 request   { "id": u64, "method": text, "params": map }
 response  { "id": u64, "ok": map }  |  { "id": u64, "err": { "code": text, "msg": text } }
-event     { "event": text, "data": map }
+event     { "event": text | { text: map } }
 ```
 
 The core never delays a response for user interaction. Anything interactive
@@ -222,6 +225,12 @@ returns at once and completes through an event.
 | `ListGrants`, `RevokeGrant` | | fresh password |
 | `GetPolicy`, `SetPolicy` | | fresh password |
 | `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
+| `Subscribe` | Receive store events on this connection. | |
+| `StartConsent` | Ask the user to unlock the store, or for access to items. Returns a ticket at once. | |
+| `GetConsent` | A ticket's state, while it waits and for a minute after. | |
+| `CancelConsent` | Withdraw a request, on the connection that made it. | |
+| `ListConsents` | Every request waiting for the user. | |
+| `AnswerConsent` | Answer a waiting request from a terminal. Direct channel only. | the password |
 
 "Fresh password" means a successful `Authenticate` or `Unlock` on the same
 connection within the last 60 seconds. A lock ends it on every connection.
@@ -230,8 +239,13 @@ Five wrong passwords or recovery codes within five minutes block further
 attempts until the oldest one ages out. Password checks run outside the
 core's lock, so a slow KDF never stalls other connections.
 
-Planned for the front end and prompter: `Subscribe`, `StartConsent`,
-`CancelConsent`, and events (`RequestCompleted`, `ItemChanged`, `Alarm`, ...).
+Events. `ConsentCompleted` goes to the connection that made the request,
+always. The rest go to connections that sent `Subscribe`: `Locked`,
+`Unlocked`, `ItemCreated`, `ItemChanged`, `ItemDeleted`, `CollectionCreated`,
+`CollectionChanged`, `CollectionDeleted`. Events are queued per connection
+and written by that connection's own thread between responses, so a client
+that stops reading holds up nobody else. A connection that falls 256 events
+behind is closed, and so learns that its picture of the store is stale.
 
 ### 5.4 Access states
 
@@ -266,9 +280,60 @@ Two ways to deliver a consent:
   the password. For the next 60 seconds that connection satisfies
   password-level consent. This is sound in user mode because knowing the
   password already means being able to decrypt the database.
-- **Prompted** (planned): the core spawns `vault-prompt` with one end of a
-  socketpair and a description it composed itself. One prompt is shown at a
-  time; requests queue.
+- **Prompted**: a client calls `StartConsent` and gets a ticket back at once.
+  The core queues the request and starts `vault-prompt` with one end of a
+  socket pair. The password typed there goes to the core, which checks it.
+  One prompt is shown at a time; the others wait their turn.
+
+A ticket ends in exactly one of three states, announced by `ConsentCompleted`:
+
+| State | When |
+|---|---|
+| `granted` | The password was right. The grants exist, at the lifetime the user picked. |
+| `denied` | Policy rules the request out, or the requester became another program while the user was asked. Asking again will not help. |
+| `dismissed` | Everything else: the user said no, did not answer in two minutes, typed three wrong passwords; the requester withdrew, disconnected or exited; the store was locked; the prompter crashed. |
+
+How a request is handled:
+
+- **What the user is offered.** The lifetimes on offer are those up to the
+  shortest of what the client asked for, what policy allows for the items,
+  and what the requester's class can hold. A packaged, system or sandboxed
+  program has "until the store locks" preselected; anything else the
+  shortest choice.
+- **A locked store.** A request for items made while the store is locked is
+  queued as it is. The password that answers it opens the store and gives
+  the access, so the user is asked once and not twice. Policy is sealed with
+  the store, so it is applied when the store opens; until then the prompt
+  has no item names to show and says so.
+- **The requester is checked again** when the password arrives. The grant
+  goes to what the process is at that moment, and only if that is still the
+  program the prompt named.
+- **Being turned down costs time.** After a request that got as far as the
+  screen ends without a grant, the same program (class and executable) has
+  to wait before it may ask again: 5 seconds, doubling each time up to 5
+  minutes, forgotten after a grant. At most 16 requests wait at once, 4 per
+  process, and asking for the same thing twice returns the same ticket.
+- **Wrong passwords** at the prompt count towards the same limit as
+  everywhere else.
+- **No prompter, or no display.** If the prompter cannot be started or
+  reports that it has nowhere to put a window, the request stays waiting.
+  `vaultctl consent list|allow|deny` answers it from a terminal, with the
+  password, on the direct channel. That also works while a prompt is up; the
+  prompt then closes.
+- **Which display.** The prompter gets a fixed list of variables from the
+  core's own environment (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` and
+  the like) and nothing else. Only when the core knows no display at all,
+  because it was started before the session, does it use the one the
+  requester named, and then only a Wayland socket name or a local X display
+  number, never a path or a host.
+- **The prompter** inherits its socket and no other descriptor. It never
+  holds keys and never touches the store. It is the binary installed next to
+  `vaultd`, never one found through `PATH`.
+
+What this does not solve: any program of the same user can draw an identical
+window and ask for the password, and can point a core it starts itself at a
+display of its choosing. That stays true until consent can be a hardware
+touch.
 
 ## 6. Grants
 
@@ -529,7 +594,7 @@ misuse through programs that hold grants.
 | Stage | Contents | State |
 |---|---|---|
 | Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
-| Desktop integration | `vault-session`, `vault-prompt`, import, PAM unlock | next |
+| Desktop integration | `vault-prompt` (done), `vault-session`, import, PAM unlock | in progress |
 | Brokers | SSH agent served by the core, git and cloud credential helpers | |
 | Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
 | System mode | dedicated UID, setgid helper | |
