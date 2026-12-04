@@ -158,6 +158,302 @@ pub const PORTAL_REQUEST: &str = r#" <interface name="org.freedesktop.impl.porta
  </interface>
 "#;
 
+/// KWallet's interface as KDE defines it, with the three calls its last
+/// major version still had. The order is KDE's: of two methods with one
+/// name, some clients go by the one they read last.
+pub const KWALLET: &str = r#" <interface name="org.kde.KWallet">
+  <signal name="walletListDirty"/>
+  <signal name="walletCreated">
+   <arg name="wallet" type="s"/>
+  </signal>
+  <signal name="walletOpened">
+   <arg name="wallet" type="s"/>
+  </signal>
+  <signal name="walletAsyncOpened">
+   <arg name="tId" type="i"/>
+   <arg name="handle" type="i"/>
+  </signal>
+  <signal name="walletDeleted">
+   <arg name="wallet" type="s"/>
+  </signal>
+  <signal name="walletClosed">
+   <arg name="wallet" type="s"/>
+  </signal>
+  <signal name="walletClosed">
+   <arg name="handle" type="i"/>
+   <annotation name="org.freedesktop.DBus.Deprecated" value="true"/>
+  </signal>
+  <signal name="walletClosedId">
+   <arg name="handle" type="i"/>
+  </signal>
+  <signal name="allWalletsClosed"/>
+  <signal name="folderListUpdated">
+   <arg name="wallet" type="s"/>
+  </signal>
+  <signal name="folderUpdated">
+   <arg type="s"/>
+   <arg type="s"/>
+  </signal>
+  <signal name="applicationDisconnected">
+   <arg name="wallet" type="s"/>
+   <arg name="application" type="s"/>
+  </signal>
+  <method name="isEnabled">
+   <arg type="b" direction="out"/>
+  </method>
+  <method name="open">
+   <arg type="i" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="wId" type="x" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="openPath">
+   <arg type="i" direction="out"/>
+   <arg name="path" type="s" direction="in"/>
+   <arg name="wId" type="x" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="openAsync">
+   <arg type="i" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="wId" type="x" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <arg name="handleSession" type="b" direction="in"/>
+  </method>
+  <method name="openPathAsync">
+   <arg type="i" direction="out"/>
+   <arg name="path" type="s" direction="in"/>
+   <arg name="wId" type="x" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <arg name="handleSession" type="b" direction="in"/>
+  </method>
+  <method name="close">
+   <arg type="i" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="force" type="b" direction="in"/>
+  </method>
+  <method name="close">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="force" type="b" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="sync">
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <annotation name="org.freedesktop.DBus.Method.NoReply" value="true"/>
+  </method>
+  <method name="deleteWallet">
+   <arg type="i" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+  </method>
+  <method name="isOpen">
+   <arg type="b" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+  </method>
+  <method name="isOpen">
+   <arg type="b" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+  </method>
+  <method name="users">
+   <arg type="as" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+  </method>
+  <method name="changePassword">
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="wId" type="x" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="wallets">
+   <arg type="as" direction="out"/>
+  </method>
+  <method name="folderList">
+   <arg type="as" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="hasFolder">
+   <arg type="b" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="createFolder">
+   <arg type="b" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="removeFolder">
+   <arg type="b" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="entryList">
+   <arg type="as" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readEntry">
+   <arg type="ay" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readMap">
+   <arg type="ay" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readPassword">
+   <arg type="s" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readEntryList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <annotation name="org.freedesktop.DBus.Deprecated" value="true"/>
+  </method>
+  <method name="entriesList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readMapList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <annotation name="org.freedesktop.DBus.Deprecated" value="true"/>
+  </method>
+  <method name="mapList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="readPasswordList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+   <annotation name="org.freedesktop.DBus.Deprecated" value="true"/>
+  </method>
+  <method name="passwordList">
+   <arg type="a{sv}" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="renameEntry">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="oldName" type="s" direction="in"/>
+   <arg name="newName" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="writeEntry">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="value" type="ay" direction="in"/>
+   <arg name="entryType" type="i" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="writeEntry">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="value" type="ay" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="writeMap">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="value" type="ay" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="writePassword">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="value" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="hasEntry">
+   <arg type="b" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="entryType">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="removeEntry">
+   <arg type="i" direction="out"/>
+   <arg name="handle" type="i" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+   <arg name="appid" type="s" direction="in"/>
+  </method>
+  <method name="disconnectApplication">
+   <arg type="b" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="application" type="s" direction="in"/>
+  </method>
+  <method name="reconfigure"/>
+  <method name="folderDoesNotExist">
+   <arg type="b" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+  </method>
+  <method name="keyDoesNotExist">
+   <arg type="b" direction="out"/>
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="folder" type="s" direction="in"/>
+   <arg name="key" type="s" direction="in"/>
+  </method>
+  <method name="closeAllWallets"/>
+  <method name="networkWallet">
+   <arg type="s" direction="out"/>
+  </method>
+  <method name="localWallet">
+   <arg type="s" direction="out"/>
+  </method>
+  <method name="pamOpen">
+   <arg name="wallet" type="s" direction="in"/>
+   <arg name="passwordHash" type="ay" direction="in"/>
+   <arg name="sessionTimeout" type="i" direction="in"/>
+   <annotation name="org.freedesktop.DBus.Method.NoReply" value="true"/>
+  </method>
+ </interface>
+"#;
+
 /// The document for one object: its own interface, if it has one, whether
 /// it has properties, and the names of the nodes below it.
 pub fn document(interface: Option<&str>, properties: bool, children: &[String]) -> String {

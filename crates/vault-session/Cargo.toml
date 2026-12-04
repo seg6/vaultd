@@ -15,6 +15,7 @@ hkdf.workspace = true
 libc.workspace = true
 num-bigint.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 vaultd-proto = { path = "../vaultd-proto" }
 zbus.workspace = true

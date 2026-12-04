@@ -4,7 +4,8 @@
 //! `org.freedesktop.secrets` D-Bus interface. This service answers it and
 //! passes each request on to the core, together with the caller's process
 //! as the bus identified it, so the core decides for the program that asked
-//! and not for this service.
+//! and not for this service. When asked to, it answers KWallet's own
+//! interface the same way, for programs that never learned the other.
 
 pub mod bus;
 pub mod dh;
@@ -39,6 +40,9 @@ pub struct Options {
     /// The prompt to start for a core that cannot start one. The
     /// `vault-prompt` installed beside this program when `None`.
     pub prompt: Option<PathBuf>,
+    /// Answer KWallet's own interface as well, under the names of its
+    /// daemon where nobody else has them.
+    pub kwallet: bool,
 }
 
 /// The prompt that was installed with this program: the file next to it,
@@ -122,12 +126,20 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
     if let Err(err) = bus::own_portal_name(&bus, options.replace) {
         eprintln!("vault-session: {err}; sandboxed programs will not get their keys from here");
     }
+    // The objects answer whether or not a name was to be had: a program
+    // that finds this service by a name it does have may still ask them.
+    if options.kwallet {
+        bus::own_kwallet_names(&bus);
+    }
     if let Some(watch) = &options.watch {
         logind::spawn(options.socket.clone(), watch.clone());
     }
     ready();
     let prompt = options.prompt.clone().or_else(installed_prompt);
-    let service = Service::new(bus, link, display(), prompt);
+    let mut service = Service::new(bus, link, display(), prompt);
+    if options.kwallet {
+        service = service.with_kwallet();
+    }
     Ok(service.run(rx, || backlog.handled()))
 }
 

@@ -20,6 +20,9 @@ Options:
                              one itself [default: the vault-prompt installed
                              beside this program]
       --replace              take the name from a service that allows being replaced
+      --kwallet              also answer KWallet's interface, under the names
+                             org.kde.kwalletd6 and org.kde.kwalletd5 where no
+                             other service has them
       --keep-open-on-sleep   do not lock the store before suspend or hibernate
       --keep-open-on-exit    do not lock the store at logout or when this
                              service stops
@@ -35,6 +38,7 @@ fn options() -> Result<Option<(Options, bool)>, String> {
         replace: false,
         watch: None,
         prompt: None,
+        kwallet: false,
     };
     let (mut on_sleep, mut lock_on_exit) = (true, true);
     let mut args = std::env::args_os().skip(1);
@@ -50,6 +54,7 @@ fn options() -> Result<Option<(Options, bool)>, String> {
                 ));
             }
             Some("--replace") => options.replace = true,
+            Some("--kwallet") => options.kwallet = true,
             Some("--keep-open-on-sleep") => on_sleep = false,
             Some("--keep-open-on-exit") => lock_on_exit = false,
             Some("-h" | "--help") => {

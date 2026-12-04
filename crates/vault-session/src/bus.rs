@@ -16,6 +16,9 @@ use crate::service::Input;
 pub const NAME: &str = "org.freedesktop.secrets";
 /// The name the desktop portal finds this service's backend under.
 pub const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.vaultd";
+/// The names programs find KWallet's daemon under: the current one and the
+/// one before it.
+pub const KWALLET_NAMES: [&str; 2] = ["org.kde.kwalletd6", "org.kde.kwalletd5"];
 
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
@@ -43,7 +46,7 @@ pub fn own_name(bus: &Connection, replace: bool) -> Result<(), String> {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
         Ok(_) | Err(zbus::Error::NameTaken) => Err(format!(
             "another service owns {NAME}{}; stop it first",
-            owner(bus).map_or(String::new(), |who| format!(" ({who})")),
+            owner(bus, NAME).map_or(String::new(), |who| format!(" ({who})")),
         )),
         Err(err) => Err(format!("cannot take the name {NAME}: {err}")),
     }
@@ -63,10 +66,30 @@ pub fn own_portal_name(bus: &Connection, replace: bool) -> Result<(), String> {
     }
 }
 
-/// Describes the current owner of the name, for an error message.
-fn owner(bus: &Connection) -> Option<String> {
+/// Takes KWallet's names where nobody has them, and returns those that
+/// were taken. A name with an owner is left to it: a desktop that runs
+/// KWallet's own daemon keeps it until the user says otherwise, whatever
+/// this service was told about replacing a keyring.
+pub fn own_kwallet_names(bus: &Connection) -> Vec<&'static str> {
+    let mut owned = Vec::new();
+    for name in KWALLET_NAMES {
+        match bus.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => owned.push(name),
+            Ok(_) | Err(zbus::Error::NameTaken) => eprintln!(
+                "vault-session: another service owns {name}{}; programs that ask for \
+                 KWallet by that name are not served from here",
+                owner(bus, name).map_or(String::new(), |who| format!(" ({who})")),
+            ),
+            Err(err) => eprintln!("vault-session: cannot take the name {name}: {err}"),
+        }
+    }
+    owned
+}
+
+/// Describes the current owner of a name, for an error message.
+fn owner(bus: &Connection, name: &str) -> Option<String> {
     let reply = bus
-        .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(NAME,))
+        .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
         .ok()?;
     let unique: String = reply.body().deserialize().ok()?;
     let reply = bus

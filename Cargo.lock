@@ -3688,6 +3688,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "serde",
+ "serde_json",
  "sha2",
  "vaultd",
  "vaultd-proto",

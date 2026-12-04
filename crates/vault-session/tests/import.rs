@@ -148,6 +148,7 @@ impl Vaultd {
                 replace: false,
                 watch: None,
                 prompt: None,
+                kwallet: false,
             };
             let (ready_tx, ready_rx) = mpsc::channel();
             thread::spawn(move || {

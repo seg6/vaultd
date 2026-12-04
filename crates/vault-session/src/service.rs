@@ -6,6 +6,8 @@
 //! be told different things about the same item, and nothing here can go
 //! stale.
 
+mod kwallet;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -127,12 +129,14 @@ enum Job {
     /// Portal requests that arrived while the store was locked. None has
     /// been answered yet, and one question to the user covers them all.
     Portal(Vec<Retrieval>),
+    /// A call on KWallet's interface that has not been answered yet.
+    KWallet(kwallet::Waiting),
 }
 
 impl Job {
     /// Whether the client was given a prompt object for this.
     fn has_prompt(&self) -> bool {
-        !matches!(self, Job::Held(..) | Job::Portal(_))
+        !matches!(self, Job::Held(..) | Job::Portal(_) | Job::KWallet(_))
     }
 }
 
@@ -160,6 +164,8 @@ pub struct Service {
     prompt: Option<PathBuf>,
     prompts: Arc<AtomicUsize>,
     serial: u64,
+    /// What KWallet's interface keeps, where it is served.
+    kwallet: Option<kwallet::State>,
 }
 
 /// Prompts this service has running at once, at most. The core asks for
@@ -248,6 +254,7 @@ impl Service {
             prompt,
             prompts: Arc::new(AtomicUsize::new(0)),
             serial: 0,
+            kwallet: None,
         }
     }
 
@@ -536,6 +543,11 @@ impl Service {
         member: &str,
     ) -> Result<(), Fault> {
         let target = paths::parse(rq.path).ok_or(Fault::NoSuchObject)?;
+        if matches!(target, Target::KWallet | Target::Folder(Folder::Modules))
+            && self.kwallet.is_none()
+        {
+            return Err(Fault::NoSuchObject);
+        }
         match (interface, member) {
             (Some(PEER), "Ping") => {
                 self.reply(rq.msg, &());
@@ -573,6 +585,7 @@ impl Service {
             Target::PortalRequest(handle) if on(PORTAL_REQUEST) => {
                 self.on_portal_request(rq, handle, member)
             }
+            Target::KWallet if on(kwallet::INTERFACE) => self.on_kwallet(rq, member),
             Target::Folder(_) => Err(Fault::UnknownMethod),
             _ => Err(Fault::UnknownInterface),
         }
@@ -591,6 +604,7 @@ impl Service {
         let (interface, properties, children) = match target {
             Target::Folder(Folder::Above) => {
                 let next: &[&str] = match rq.path {
+                    "/" if self.kwallet.is_some() => &["modules", "org"],
                     "/" => &["org"],
                     "/org" => &["freedesktop"],
                     _ => &["portal", "secrets"],
@@ -598,6 +612,12 @@ impl Service {
                 (None, false, next.iter().map(|s| s.to_string()).collect())
             }
             Target::Folder(Folder::Portal) => (None, false, vec!["desktop".to_owned()]),
+            Target::Folder(Folder::Modules) => (
+                None,
+                false,
+                ["kwalletd5", "kwalletd6"].map(String::from).to_vec(),
+            ),
+            Target::KWallet => (Some(introspect::KWALLET), false, Vec::new()),
             Target::Portal => (Some(introspect::PORTAL_SECRET), true, Vec::new()),
             Target::PortalRequest(handle) => {
                 self.retrieval(rq.sender, handle)
@@ -1267,6 +1287,7 @@ impl Service {
                     self.portal_reply(&retrieval.msg, response);
                 }
             }
+            Job::KWallet(waiting) => self.kwallet_decided(owner, waiting, granted),
         }
     }
 
@@ -1656,6 +1677,7 @@ impl Service {
             }
             self.asking.remove(&key);
         }
+        self.kwallet_forget(name);
         self.peers.remove(name);
     }
 
@@ -1685,12 +1707,16 @@ impl Service {
         };
         match event {
             Event::ConsentCompleted(info) => {
-                let name = self
+                // The core gives one request to a program that asks for
+                // the same thing twice, so more than one call can be
+                // waiting on it.
+                let names: Vec<String> = self
                     .asking
                     .iter()
-                    .find(|(_, asking)| asking.consent == Some(info.id))
-                    .map(|(name, _)| name.clone());
-                if let Some(name) = name {
+                    .filter(|(_, asking)| asking.consent == Some(info.id))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in names {
                     self.complete(&name, info.state == ConsentState::Granted);
                 }
             }
@@ -1704,9 +1730,15 @@ impl Service {
                 }
                 item_signal(self, "ItemDeleted", &event);
             }
-            Event::CollectionCreated(by) => collection_signal(self, "CollectionCreated", &by.id),
+            Event::CollectionCreated(by) => {
+                collection_signal(self, "CollectionCreated", &by.id);
+                self.kwallet_collections(Some(&by.id));
+            }
             Event::CollectionChanged(by) => collection_signal(self, "CollectionChanged", &by.id),
-            Event::CollectionDeleted(by) => collection_signal(self, "CollectionDeleted", &by.id),
+            Event::CollectionDeleted(by) => {
+                collection_signal(self, "CollectionDeleted", &by.id);
+                self.kwallet_collections(None);
+            }
             Event::PromptWanted => self.show_prompt(),
         }
     }
@@ -1730,6 +1762,7 @@ impl Service {
         if !locked {
             return;
         }
+        self.kwallet_locked();
         let told: Vec<(String, Vec<Id>)> = self
             .peers
             .iter_mut()

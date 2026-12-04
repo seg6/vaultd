@@ -280,6 +280,7 @@ impl Rig {
                 replace: false,
                 watch,
                 prompt,
+                kwallet: false,
             };
             let (ready_tx, ready_rx) = mpsc::channel();
             thread::spawn(move || {

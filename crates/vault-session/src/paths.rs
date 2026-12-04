@@ -13,6 +13,8 @@ use vaultd_proto::{CollectionRef, Id};
 pub const ROOT: &str = "/org/freedesktop/secrets";
 /// Where a portal backend answers.
 pub const PORTAL: &str = "/org/freedesktop/portal/desktop";
+/// Where KWallet's daemon answers, under its current name and its last.
+pub const KWALLET: [&str; 2] = ["/modules/kwalletd6", "/modules/kwalletd5"];
 /// The path that stands for "none" in replies.
 pub const NONE: &str = "/";
 
@@ -30,6 +32,8 @@ pub enum Target {
     Portal,
     /// A request the portal named, by its whole path.
     PortalRequest(String),
+    /// KWallet's daemon, at either of its paths.
+    KWallet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,8 @@ pub enum Folder {
     Above,
     /// `/org/freedesktop/portal`.
     Portal,
+    /// `/modules`, which holds KWallet's paths.
+    Modules,
     Collections,
     Aliases,
     Sessions,
@@ -83,6 +89,12 @@ pub fn parse(path: &str) -> Option<Target> {
     }
     if path == "/org/freedesktop/portal" {
         return Some(Target::Folder(Folder::Portal));
+    }
+    if path == "/modules" {
+        return Some(Target::Folder(Folder::Modules));
+    }
+    if KWALLET.contains(&path) {
+        return Some(Target::KWallet);
     }
     if let Some(rest) = path.strip_prefix(PORTAL) {
         return match rest.strip_prefix('/') {
@@ -166,6 +178,15 @@ mod tests {
         assert_eq!(parse(&item(&a, &b)), Some(Target::Item(Named::Id(a), b)));
         assert_eq!(parse(&session("s7")), Some(Target::Session("s7".into())));
         assert_eq!(parse(&prompt("p12")), Some(Target::Prompt("p12".into())));
+    }
+
+    #[test]
+    fn kwallets_daemon_has_two_paths_and_no_more() {
+        assert_eq!(parse("/modules/kwalletd6"), Some(Target::KWallet));
+        assert_eq!(parse("/modules/kwalletd5"), Some(Target::KWallet));
+        assert_eq!(parse("/modules"), Some(Target::Folder(Folder::Modules)));
+        assert_eq!(parse("/modules/kwalletd"), None);
+        assert_eq!(parse("/modules/kwalletd6/x"), None);
     }
 
     #[test]
