@@ -14,9 +14,10 @@
 # A file that is under /usr/lib/pam.d and not under /etc/pam.d (GDM's on
 # Fedora) is copied to /etc/pam.d first and the lines go into the copy.
 #
-# Many of these files include another one ("auth include login"). Lines
-# in the included file then count for every file that includes it, the
-# screen locker's too. Having them in both does no harm.
+# Many of these files include another one ("auth include login", or
+# "@include login" on Debian and Ubuntu). Lines in the included file then
+# count for every file that includes it, the screen locker's too. Having
+# them in both does no harm.
 
 -auth      optional  pam_vaultd.so
 -session   optional  pam_vaultd.so
@@ -24,7 +25,8 @@
 
 # A screen locker (/etc/pam.d/swaylock, hyprlock, ...): the auth line only,
 # after what is there. Unlocking the screen then opens the store again
-# after a suspend locked it.
+# after a suspend locked it. Plasma's locker reads /etc/pam.d/kde; where
+# that file is missing, make it a copy of /etc/pam.d/other first.
 #
 # -auth      optional  pam_vaultd.so
 #
