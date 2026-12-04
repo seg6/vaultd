@@ -73,6 +73,19 @@ impl View {
         }
     }
 
+    /// The request in one breath, for a screen reader: what the headline,
+    /// the program's path, the items and the caution say on screen.
+    fn spoken(&self) -> String {
+        let mut parts = vec![text::title(&self.request, &self.name)];
+        parts.push(self.request.subject.exe.clone());
+        if let PromptWhat::Access(access) = &self.request.what {
+            parts.extend(access.labels.iter().cloned());
+            parts.extend(text::unnamed_items(access));
+        }
+        parts.extend(text::caution(&self.request.subject));
+        parts.join(". ")
+    }
+
     /// Whether the prompt draws the outline of its own window.
     pub fn bare(&self) -> bool {
         self.bare
@@ -107,9 +120,11 @@ impl View {
                 egui::StrokeKind::Inside,
             );
             // With no title bar to take hold of, the background moves the
-            // window. Everything drawn after this is in front of it.
-            let background = ui.interact(whole, ui.scope_id().with("window"), egui::Sense::drag());
-            if background.drag_started_by(egui::PointerButton::Primary) {
+            // window: a press that no button, field or text takes. It is
+            // not a widget of its own, which a screen reader would find
+            // as a nameless thing to stop at.
+            let pressed = ui.input(|input| input.pointer.primary_pressed());
+            if pressed && !ui.ctx().egui_is_using_pointer() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         } else {
@@ -119,7 +134,10 @@ impl View {
         // What a screen reader announces when the window opens.
         let title = text::window_title(&self.request);
         ui.ctx()
-            .accesskit_node_builder(egui::accesskit_root_id(), |node| node.set_label(title));
+            .accesskit_node_builder(egui::accesskit_root_id(), |node| {
+                node.set_role(egui::accesskit::Role::Dialog);
+                node.set_label(title);
+            });
         let mut action = Action::None;
         let laid_out = egui::Frame::new()
             .inner_margin(Margin {
@@ -221,6 +239,12 @@ impl View {
             18.0
         });
         let field = self.field.show(ui, look, editing, &text::password());
+        // The window opens with the field focused, and the field is all a
+        // screen reader then reads out. Who is asking for what goes with it.
+        let asked = self.spoken();
+        ui.ctx().accesskit_node_builder(field.id, |node| {
+            node.set_description(asked);
+        });
         // The password field is where typing goes unless the user moved to
         // another control: at the start, after a wrong password, and when
         // focus was dropped by a click on nothing or by the window losing it.
