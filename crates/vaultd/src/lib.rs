@@ -9,6 +9,7 @@ pub mod db;
 pub mod error;
 pub mod events;
 pub mod grants;
+pub mod owner;
 pub mod pkgdb;
 pub mod policy;
 pub mod secmem;

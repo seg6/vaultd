@@ -14,11 +14,12 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use vaultd_proto::{Class, Lifetime, SubjectMatch, SubjectSummary, hex};
 
+use crate::owner::Readers;
 use crate::pkgdb::PackageDb;
 
 /// Executables larger than this are not hashed.
@@ -272,18 +273,26 @@ pub fn kernel_tells_processes_apart() -> bool {
     rc == 0 && magic == PID_FS_MAGIC
 }
 
+/// Whether the process behind `pidfd` has not ended. A pidfd can be read
+/// from once it has.
+///
+/// Asked of the descriptor and not by sending signal 0: whether a signal
+/// may be sent depends on whose process it is, and in system mode the
+/// callers are not the core's user's.
 fn pidfd_alive(pidfd: BorrowedFd<'_>) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            0,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
     };
-    rc == 0
+    loop {
+        // SAFETY: one pollfd and no waiting.
+        match unsafe { libc::poll(&mut poll, 1, 0) } {
+            0 => return true,
+            -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => return false,
+        }
+    }
 }
 
 fn openat(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -383,10 +392,13 @@ fn root_owned_chain(path: &Path) -> bool {
 
 type FileStamp = (u64, u64, u64, i64, i64);
 
+/// Finds out what callers are, for the user whose store this is.
 pub struct Inspector {
-    packages: PackageDb,
-    hashes: Mutex<HashMap<FileStamp, [u8; 32]>>,
-    own_user_ns: Option<String>,
+    view: Arc<View>,
+    owner: u32,
+    /// Where the looking is done when the core is not the owner: on
+    /// threads that read files as the owner does (system mode).
+    readers: Option<Readers>,
 }
 
 impl Default for Inspector {
@@ -396,20 +408,84 @@ impl Default for Inspector {
 }
 
 impl Inspector {
+    /// For a core that runs as the store's owner.
     pub fn new(packages: PackageDb) -> Self {
         Inspector {
+            view: Arc::new(View::new(packages)),
+            // SAFETY: getuid has no preconditions.
+            owner: unsafe { libc::getuid() },
+            readers: None,
+        }
+    }
+
+    /// For a core that runs as another user than `owner`.
+    pub fn for_owner(owner: u32, readers: Readers) -> Self {
+        Inspector {
+            view: Arc::new(View::new(PackageDb::default())),
+            owner,
+            readers: Some(readers),
+        }
+    }
+
+    /// The user whose store this is, and whose processes may call.
+    pub fn owner(&self) -> u32 {
+        self.owner
+    }
+
+    /// Describes the process behind `pidfd`. Never fails: whatever cannot
+    /// be established makes the subject opaque.
+    pub fn inspect(&self, pidfd: BorrowedFd<'_>) -> Subject {
+        match (&self.readers, pidfd.try_clone_to_owned()) {
+            (Some(readers), Ok(pidfd)) => {
+                let view = Arc::clone(&self.view);
+                readers.run(move || view.inspect_as(pidfd.as_fd(), true))
+            }
+            // Without a descriptor to hand over, what this thread can see
+            // has to do. In system mode that is not the caller's program,
+            // and a caller nothing is known of is given nothing.
+            _ => self.view.inspect_as(pidfd, true),
+        }
+    }
+
+    /// What a grant for the program in the file at `path` is keyed on: what
+    /// [`Subject::matcher`] gives for a process running it outside a
+    /// sandbox. `Ok(None)` for a program that never earns an identity,
+    /// because it runs whatever it is handed.
+    ///
+    /// The file is looked for and read as the store's owner would.
+    pub fn matcher_for(&self, path: &Path) -> io::Result<Option<SubjectMatch>> {
+        match &self.readers {
+            Some(readers) => {
+                let view = Arc::clone(&self.view);
+                let path = path.to_owned();
+                readers.run(move || view.matcher_for(&path))
+            }
+            None => self.view.matcher_for(path),
+        }
+    }
+
+    #[cfg(test)]
+    fn inspect_as(&self, pidfd: BorrowedFd<'_>, ask_kernel: bool) -> Subject {
+        self.view.inspect_as(pidfd, ask_kernel)
+    }
+}
+
+/// What is known without looking at any process, and the looking itself.
+struct View {
+    packages: PackageDb,
+    hashes: Mutex<HashMap<FileStamp, [u8; 32]>>,
+    own_user_ns: Option<String>,
+}
+
+impl View {
+    fn new(packages: PackageDb) -> Self {
+        View {
             packages,
             hashes: Mutex::new(HashMap::new()),
             own_user_ns: std::fs::read_link("/proc/self/ns/user")
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned()),
         }
-    }
-
-    /// Describes the process behind `pidfd`. Never fails: whatever cannot
-    /// be established makes the subject opaque.
-    pub fn inspect(&self, pidfd: BorrowedFd<'_>) -> Subject {
-        self.inspect_as(pidfd, true)
     }
 
     /// `ask_kernel` is whether to try `PIDFD_GET_INFO`. The tests turn it
@@ -564,11 +640,7 @@ impl Inspector {
         }
     }
 
-    /// What a grant for the program in the file at `path` is keyed on: what
-    /// [`Subject::matcher`] gives for a process running it outside a
-    /// sandbox. `Ok(None)` for a program that never earns an identity,
-    /// because it runs whatever it is handed.
-    pub fn matcher_for(&self, path: &Path) -> io::Result<Option<SubjectMatch>> {
+    fn matcher_for(&self, path: &Path) -> io::Result<Option<SubjectMatch>> {
         let refuse = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
         // A process shows the file it runs, not the link that led to it.
         let path = path.canonicalize()?;

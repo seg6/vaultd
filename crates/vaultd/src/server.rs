@@ -128,13 +128,8 @@ pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
     }
 }
 
-fn own_uid() -> u32 {
-    // SAFETY: getuid has no preconditions.
-    unsafe { libc::getuid() }
-}
-
 /// A caller has to be a live process of the store's owner.
-fn admit(subject: &Subject) -> Result<()> {
+fn admit(subject: &Subject, owner: u32) -> Result<()> {
     if subject
         .flags
         .iter()
@@ -142,7 +137,7 @@ fn admit(subject: &Subject) -> Result<()> {
     {
         return Err(Error::Denied("the calling process is gone".into()));
     }
-    if subject.uid != own_uid() {
+    if subject.uid != owner {
         return Err(Error::Denied(
             "the caller does not run as the store's owner".into(),
         ));
@@ -152,7 +147,7 @@ fn admit(subject: &Subject) -> Result<()> {
 
 fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
     let sock = stream.as_fd();
-    if subject::peer_uid(sock)? != own_uid() {
+    if subject::peer_uid(sock)? != core.inspector().owner() {
         return Ok(());
     }
     // A connection made before its listener was told to takes after the
@@ -261,8 +256,9 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             },
         };
 
-        let result = admit(&peer_subject)
-            .and_then(|()| admit(caller.subject))
+        let owner = core.inspector().owner();
+        let result = admit(&peer_subject, owner)
+            .and_then(|()| admit(caller.subject, owner))
             .and_then(|()| core.dispatch(session, &caller, call));
         let outcome = match result {
             Ok(reply) => Outcome::Ok(reply),

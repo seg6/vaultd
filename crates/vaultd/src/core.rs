@@ -232,7 +232,13 @@ impl Cx<'_> {
 }
 
 impl Core {
+    /// Opens the store in `dir` for the user this process runs as.
     pub fn open(dir: &Path, config: Config) -> Result<Core> {
+        Core::open_with(dir, config, Inspector::default())
+    }
+
+    /// Opens the store in `dir` for the user `inspector` was made for.
+    pub fn open_with(dir: &Path, config: Config, inspector: Inspector) -> Result<Core> {
         let kdf = OnceLock::new();
         if let Some(params) = config.kdf {
             let _ = kdf.set(params);
@@ -255,7 +261,7 @@ impl Core {
         let inner = Arc::new(Inner {
             state: Mutex::new(state),
             kdf,
-            inspector: Inspector::default(),
+            inspector,
             wake: Condvar::new(),
             consent: config.consent,
             relayers: config.relayers,

@@ -13,13 +13,25 @@ use std::time::Duration;
 
 use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
+use vaultd::owner::{self, Readers};
+use vaultd::subject::Inspector;
 use vaultd::{secmem, server};
+
+/// Threads that look at callers, in a core that is not the store's owner.
+const READERS: usize = 4;
 
 const USAGE: &str = "\
 usage: vaultd [options]
 
-  --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock)
+  --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock,
+                           or /run/vaultd/<uid>.sock with --owner)
   --data-dir DIR           keep the store here (default: ~/.local/share/vaultd)
+  --owner UID              keep the store of this user while running as
+                           another (system mode): only that user's programs
+                           are answered. Needs --data-dir, and CAP_SETUID and
+                           CAP_SETGID to start with
+  --owner-group GID        with --owner, the group that user's programs run
+                           as (default: the one in the user database)
   --prompter PROGRAM       ask for consent with this program (default: the
                            vault-prompt installed next to vaultd)
   --no-prompter            never open a prompt; requests for consent wait to
@@ -37,7 +49,10 @@ usage: vaultd [options]
 ";
 
 struct Options {
-    socket: PathBuf,
+    /// `None` is the place that goes with the mode.
+    socket: Option<PathBuf>,
+    owner: Option<u32>,
+    owner_group: Option<u32>,
     data_dir: Option<PathBuf>,
     /// `None` looks for the prompter next to this program.
     prompter: Option<Prompter>,
@@ -50,7 +65,9 @@ struct Options {
 
 fn parse_args() -> Result<Option<Options>, String> {
     let mut options = Options {
-        socket: vaultd_proto::default_socket_path(),
+        socket: None,
+        owner: None,
+        owner_group: None,
         data_dir: None,
         prompter: None,
         front_end: None,
@@ -65,8 +82,17 @@ fn parse_args() -> Result<Option<Options>, String> {
                 .map(PathBuf::from)
                 .ok_or_else(|| format!("{name} needs a value"))
         };
+        let id = |name: &str, text: PathBuf| {
+            text.to_str()
+                .and_then(|text| text.parse::<u32>().ok())
+                .ok_or_else(|| format!("{name} needs the number of a user or group"))
+        };
         match arg.to_str() {
-            Some("--socket") => options.socket = value("--socket")?,
+            Some("--socket") => options.socket = Some(value("--socket")?),
+            Some("--owner") => options.owner = Some(id("--owner", value("--owner")?)?),
+            Some("--owner-group") => {
+                options.owner_group = Some(id("--owner-group", value("--owner-group")?)?);
+            }
             Some("--data-dir") => options.data_dir = Some(value("--data-dir")?),
             Some("--prompter") => {
                 options.prompter = Some(Prompter::Program(value("--prompter")?));
@@ -131,10 +157,10 @@ fn harden() -> bool {
     }
 }
 
-/// The home directory from the user database. The environment is not
-/// consulted: in secure-execution mode it is not to be trusted, and the
-/// answer should not depend on how the core was started.
-fn home_dir() -> io::Result<PathBuf> {
+/// The home directory and the group of `uid` from the user database. The
+/// environment is not consulted: in secure-execution mode it is not to be
+/// trusted, and the answer should not depend on how the core was started.
+fn user(uid: u32) -> io::Result<(PathBuf, u32)> {
     let mut buf = vec![0u8; 16 * 1024];
     // SAFETY: passwd is plain data, filled in by getpwuid_r.
     let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
@@ -142,7 +168,7 @@ fn home_dir() -> io::Result<PathBuf> {
     // SAFETY: every pointer refers to live storage of the stated size.
     let rc = unsafe {
         libc::getpwuid_r(
-            libc::getuid(),
+            uid,
             &mut passwd,
             buf.as_mut_ptr().cast(),
             buf.len(),
@@ -150,13 +176,51 @@ fn home_dir() -> io::Result<PathBuf> {
         )
     };
     if rc != 0 || found.is_null() || passwd.pw_dir.is_null() {
-        return Err(io::Error::other(
-            "no home directory in the user database; pass --data-dir",
-        ));
+        return Err(io::Error::other(format!(
+            "user {uid} is not in the user database"
+        )));
     }
     // SAFETY: pw_dir points at a NUL-terminated string inside `buf`.
     let dir = unsafe { CStr::from_ptr(passwd.pw_dir) };
-    Ok(PathBuf::from(dir.to_string_lossy().into_owned()))
+    Ok((
+        PathBuf::from(dir.to_string_lossy().into_owned()),
+        passwd.pw_gid,
+    ))
+}
+
+/// What a core that keeps the store of `owner` needs before anything
+/// else: the threads that read as the owner does, and then nothing that
+/// sets it apart from any other process of its user.
+///
+/// Called while this thread is the only one. The threads started later
+/// take after it.
+fn serve_owner(owner: u32, group: Option<u32>) -> Result<Inspector, String> {
+    // SAFETY: getuid has no preconditions.
+    let own = unsafe { libc::getuid() };
+    if owner == 0 {
+        return Err("--owner 0: root's programs can read everything there is as it is".into());
+    }
+    if owner == own {
+        return Err(format!(
+            "--owner {owner} is the user this runs as; that is user mode, without --owner"
+        ));
+    }
+    if own == 0 {
+        return Err(
+            "--owner is for a core that runs as a user of its own, and this runs as root".into(),
+        );
+    }
+    let group = match group {
+        Some(group) => group,
+        None => {
+            user(owner)
+                .map_err(|err| format!("{err}; pass --owner-group"))?
+                .1
+        }
+    };
+    let readers = Readers::start(owner, group, READERS).map_err(|err| err.to_string())?;
+    owner::give_up().map_err(|err| format!("cannot give up capabilities: {err}"))?;
+    Ok(Inspector::for_owner(owner, readers))
 }
 
 /// The prompter that was installed with this program: the file next to it.
@@ -201,11 +265,14 @@ fn inherited_listener() -> Option<UnixListener> {
     }
 }
 
-fn bind(path: &Path) -> io::Result<UnixListener> {
+/// `open` is for a socket whose users are not this process's user: who
+/// may speak on it is then decided for each connection and not by the
+/// file's mode.
+fn bind(path: &Path, open: bool) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
-            .mode(0o700)
+            .mode(if open { 0o755 } else { 0o700 })
             .create(parent)?;
     }
     if path.exists() {
@@ -218,7 +285,8 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
         fs::remove_file(path)?;
     }
     let listener = server::listen(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let mode = if open { 0o666 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(listener)
 }
 
@@ -232,6 +300,11 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 .into(),
         );
     }
+    // Before any other thread exists, and before anything is read.
+    let inspector = match options.owner {
+        Some(owner) => serve_owner(owner, options.owner_group)?,
+        None => Inspector::default(),
+    };
     if !vaultd::subject::kernel_tells_processes_apart() {
         return Err(
             "this kernel cannot tell one process from the next by its descriptor \
@@ -239,18 +312,30 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 .into(),
         );
     }
-    let data_dir = match options.data_dir {
-        Some(dir) => dir,
-        None => home_dir()
-            .map_err(|err| err.to_string())?
+    let data_dir = match (options.data_dir, options.owner) {
+        (Some(dir), _) => dir,
+        (None, Some(_)) => return Err("--owner needs --data-dir".into()),
+        // SAFETY: getuid has no preconditions.
+        (None, None) => user(unsafe { libc::getuid() })
+            .map_err(|err| format!("{err}; pass --data-dir"))?
+            .0
             .join(".local/share/vaultd"),
     };
-    let prompter = options.prompter.unwrap_or_else(installed_prompter);
+    let socket = match (options.socket, options.owner) {
+        (Some(socket), _) => socket,
+        (None, Some(owner)) => vaultd_proto::system_socket_path(owner),
+        (None, None) => vaultd_proto::user_socket_path(),
+    };
+    // A core that is not the owner cannot reach the owner's display.
+    let prompter = options.prompter.unwrap_or_else(|| match options.owner {
+        Some(_) => Prompter::None,
+        None => installed_prompter(),
+    });
     let prompts = match &prompter {
         Prompter::Program(program) => format!("prompts from {}", program.display()),
         _ => "no prompter, so consent is given with `vaultctl consent`".to_owned(),
     };
-    let core = Core::open(
+    let core = Core::open_with(
         &data_dir,
         Config {
             kdf: None,
@@ -269,6 +354,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 .into_iter()
                 .collect(),
         },
+        inspector,
     )
     .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;
 
@@ -278,9 +364,9 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             "the socket passed by the service manager".to_owned(),
         ),
         None => (
-            bind(&options.socket)
-                .map_err(|err| format!("cannot listen on {}: {err}", options.socket.display()))?,
-            options.socket.display().to_string(),
+            bind(&socket, options.owner.is_some())
+                .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?,
+            socket.display().to_string(),
         ),
     };
 
@@ -289,7 +375,9 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         core.store_state(),
         data_dir.display()
     );
-    if !secure_exec {
+    if let Some(owner) = options.owner {
+        eprintln!("vaultd: keeping the store of user {owner}, with no capability left");
+    } else if !secure_exec {
         eprintln!(
             "vaultd: not in secure-execution mode; same-user debuggers had a window at startup"
         );
