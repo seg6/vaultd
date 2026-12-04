@@ -203,10 +203,8 @@ same order according to its source; it was not run for this.
 
 ## Other distributions, kernels and desktops
 
-What could be run without another distribution's files. One virtual
-machine was run, a copy of the system this is built on; the machines for
-the other distributions and desktops have not been, and are listed under
-"Not run".
+Each section says what it was run on. What has not been run is listed
+under "Not run".
 
 ### An install from the package (Arch family, in a virtual machine)
 
@@ -299,6 +297,114 @@ What this found: `doctor` had been trying the service manager's process
 and not the core's, because the socket names whoever made it; it now goes
 by who answers. What it did not cover: any other distribution or login
 manager, SELinux and AppArmor, and a sleep that happens.
+
+### Fedora 45 (GNOME 51, GDM, oo7, SELinux)
+
+A virtual machine from Fedora's cloud image (`Fedora-Cloud-Base-Generic-45-1.4`),
+with network, SELinux enforcing as it comes, and GNOME, GDM, Orca and the
+rest installed from Fedora's repositories: Linux 7.2.11, systemd 262,
+dbus-broker 37, rpm 6.1.0, pam 1.7.2, glibc 2.44, libsecret 0.21.8.2,
+GNOME Shell 51.1, GDM 51.1.1, oo7 0.7.3, Orca 51.2, xdg-desktop-portal
+1.22.1, rust 1.100.
+
+**The package.** `rpmbuild -ba dist/fedora/vaultd.spec` builds it there
+from the source archive, with the spec's tests passing. Installed with
+`dnf`: 32 files, `cap_ipc_lock=ep` on `/usr/bin/vaultd`, nothing enabled,
+`rpm -V` finds nothing altered. `rpm -U` by itself refuses the package for
+having no signature, which is rpm 6's default for any package.
+
+**The whole test suite** was run there as an ordinary user with cargo
+1.100: 215 passed, none failed. That cargo keeps what it builds in other
+places than 1.99 does, which is what the first run of CI tripped over in
+two test helpers.
+
+**The README, followed as written** on a console login: `doctor` names
+four problems before and none after.
+
+**Closed to other programs.** With `ptrace_scope` 0, as Fedora has it:
+`gdb -p`, `/proc/<pid>/mem` and `process_vm_readv` are refused against the
+core from another process of the same user, where a `sleep` could be read
+all three ways. Through everything below, the audit log has no denial
+that names vaultd, its module or its helper.
+
+**libsecret built with GnuTLS.** Fedora's is, and it writes its public key
+with a zero byte in front whenever the top bit is set. vault-session
+refused those as too long: 23 of 40 runs of `secret-tool store` went
+through. With that fixed, 60 of 60. python-keyring and
+`git-credential-libsecret` store and read; the latter is told apart as
+belonging to a package, so the lookup in rpm's database works against an
+installed Fedora.
+
+**Logging in.** Console: the three lines at the end of `/etc/pam.d/login`.
+A login opens the store, logging out locks it. GDM: its file is
+`/usr/lib/pam.d/gdm-password`, which is not for editing; copied to
+`/etc/pam.d/gdm-password` with the three lines at the end, a login
+through GDM opens the store about half a second after the session
+opens, and typing the password at GNOME's lock screen opens it again
+after it was locked.
+
+**`passwd`.** With the `password` line at the end of `/etc/pam.d/passwd`,
+changing the login password changes the store's: the old one is refused
+and the new one opens it. Fedora's stack has `pam_pwquality` and
+`pam_unix` in a substack before it.
+
+**Sleep.** `systemctl suspend` there is a real one (`PM: suspend entry
+(deep)`): the store was locked 0.3 s before the kernel went down, and was
+locked when the machine was woken ten seconds later. The machine's
+display did not come back after the wake-up, which is the virtual
+graphics card's doing, so the lock screen after a sleep was not typed
+into; the lock screen without a sleep was.
+
+**A standing permission and a package update.** A program from an rpm
+made for the purpose, allowed with "until revoked" from a terminal, was
+not asked again after the core restarted, nor after `dnf upgrade`
+replaced it with a version whose file differs.
+
+**Moving over from oo7.** Fedora 45's keyring is oo7: `oo7-daemon` has
+`org.freedesktop.secrets` in a GNOME session, with `gnome-keyring-daemon`
+started by PAM beside it, and the file that tells the bus whom to start
+is still gnome-keyring's. With three items in it that `secret-tool`,
+python-keyring and git's helper had stored, `vaultctl import
+--from-secret-service` read all three (`Read 3 items in 1 collection from
+oo7-daemon`). After the guide's steps for oo7, for the bus and for
+gnome-keyring, `vault-session` had the name at once and again after
+logging out and in through GDM, and `doctor` had nothing left to say
+but the note about the portal. What the run found in the guide: its
+first step ran `vaultctl init` before anything had started the core.
+
+**Going back to oo7.** With one more item stored since the switch:
+`vaultctl export --plain`, the guide's steps backwards, logging out and
+in. `oo7-daemon` has the name again, does not have the new item, and has
+it after the recipe at the end of [backup.md](backup.md) is run as
+written.
+
+**The prompt on GNOME.** It comes up in the middle of the screen in front
+of a focused terminal, has the keyboard without a click, takes the
+password as typed, and Escape dismisses it. GNOME's compositor draws no
+title bars, and the toolkit's stand-in for one was a grey strip with
+three boxes: the prompt now asks the compositor whether it frames
+windows and, where it does not, is a window without a frame that rounds
+its own corners. One case does not get the keyboard: a prompt that opens
+while the overview is showing, as it is right after logging in, stays
+without it when the overview is left, until it is clicked.
+
+**Orca.** With Orca running, the prompt is in the accessibility tree as a
+dialog named "Allow access to the vault" with every line of text, the
+choices as radio buttons, the field as password text and the two
+buttons. When it opened, Orca said "Vault password, password text" and
+no more, since it reads what has the focus. The field now carries the
+request as its description, and Orca says: "Vault password password
+text. rigreader wants to read a secret. /usr/bin/rigreader. Rig test
+item". Tab and Shift+Tab go through the buttons and the choices, each
+read with its state. Characters typed into the field are not spoken.
+
+**The portal.** With GNOME's `portals.conf` copied and its line for
+secrets changed to `vaultd`, the desktop portal hands requests to
+vault-session. A program outside a sandbox that asks is turned down
+("the portal keeps keys for sandboxed programs, which have a name"),
+which is all that was tried here: a Flatpak runtime was not installed in
+this machine. The sandboxed case is under "An install from the package"
+above.
 
 ### Debian 13 (its userland, on this machine's kernel)
 
