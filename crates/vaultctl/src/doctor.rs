@@ -7,14 +7,16 @@
 use std::ffi::CStr;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use vault_session::bus::NAME;
-use vaultd_proto::StoreState;
-use vaultd_proto::client::Client;
+use vaultd_proto::{
+    Call, Channel, Hello, Outcome, PROTOCOL_VERSION, Reply, Request, Response, StoreState, frame,
+};
 
 use crate::output::count;
 use crate::session::{Failure, Result};
@@ -147,25 +149,52 @@ fn kernel(report: &mut Report) {
     }
 }
 
-/// The process on the other end of a socket.
-fn peer(stream: &UnixStream) -> Option<u32> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: the pointer and length describe `cred`.
-    let got = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    (got == 0 && cred.pid > 0).then_some(cred.pid as u32)
+/// Says hello to whatever answers on the core's socket. Gives the state
+/// it reports and the process that wrote the answer.
+///
+/// The kernel notes the writer of each message. What a socket says about
+/// its other end is something else: the process that made the listening
+/// socket, and for a core that the service manager starts on demand that
+/// is the service manager.
+fn answer(socket: &Path) -> io::Result<(StoreState, Option<u32>)> {
+    let stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let told = frame::tell_senders(stream.as_fd()).is_ok();
+    let hello = frame::encode(&Request {
+        id: 1,
+        call: Call::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            channel: Channel::Direct,
+            client: "vaultctl".into(),
+        }),
+    })?;
+    frame::send(stream.as_fd(), &hello, None)?;
+    let other = |what: &str| io::Error::other(what.to_owned());
+    let reply = frame::recv_reply(stream.as_fd())?.ok_or_else(|| other("it hung up"))?;
+    let writer = reply.sender.as_ref().filter(|_| told).and_then(pid_of);
+    let response: Response = frame::decode(&reply.payload)?;
+    match response.outcome {
+        Outcome::Ok(Reply::Hello(hello)) => Ok((hello.state, writer)),
+        Outcome::Ok(_) => Err(other("it answered something else than a greeting")),
+        Outcome::Err(body) => Err(io::Error::other(body.msg)),
+    }
+}
+
+/// The process a pidfd stands for, as this process's own `/proc` has it.
+fn pid_of(pidfd: &OwnedFd) -> Option<u32> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).ok()?;
+    pid_in(&info)
+}
+
+fn pid_in(fdinfo: &str) -> Option<u32> {
+    let pid: i64 = fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    // Nought and below stand for a process that is gone or out of sight.
+    u32::try_from(pid).ok().filter(|pid| *pid > 0)
 }
 
 /// Tries what a program of the same user would try on the core, and says
@@ -276,20 +305,15 @@ fn capability(report: &mut Report) {
 
 fn core(report: &mut Report, socket: &Path) {
     let start = "systemctl --user enable --now vaultd.socket";
-    let stream = match UnixStream::connect(socket) {
-        Ok(stream) => stream,
-        Err(err) => {
-            report.problem(
-                format!("the core does not answer at {}: {err}", socket.display()),
-                start,
-            );
-            return;
-        }
-    };
-    let pid = peer(&stream);
-    drop(stream);
-    let state = match Client::connect(socket, "vaultctl") {
-        Ok((_, hello)) => hello.state,
+    if let Err(err) = UnixStream::connect(socket) {
+        report.problem(
+            format!("the core does not answer at {}: {err}", socket.display()),
+            start,
+        );
+        return;
+    }
+    let (state, pid) = match answer(socket) {
+        Ok(answer) => answer,
         Err(err) => {
             report.problem(format!("the core does not answer properly: {err}"), start);
             return;
@@ -304,7 +328,14 @@ fn core(report: &mut Report, socket: &Path) {
         StoreState::Locked => report.ok(format!("the core answers{who}; the store is locked")),
         _ => report.ok(format!("the core answers{who}; the store is open")),
     }
-    let Some(pid) = pid else { return };
+    let Some(pid) = pid else {
+        report.note(
+            "the kernel did not say which process answered: whether the core is \
+             closed to other programs was not tried",
+            "Linux 6.5 and later say it",
+        );
+        return;
+    };
     let ways = reachable(pid);
     if ways.is_empty() {
         report.ok(
@@ -899,5 +930,23 @@ mod tests {
         child.wait().unwrap();
         assert!(ways.contains(&"its files in /proc can be read"), "{ways:?}");
         assert!(ways.contains(&"its memory can be opened"), "{ways:?}");
+    }
+
+    #[test]
+    fn the_process_behind_a_pidfd_is_read_from_its_description() {
+        assert_eq!(
+            pid_in("pos:\t0\nflags:\t02000002\nPid:\t4711\nNSpid:\t4711\n"),
+            Some(4711)
+        );
+        // A process that has gone, and one that cannot be seen from here.
+        assert_eq!(pid_in("pos:\t0\nPid:\t-1\n"), None);
+        assert_eq!(pid_in("pos:\t0\nPid:\t0\n"), None);
+        assert_eq!(pid_in("pos:\t0\n"), None);
+        // SAFETY: pidfd_open returns a new descriptor or -1.
+        let own = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+        assert!(own >= 0);
+        // SAFETY: a descriptor nobody else has.
+        let own = unsafe { OwnedFd::from_raw_fd(own as i32) };
+        assert_eq!(pid_of(&own), Some(std::process::id()));
     }
 }

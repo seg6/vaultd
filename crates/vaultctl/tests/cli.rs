@@ -8,6 +8,9 @@
 mod keyring;
 
 use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -18,7 +21,7 @@ use vaultd::crypto::KdfParams;
 use vaultd::server;
 use vaultd_proto::{
     ById, Call, Client, ClientError, ConsentState, ConsentWhat, ErrorCode, Id, Lifetime, Ops,
-    Reply, RequestAccess, StartConsent,
+    Reply, RequestAccess, StartConsent, frame,
 };
 
 struct Daemon {
@@ -814,4 +817,62 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(!ran.ok);
     let ran = daemon.run(&["import", "backup.vaultd", "--from-secret-service"], "");
     assert!(!ran.ok);
+}
+
+/// A core that the service manager starts on demand answers on a socket
+/// the service manager made, and the socket goes on naming its maker as
+/// the other end. The look over the install has to try the process that
+/// answers: here the socket is made by a process that then only sleeps,
+/// and served from this one.
+#[test]
+fn doctor_tries_the_process_that_answers_and_not_the_one_that_made_the_socket() {
+    let dir = std::env::temp_dir().join(format!("vaultctl-it-activated-{}", Id::random()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("s");
+
+    let (mine, theirs) = UnixStream::pair().unwrap();
+    let path = socket.clone();
+    let mut maker = Command::new("/usr/bin/sleep");
+    maker.arg("600");
+    // SAFETY: binds a socket and passes it on, in the child, before the
+    // program is replaced.
+    unsafe {
+        maker.pre_exec(move || {
+            let listener = UnixListener::bind(&path)?;
+            frame::send(theirs.as_fd(), b"listener", Some(listener.as_fd()))
+        });
+    }
+    let mut maker = maker.spawn().unwrap();
+    let passed = frame::recv(mine.as_fd()).unwrap().unwrap().fd.unwrap();
+    let listener = UnixListener::from(passed);
+
+    let core = Core::open(
+        &dir.join("data"),
+        Config {
+            kdf: Some(KdfParams::TESTING),
+            journal: None,
+            relayers: Vec::new(),
+            audit_keep: None,
+            consent: Settings::default(),
+        },
+    )
+    .unwrap();
+    std::thread::spawn(move || server::serve(listener, Arc::new(core)));
+    let daemon = Daemon { dir, socket };
+    let (mut bus, address) = keyring::private_bus(&daemon.dir);
+
+    let looked = daemon.run(&["doctor", "--bus", &address], "");
+    maker.kill().unwrap();
+    maker.wait().unwrap();
+    bus.kill().unwrap();
+    bus.wait().unwrap();
+    assert!(
+        looked.stdout.contains(&format!(
+            "the core answers (process {})",
+            std::process::id()
+        )),
+        "it should name this process, not {}:\n{}",
+        maker.id(),
+        looked.stdout
+    );
 }
