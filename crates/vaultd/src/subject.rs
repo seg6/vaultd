@@ -6,7 +6,7 @@
 //! the named executable looks exactly like it.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
 use std::mem;
@@ -24,6 +24,20 @@ use crate::pkgdb::PackageDb;
 
 /// Executables larger than this are not hashed.
 const HASH_LIMIT: u64 = 1 << 30;
+
+/// The most of a process's list of mappings that is read. A browser with
+/// many tabs has a few hundred kilobytes of it.
+const MAPS_LIMIT: u64 = 4 << 20;
+
+/// How many mapped files are remembered as part of the system.
+const MAPPED_LIMIT: usize = 4096;
+
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+/// File systems where the list of mappings can name another device for a
+/// file than `stat` does: btrfs gives every subvolume a device of its own,
+/// and overlayfs on older kernels lists the file of the layer below.
+const RENUMBERING: [i64; 2] = [0x9123_683E, 0x794C_7630];
 
 /// Programs that run whatever they are handed. They never earn an identity.
 const GENERIC_EXACT: &[&str] = &[
@@ -328,11 +342,28 @@ fn readlinkat(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
 /// can hand the kernel one program to run and the core another to
 /// identify, and what the core read says nothing about what runs.
 fn served_by_a_program(file: &File) -> bool {
-    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    file_system(file) == Some(FUSE_SUPER_MAGIC)
+}
+
+/// The kind of file system `file` is on, as its magic number.
+fn file_system(file: &File) -> Option<i64> {
     // SAFETY: a zeroed statfs is a valid one to have filled in.
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: a live descriptor and a struct that outlives the call.
-    unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && fs.f_type as i64 == FUSE_SUPER_MAGIC }
+    (unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } == 0).then_some(fs.f_type as i64)
+}
+
+/// Whether the file at `path` is on a file system of [`RENUMBERING`].
+fn renumbered(path: &Path) -> bool {
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a zeroed statfs is a valid one to have filled in.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and the struct outlives the call.
+    unsafe {
+        libc::statfs(name.as_ptr(), &mut fs) == 0 && RENUMBERING.contains(&(fs.f_type as i64))
+    }
 }
 
 /// The file a process runs, by device and inode. An `exec` changes it
@@ -404,6 +435,105 @@ fn root_owned_chain(path: &Path) -> bool {
 }
 
 type FileStamp = (u64, u64, u64, i64, i64);
+
+/// What tells one state of a file from every other it has been in.
+fn stamp(meta: &std::fs::Metadata) -> FileStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime_nsec() + meta.mtime() * 1_000_000_000,
+        meta.ctime_nsec() + meta.ctime() * 1_000_000_000,
+    )
+}
+
+/// The file a process runs, as its list of mappings names it.
+struct Program<'a> {
+    dev: u64,
+    ino: u64,
+    path: &'a [u8],
+    /// Whether it is on a file system of [`RENUMBERING`].
+    renumbered: bool,
+}
+
+impl Program<'_> {
+    /// Whether a line of the list is about this file. Where the device
+    /// cannot be compared the path has to be the same as well: an inode
+    /// number alone is one a user can give a file of their own on another
+    /// subvolume.
+    fn is(&self, dev: u64, ino: u64, path: &[u8]) -> bool {
+        ino == self.ino && (dev == self.dev || (self.renumbered && path == self.path))
+    }
+}
+
+/// What a process can run code from, out of what was put in its memory
+/// from files.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Executable<'a> {
+    /// Files, each once: device, inode and path as the list gives them.
+    files: Vec<(u64, u64, &'a [u8])>,
+    /// Files that were deleted since, which cannot be looked at any
+    /// more: the paths they had.
+    deleted: Vec<&'a [u8]>,
+}
+
+/// Reads the text of `/proc/PID/maps`. `None` for a text that makes no
+/// sense, which says as little as one that could not be read.
+///
+/// Memory that never was a file on disk is left out: anonymous memory,
+/// what the kernel maps into every process, and files made in memory
+/// (memfd). Executable memory of that kind is what every program that
+/// compiles as it runs has (browsers, Java, .NET, Qt, the graphics
+/// drivers of anything that draws with OpenGL), so it says nothing about
+/// who put it there.
+fn executable(maps: &[u8]) -> Option<Executable<'_>> {
+    let mut found = Executable::default();
+    for line in maps.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let mut fields = line.splitn(6, |b| *b == b' ');
+        let (_range, perms, _offset, dev, ino) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        if perms.len() != 4 {
+            return None;
+        }
+        if perms[2] != b'x' {
+            continue;
+        }
+        let path = fields.next().unwrap_or_default().trim_ascii_start();
+        if !path.starts_with(b"/") || path.starts_with(b"/memfd:") {
+            continue;
+        }
+        if let Some(was) = path.strip_suffix(b" (deleted)") {
+            found.deleted.push(was);
+            continue;
+        }
+        let (major, minor) = std::str::from_utf8(dev).ok()?.split_once(':')?;
+        let dev = libc::makedev(
+            u32::from_str_radix(major, 16).ok()?,
+            u32::from_str_radix(minor, 16).ok()?,
+        );
+        let ino = std::str::from_utf8(ino).ok()?.parse().ok()?;
+        found.files.push((dev, ino, path));
+    }
+    found.files.sort_unstable();
+    found.files.dedup();
+    found.deleted.sort_unstable();
+    found.deleted.dedup();
+    Some(found)
+}
+
+/// The whole of `/proc/PID/maps`, or nothing where it is longer than
+/// [`MAPS_LIMIT`] or may not be read.
+fn read_maps(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
+    let file = File::from(openat(dir, c"maps", libc::O_RDONLY).ok()?);
+    let mut maps = Vec::with_capacity(1 << 16);
+    file.take(MAPS_LIMIT + 1).read_to_end(&mut maps).ok()?;
+    (maps.len() as u64 <= MAPS_LIMIT).then_some(maps)
+}
 
 /// Finds out what callers are, for the user whose store this is.
 pub struct Inspector {
@@ -492,6 +622,9 @@ impl Inspector {
 struct View {
     packages: PackageDb,
     hashes: Mutex<HashMap<FileStamp, [u8; 32]>>,
+    /// Mapped files found to be part of the system, with the path each
+    /// was found under.
+    mapped: Mutex<HashMap<FileStamp, Box<Path>>>,
     own_user_ns: Option<String>,
 }
 
@@ -500,6 +633,7 @@ impl View {
         View {
             packages,
             hashes: Mutex::new(HashMap::new()),
+            mapped: Mutex::new(HashMap::new()),
             own_user_ns: std::fs::read_link("/proc/self/ns/user")
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned()),
@@ -615,11 +749,13 @@ impl View {
             subject.flags.push("foreign-userns");
         }
 
-        let mut trusted_path = false;
+        // The program, where its path is one only root can change.
+        let mut trusted = None;
         if let Ok(exe) = openat(dir, c"exe", libc::O_RDONLY).map(File::from)
             && let Ok(meta) = exe.metadata()
         {
-            if served_by_a_program(&exe) {
+            let fs = file_system(&exe);
+            if fs == Some(FUSE_SUPER_MAGIC) {
                 subject.flags.push("fuse");
             }
             subject.sha256 = self.digest(exe, &meta);
@@ -628,7 +764,12 @@ impl View {
             let path = Path::new(OsStr::from_bytes(subject.exe.as_bytes()));
             match path.metadata() {
                 Ok(ours) if ours.dev() == meta.dev() && ours.ino() == meta.ino() => {
-                    trusted_path = root_owned_chain(path);
+                    trusted = root_owned_chain(path).then_some(Program {
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        path: subject.exe.as_bytes(),
+                        renumbered: fs.is_some_and(|fs| RENUMBERING.contains(&fs)),
+                    });
                 }
                 _ => subject.flags.push("path-mismatch"),
             }
@@ -647,15 +788,107 @@ impl View {
             subject.class = Class::Opaque;
         } else if is_generic_tool(&subject.exe) {
             subject.class = Class::Interpreter;
-        } else if trusted_path {
-            subject.package = self.packages.owner(&subject.exe);
-            subject.class = match subject.package {
-                Some(_) => Class::Package,
-                None => Class::System,
-            };
+        } else if let Some(program) = trusted {
+            // A path only root can change says what the process runs only
+            // while nothing else was loaded into it. A program from the
+            // user's own files is known by its contents and runs the
+            // user's code as it is, so it is not looked at this way.
+            subject.flags.extend(self.injected(dir, &program));
+            if subject.flags.is_empty() {
+                subject.package = self.packages.owner(&subject.exe);
+                subject.class = match subject.package {
+                    Some(_) => Class::Package,
+                    None => Class::System,
+                };
+            } else {
+                subject.class = Class::Opaque;
+            }
         } else {
             subject.class = Class::UserBinary;
         }
+    }
+
+    /// Why the process behind `dir` is not only the program in its file
+    /// and the libraries of the system, as flags. Empty where it is.
+    ///
+    /// It looks at the files the process can run code from. One that is
+    /// neither the program nor under a path only root can change is
+    /// "injected-file". One that was deleted since cannot be looked at,
+    /// and where it was has to do: in a directory only root can change it
+    /// was a library an upgrade has replaced, which every long-running
+    /// program has after one, and anywhere else it is "library-deleted".
+    /// A list of
+    /// mappings that cannot be read, is too long, or does not show the
+    /// program is "maps-unreadable".
+    ///
+    /// This catches `LD_PRELOAD`, `LD_LIBRARY_PATH` and `LD_AUDIT` that
+    /// point at the user's files, and a user's library patched into the
+    /// program. It does not catch code put in with ptrace between two
+    /// requests and taken out again, code written to memory that is no
+    /// file on disk (anonymous or memfd), code the program loads from the
+    /// user's files by its own design (plugins, configuration that is
+    /// code), or a library the dynamic loader was pointed at through a
+    /// path that belongs to root.
+    fn injected(&self, dir: BorrowedFd<'_>, program: &Program<'_>) -> Vec<&'static str> {
+        let maps = read_maps(dir);
+        let Some(found) = maps.as_deref().and_then(executable) else {
+            return vec!["maps-unreadable"];
+        };
+        // A process that has gone, or is on its way out, shows no
+        // mappings at all, which is not the same as showing clean ones.
+        if !found
+            .files
+            .iter()
+            .any(|(dev, ino, path)| program.is(*dev, *ino, path))
+        {
+            return vec!["maps-unreadable"];
+        }
+        let mut flags = Vec::new();
+        if found.files.iter().any(|(dev, ino, path)| {
+            !program.is(*dev, *ino, path) && !self.system_file(*dev, *ino, path)
+        }) {
+            flags.push("injected-file");
+        }
+        if found.deleted.iter().any(|was| {
+            !Path::new(OsStr::from_bytes(was))
+                .parent()
+                .is_some_and(root_owned_chain)
+        }) {
+            flags.push("library-deleted");
+        }
+        flags
+    }
+
+    /// Whether a file the process has mapped is part of the system: a
+    /// plain file under a path only root can change, and the same file
+    /// there for the core as for the process, whose paths are those of its
+    /// own mount namespace.
+    fn system_file(&self, dev: u64, ino: u64, path: &[u8]) -> bool {
+        let path = Path::new(OsStr::from_bytes(path));
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.ino() != ino || (meta.dev() != dev && !renumbered(path)) {
+            return false;
+        }
+        // Only root can undo an answer of yes, by changing the file or a
+        // directory above it, so the answer is kept for as long as the
+        // file stays as it is.
+        let stamp = stamp(&meta);
+        if let Some(known) = self.mapped.lock().expect("mapped cache lock").get(&stamp)
+            && **known == *path
+        {
+            return true;
+        }
+        if !root_owned_chain(path) {
+            return false;
+        }
+        let mut mapped = self.mapped.lock().expect("mapped cache lock");
+        if mapped.len() >= MAPPED_LIMIT {
+            mapped.clear();
+        }
+        mapped.insert(stamp, path.into());
+        true
     }
 
     fn matcher_for(&self, path: &Path) -> io::Result<Option<SubjectMatch>> {
@@ -705,13 +938,7 @@ impl View {
         if meta.size() > HASH_LIMIT {
             return None;
         }
-        let stamp = (
-            meta.dev(),
-            meta.ino(),
-            meta.size(),
-            meta.mtime_nsec() + meta.mtime() * 1_000_000_000,
-            meta.ctime_nsec() + meta.ctime() * 1_000_000_000,
-        );
+        let stamp = stamp(meta);
         if let Some(known) = self.hashes.lock().expect("hash cache lock").get(&stamp) {
             return Some(*known);
         }
@@ -1190,5 +1417,211 @@ mod tests {
             Inspector::default().inspect(pidfd.as_fd()).pid,
             std::process::id()
         );
+    }
+
+    /// Whether `flags` has any of those a look at the mappings gives.
+    fn says_injected(flags: &[&'static str]) -> bool {
+        flags.iter().any(|flag| {
+            matches!(
+                *flag,
+                "injected-file" | "library-deleted" | "maps-unreadable"
+            )
+        })
+    }
+
+    #[test]
+    fn the_list_of_mappings_is_read_for_what_code_can_run_from() {
+        let maps = b"\
+55d0c0a00000-55d0c0a02000 r--p 00000000 103:09 31011357                  /usr/bin/sleep
+55d0c0a02000-55d0c0a06000 r-xp 00002000 103:09 31011357                  /usr/bin/sleep
+55d0c0a06000-55d0c0a08000 r-xp 00006000 103:09 31011357                  /usr/bin/sleep
+55d0c1b00000-55d0c1b21000 rwxp 00000000 00:00 0                          [heap]
+7f1000000000-7f1000001000 rwxp 00000000 00:00 0 
+7f1000002000-7f1000003000 rwxp 00000000 00:00 0
+7f2000000000-7f2000100000 r-xp 00024000 103:09 30996499                  /usr/lib/libc.so.6
+7f2000100000-7f2000200000 rw-p 00000000 00:2a 77                         /home/me/notes.txt
+7f3000000000-7f3000001000 r-xp 00001000 00:2a 1234                       /home/me/my lib.so
+7f4000000000-7f4000001000 r-xp 00000000 00:01 2049                       /memfd:payload (deleted)
+7f5000000000-7f5000001000 rw-s 00000000 00:01 2050                       /memfd:pixels (deleted)
+7f6000000000-7f6000001000 rw-p 00000000 00:2a 78                         /home/me/gone.txt (deleted)
+7f7000000000-7f7000001000 r-xp 00000000 00:0e 1040                       anon_inode:[io_uring]
+7ffd00000000-7ffd00002000 r-xp 00000000 00:00 0                          [vdso]
+ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]
+";
+        let found = executable(maps).unwrap();
+        assert!(found.deleted.is_empty());
+        assert_eq!(
+            found.files,
+            [
+                (libc::makedev(0, 0x2a), 1234, &b"/home/me/my lib.so"[..]),
+                (
+                    libc::makedev(0x103, 9),
+                    30996499,
+                    &b"/usr/lib/libc.so.6"[..]
+                ),
+                (libc::makedev(0x103, 9), 31011357, &b"/usr/bin/sleep"[..]),
+            ]
+        );
+
+        // A library that was replaced on disk has no name there any more.
+        let upgraded =
+            b"7f2000000000-7f2000100000 r-xp 00024000 103:09 30996499 /usr/lib/libc.so.6 (deleted)\n";
+        let found = executable(upgraded).unwrap();
+        assert_eq!(found.deleted, [b"/usr/lib/libc.so.6".as_slice()]);
+        assert!(found.files.is_empty());
+
+        // Memory that never was a file on disk says nothing, whoever
+        // wrote it.
+        let jit = b"7f1000000000-7f1000001000 rwxp 00000000 00:00 0 \n\
+                    55d0c1b00000-55d0c1b21000 rwxp 00000000 00:00 0    [heap]\n\
+                    7ffd00000000-7ffd00021000 rwxp 00000000 00:00 0    [stack]\n\
+                    7f4000000000-7f4000001000 r-xp 00000000 00:01 9 /memfd:doublemapper (deleted)\n";
+        assert_eq!(executable(jit), Some(Executable::default()));
+        assert_eq!(executable(b""), Some(Executable::default()));
+
+        for garbled in [
+            &b"7f1000000000-7f1000001000 r-xp\n"[..],
+            b"7f1000000000-7f1000001000 r-x 00000000 00:2a 1 /a\n",
+            b"7f1000000000-7f1000001000 r-xp 00000000 002a 1 /a\n",
+            b"7f1000000000-7f1000001000 r-xp 00000000 00:zz 1 /a\n",
+            b"7f1000000000-7f1000001000 r-xp 00000000 00:2a x /a\n",
+        ] {
+            assert_eq!(executable(garbled), None, "{garbled:?}");
+        }
+    }
+
+    #[test]
+    fn a_system_binary_started_as_it_is_has_nothing_injected() {
+        let inspector = Inspector::default();
+        let mut child = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_AUDIT")
+            .spawn()
+            .unwrap();
+        settled(&child);
+        let pidfd = pidfd_open(child.id()).unwrap();
+
+        // Twice: the second look goes by what the first remembered.
+        for _ in 0..2 {
+            let sleep = inspector.inspect(pidfd.as_fd());
+            assert!(
+                matches!(sleep.class, Class::Package | Class::System),
+                "class {:?}, flags {:?}",
+                sleep.class,
+                sleep.flags
+            );
+            assert!(!says_injected(&sleep.flags), "{:?}", sleep.flags);
+        }
+        assert!(!inspector.view.mapped.lock().unwrap().is_empty());
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_system_binary_with_a_library_of_the_users_preloaded_is_opaque() {
+        // A copy of a library of the system is a file of the user's once
+        // it is in a directory of theirs, whatever is in it.
+        let Some(library) = [
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib",
+            "/lib64",
+        ]
+        .iter()
+        .flat_map(|dir| {
+            ["libm.so.6", "libutil.so.1", "libdl.so.2"].map(|name| Path::new(dir).join(name))
+        })
+        .find(|path| path.is_file()) else {
+            eprintln!("skipped: no library of the C library was found to preload a copy of");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("vaultd-preload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("preloaded.so");
+        std::fs::copy(&library, &copy).unwrap();
+
+        let inspector = Inspector::default();
+        let mut child = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .env("LD_PRELOAD", &copy)
+            .spawn()
+            .unwrap();
+        settled(&child);
+        // The loader maps the library a moment after the program is the
+        // child's own.
+        let maps = format!("/proc/{}/maps", child.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(&maps).is_ok_and(|maps| maps.contains("preloaded.so")) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the library was never loaded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let pidfd = pidfd_open(child.id()).unwrap();
+
+        let sleep = inspector.inspect(pidfd.as_fd());
+        assert_eq!(sleep.class, Class::Opaque, "flags {:?}", sleep.flags);
+        assert_eq!(sleep.flags, ["injected-file"]);
+        assert_eq!(sleep.package, None);
+        assert!(matches!(sleep.matcher(), SubjectMatch::Instance(_)));
+        assert_eq!(sleep.max_lifetime(), Lifetime::Once);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn code_mapped_from_a_file_that_was_deleted_is_seen() {
+        // This test is a program of the user's and is not looked at this
+        // way when it calls, so the look is taken directly.
+        let exe = std::env::current_exe().unwrap();
+        let meta = exe.metadata().unwrap();
+        let program = Program {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            path: exe.as_os_str().as_bytes(),
+            renumbered: renumbered(&exe),
+        };
+        let dir = File::open("/proc/self").unwrap();
+        let view = View::new(PackageDb::default());
+        let before = view.injected(dir.as_fd(), &program);
+        assert!(!before.contains(&"library-deleted"), "{before:?}");
+
+        let path = std::env::temp_dir().join(format!("vaultd-mapped-{}", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        file.set_len(4096).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: a new mapping of a live descriptor, placed by the kernel.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if page == libc::MAP_FAILED {
+            std::fs::remove_file(&path).unwrap();
+            eprintln!("skipped: files in the temporary directory cannot be mapped to run");
+            return;
+        }
+        let there = view.injected(dir.as_fd(), &program);
+        std::fs::remove_file(&path).unwrap();
+        let gone = view.injected(dir.as_fd(), &program);
+        // SAFETY: the mapping made above, which nothing else knows of.
+        unsafe { libc::munmap(page, 4096) };
+
+        assert!(there.contains(&"injected-file"), "{there:?}");
+        assert!(!there.contains(&"library-deleted"), "{there:?}");
+        assert!(gone.contains(&"library-deleted"), "{gone:?}");
     }
 }
