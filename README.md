@@ -22,9 +22,10 @@ Secret Service front end work, and programs such as `secret-tool`, git,
 `gh`, Chromium and Flatpak apps use the store unmodified
 ([docs/compat.md](docs/compat.md) has what each one does). A PAM module
 opens the store with the login password, and the store locks before the
-machine sleeps and at logout. There is no backup yet, no import from another
-keyring and no hardware keys. Do not keep secrets in it that you cannot
-afford to lose.
+machine sleeps and at logout. A store can be backed up, restored, checked
+and written out in the clear ([docs/backup.md](docs/backup.md)). There is no
+import from another keyring yet and no hardware keys. It has not been
+through a trial or an outside review: keep a backup of what you put in.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
@@ -116,6 +117,45 @@ other programs of the same user cannot attach to it or read its memory. The
 unit passes `--require-secure-exec`, and the core refuses to start without
 it. The core starts the `vault-prompt` that sits next to it and no other.
 
+## Backups
+
+```sh
+vaultctl export backup.vaultd            # encrypted under the store password
+vaultctl import backup.vaultd            # adds what the store does not have
+vaultctl export --plain everything.json  # every secret in the clear, as JSON
+vaultctl check                           # reads everything back
+```
+
+A backup restores into a new store item for item, with the permissions
+programs had, and can be imported into a store that has moved on since. The
+plain export is the way out to another keyring.
+[docs/backup.md](docs/backup.md) has the details and both file formats.
+
+## What stays the same
+
+**The store.** The store has a format number. Every release reads the
+stores of every release before it: when the format changes, the store is
+brought up to date the first time the new version opens it, in one step
+that happens completely or not at all, after the old file has been copied
+to `store.db.format-N` next to it. A release never opens a store written by
+a later one. It says so and leaves the file alone, so going back to an
+older version means going back to that copy or importing a backup. The
+tests keep a store written by each format and open it with everything in
+it.
+
+**Backups.** The same holds for backup files: every release reads the
+backups of every release before it and refuses one from a later release.
+The plain export has a version too; within a version, fields are added and
+none is removed or changes its meaning.
+
+**Other programs.** Programs use vaultd through the Secret Service API and
+the secret portal, which are standards and do not change with vaultd.
+
+**The core's own protocol** is not a public interface yet. The core,
+`vaultctl`, `vault-prompt`, `vault-session` and `pam_vaultd.so` of one
+release belong together, and a client and a core that speak different
+versions refuse each other with the first message instead of guessing.
+
 ## Layout
 
 | Path | Contents |
@@ -132,6 +172,7 @@ it. The core starts the `vault-prompt` that sits next to it and no other.
 | `dist/pam` | the lines for PAM service files |
 | `docs/design.md` | design, threat model and decisions |
 | `docs/compat.md` | what real programs do with vaultd |
+| `docs/backup.md` | backups, the check, the plain export and their formats |
 
 ## Tests
 
@@ -152,3 +193,13 @@ The PAM module is loaded by the real libpam (one that has
 module from this repository standing in for the one that asks for the
 password, so it needs no root and no file in `/etc`. logind is played by the
 test. No test opens a window or touches the session or system bus.
+
+Two tests are about what is on disk. One opens a store written by each
+format there has been (`crates/vaultd/tests/fixtures`) and expects
+everything in it. The other starts the core as a process of its own, keeps
+it busy, kills it with SIGKILL at a random moment and looks at what it
+left, forty times; more with
+
+```sh
+VAULTD_CRASH_ROUNDS=5000 cargo test -p vaultd --test crash
+```

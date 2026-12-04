@@ -230,6 +230,9 @@ searching for it first.
 | `ListGrants`, `RevokeGrant` | | fresh password |
 | `GetPolicy`, `SetPolicy` | | fresh password |
 | `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
+| `Check` | Read every row back and list what does not hold up. Changes nothing. | fresh password |
+| `Export` | Write a backup, or everything in the clear, into the file whose descriptor comes with the request. Direct channel only. | fresh password |
+| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request. Direct channel only. | fresh password |
 | `Subscribe` | Receive store events on this connection. | |
 | `StartConsent` | Ask the user to unlock the store, or for access to items. Returns a ticket at once. | |
 | `GetConsent` | A ticket's state, while it waits and for a minute after. | |
@@ -500,7 +503,55 @@ audit(seq, ts, record, mac)            -- mac = HMAC(AK, previous mac â€– seq â€
 | Locked | SK | matches by blind index, all reported `locked` | no |
 | Unlocked | SK, MK, login CKs | by blind index, with access state | subject to grants and policy |
 
-### 8.4 Known limits
+### 8.4 Whole changes
+
+A request that changes the store writes all of its rows in one SQLite
+transaction: an item, its search tags, the grant of the program that stored
+it and the audit record of all three are kept together or not at all. The
+same goes for deleting a collection with its items and their grants, moving
+an alias, changing the password, and an import. The audit record is written
+inside the transaction, so there is no change without its record.
+
+If such a request fails after rows were written, the rows are taken back,
+and the core locks the store: what it holds in memory (grants, collection
+keys, the policy) may be ahead of the file, and the next unlock reads the
+file again.
+
+The database runs with `synchronous=FULL`, so a change that was answered is
+on disk. A test starts the core as a process, kills it with SIGKILL at
+random moments and checks what it left (README, Tests).
+
+### 8.5 Formats and upgrades
+
+`meta.format` holds the format of the store. It is read before anything
+else when the file is opened, before the journal mode is set or a table is
+created:
+
+- A format newer than this code is refused, and the file is left as it was.
+- An older format is brought up one step at a time. The file is first
+  checkpointed and copied to `store.db.format-N`; then every step and the
+  new format number are one transaction. A step that fails leaves the store
+  in its old format.
+- A step, once released, is never changed.
+
+Format 1 is the only one so far. Backup files and their contents have
+version numbers of their own, checked the same way.
+
+### 8.6 Backups
+
+The core writes and reads backups itself, through a descriptor to a regular
+file that the client opened and passed with the request. The store is read
+in one piece under the core's lock; the key is made and the file written
+after the lock is released, so a slow disk holds up nobody. An encrypted
+backup is never in the clear outside the core. For the plain export the
+core writes CBOR into a memory file and `vaultctl` turns that into JSON.
+
+An import adds collections and items by id and changes none that exist.
+Permissions in the backup are added when what they are for exists and the
+store has none for the same program and object. All of it is one
+transaction. [backup.md](backup.md) describes both files field by field.
+
+### 8.7 Known limits
 
 - **Rollback.** In user mode a same-user process can replace the database
   with an older copy, undoing a revocation. System mode fixes this by file
@@ -534,7 +585,10 @@ A secret is released only after its record has been written.
 - In user mode SK is a file the user can read, so the chain catches accidents
   and careless edits, not a same-user program that sets out to forge it. The
   journal copy is the stronger record there.
-- The log is not pruned yet.
+- Records older than a year are removed (`vaultd --audit-keep-days`; 0 keeps
+  everything), when the core starts and about daily after that. The number
+  and chain value of the last record removed are kept in `meta.audit_base`,
+  so the rest still verifies, and a record of the removal is appended.
 
 Planned: alarms for decoy items and for sweeps (many distinct secrets read by
 one subject in a short time), and desktop notifications.
@@ -760,7 +814,8 @@ misuse through programs that hold grants.
 | Stage | Contents | State |
 |---|---|---|
 | Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
-| Desktop integration | `vault-prompt` (done), `vault-session`, import, PAM unlock | in progress |
+| Desktop integration | `vault-prompt`, `vault-session`, PAM unlock (done), import from other keyrings | in progress |
+| Data safety | backup and restore, check, plain export, format upgrades, crash tests | done |
 | Brokers | SSH agent served by the core, git and cloud credential helpers | |
 | Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
 | System mode | dedicated UID, setgid helper | |
