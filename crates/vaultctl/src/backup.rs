@@ -96,7 +96,7 @@ impl Pending {
 }
 
 /// A file that exists only in memory, for the core to write into.
-fn memory_file() -> io::Result<File> {
+pub(crate) fn memory_file() -> io::Result<File> {
     // SAFETY: the name is a NUL-terminated literal; the call returns a new
     // descriptor that nothing else owns, or -1.
     let fd = unsafe { libc::memfd_create(c"vaultctl".as_ptr(), libc::MFD_CLOEXEC) };
@@ -210,7 +210,7 @@ pub fn import(
         session.call_with_file(
             || {
                 Call::Import(Import {
-                    passphrase: Secret::new(passphrase.expose().to_vec()),
+                    passphrase: Some(Secret::new(passphrase.expose().to_vec())),
                     grants: permissions,
                 })
             },

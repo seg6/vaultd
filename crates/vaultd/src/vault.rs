@@ -1001,6 +1001,47 @@ impl Vault {
         Ok(collections)
     }
 
+    /// Says why the store would not take what a backup holds, if it would
+    /// not. Asked before a restore begins: a refusal for such a reason is
+    /// an answer and changes nothing, where a restore that fails halfway
+    /// has to be undone.
+    pub fn restorable(collections: &[BackupCollection]) -> Result<()> {
+        for collection in collections {
+            if collection.protection != Protection::Login {
+                return Err(Error::Unsupported(
+                    "the backup holds a collection that needs a hardware key".into(),
+                ));
+            }
+            if collection.label.len() > 1024 {
+                return Err(Error::invalid("the label of a collection is too long"));
+            }
+            if collection
+                .aliases
+                .iter()
+                .any(|alias| alias.is_empty() || alias.len() > 64)
+            {
+                return Err(Error::invalid("an alias is 1 to 64 characters"));
+            }
+            for item in &collection.items {
+                // Which one, or the whole file is suspect.
+                Self::check_item_input(
+                    &item.label,
+                    &item.attrs,
+                    &item.content_type,
+                    Some(&item.secret),
+                )
+                .map_err(|err| match err {
+                    Error::Invalid(why) => {
+                        let label: String = item.label.chars().take(80).collect();
+                        Error::invalid(format!("the item {label:?} cannot be stored: {why}"))
+                    }
+                    other => other,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the collections and items the store does not have, by id, and
     /// changes none it has. Aliases move to the collections given; one that
     /// is left empty and nameless by that is removed. All of it or none.

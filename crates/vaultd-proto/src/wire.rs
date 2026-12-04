@@ -326,7 +326,11 @@ pub struct Export {
 /// [`Export`].
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Import {
-    pub passphrase: Secret,
+    /// What the backup is encrypted under. Without one the file holds the
+    /// contents in the clear, as [`Export`] writes them without one: this
+    /// is how items read from another keyring arrive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
     /// Bring back standing permissions as well.
     pub grants: bool,
 }

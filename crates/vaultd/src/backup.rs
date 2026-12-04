@@ -28,7 +28,7 @@ use crate::crypto::{self, KdfParams};
 use crate::db;
 use crate::error::{Error, Result};
 use crate::policy;
-use crate::vault::now;
+use crate::vault::{Vault, now};
 
 const MAGIC: &[u8; 14] = b"VAULTD-BACKUP\n";
 /// The version of the file layout above. The contents carry their own.
@@ -214,9 +214,20 @@ impl Inner {
             regular(caller.file)?
         };
         let sealed = read(&file)?;
-        let contents = open(import.passphrase.expose(), &sealed)?;
-        drop(sealed);
-        let unreadable = || Error::invalid("the backup opens but its contents do not parse");
+        let contents = match &import.passphrase {
+            Some(passphrase) => open(passphrase.expose(), &sealed)?,
+            // In the clear, as an export without a passphrase writes it.
+            None if sealed.starts_with(MAGIC) => {
+                return Err(Error::invalid(
+                    "the file is an encrypted backup and no passphrase came with it",
+                ));
+            }
+            None => sealed,
+        };
+        let unreadable = || match import.passphrase {
+            Some(_) => Error::invalid("the backup opens but its contents do not parse"),
+            None => Error::invalid("this is not a vaultd backup"),
+        };
         let backup: Backup = frame::decode(&contents).map_err(|_| unreadable())?;
         drop(contents);
         if backup.format != BACKUP_FORMAT {
@@ -229,6 +240,7 @@ impl Inner {
         if let Some(policy) = &backup.policy {
             policy::validate(policy)?;
         }
+        Vault::restorable(&backup.collections)?;
 
         // The store may have been locked while the key was being made.
         let mut state = self.lock();

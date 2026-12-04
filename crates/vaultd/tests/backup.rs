@@ -142,7 +142,7 @@ fn import(
     grants: bool,
 ) -> Result<Imported, ErrorBody> {
     let call = Call::Import(Import {
-        passphrase: Secret::from(passphrase),
+        passphrase: Some(Secret::from(passphrase)),
         grants,
     });
     match client.call_with_fd(call, Some(file.as_fd())) {
@@ -645,7 +645,7 @@ fn backups_need_the_password_a_file_and_the_direct_channel() {
     writer.write_all(b"VAULTD-BACKUP\n").unwrap();
     let pipe = failure(client.call_with_fd(
         Call::Import(Import {
-            passphrase: Secret::from("pw"),
+            passphrase: Some(Secret::from("pw")),
             grants: true,
         }),
         Some(reader.as_fd()),
@@ -704,6 +704,178 @@ fn backups_need_the_password_a_file_and_the_direct_channel() {
         ErrorCode::Locked
     );
     assert_eq!(failure(client.call(Call::Check)).code, ErrorCode::Locked);
+}
+
+/// Hands the core contents in the clear, the way a program that read
+/// them from another keyring does.
+fn import_plain(
+    client: &mut Client,
+    daemon: &Daemon,
+    contents: &[u8],
+) -> Result<Imported, ErrorBody> {
+    let mut file = daemon.file("plain");
+    file.write_all(contents).unwrap();
+    let call = Call::Import(Import {
+        passphrase: None,
+        grants: false,
+    });
+    match client.call_with_fd(call, Some(file.as_fd())) {
+        Ok(Reply::Imported(imported)) => Ok(imported),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn an_item(label: &str, secret: Vec<u8>) -> BackupItem {
+    BackupItem {
+        id: Id::random(),
+        label: label.into(),
+        attrs: attrs(&[("label", label)]),
+        secret: Secret::new(secret),
+        content_type: "text/plain".into(),
+        created: 1_700_000_000,
+        modified: 1_700_000_500,
+    }
+}
+
+fn contents_of(default: Id, items: Vec<BackupItem>) -> Backup {
+    Backup {
+        format: BACKUP_FORMAT,
+        created: 1_800_000_000,
+        collections: vec![BackupCollection {
+            id: default,
+            label: "Whatever it was called over there".into(),
+            aliases: Vec::new(),
+            protection: Protection::Login,
+            metadata: MetadataMode::Private,
+            created: 1,
+            modified: 2,
+            items,
+        }],
+        policy: None,
+        grants: Vec::new(),
+    }
+}
+
+#[test]
+fn contents_in_the_clear_are_taken_whole_or_not_at_all() {
+    let (daemon, mut client, default) = Daemon::initialised("plain", "pw");
+    // What the store shows to the connection that typed the password.
+    let listed = |client: &mut Client| -> (Option<String>, Vec<ItemRef>) {
+        let Reply::Collections(collections) = client.call(Call::ListCollections).unwrap() else {
+            panic!("no collections");
+        };
+        let Reply::Items(items) = client
+            .call(Call::ListItems(ListItems {
+                collection: CollectionRef::Id(default),
+            }))
+            .unwrap()
+        else {
+            panic!("no items");
+        };
+        (collections[0].label.clone(), items)
+    };
+    let (label_before, _) = listed(&mut client);
+
+    // The largest secret the store takes arrives in one piece, and so do
+    // the times the items had where they came from.
+    let most = (0..MAX_SECRET)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<u8>>();
+    let backup = contents_of(
+        default,
+        vec![
+            an_item("small", b"s".to_vec()),
+            an_item("most", most.clone()),
+        ],
+    );
+    let ids: Vec<Id> = backup.collections[0]
+        .items
+        .iter()
+        .map(|item| item.id)
+        .collect();
+    let done = import_plain(&mut client, &daemon, &frame::encode(&backup).unwrap()).unwrap();
+    assert_eq!(
+        (
+            done.collections_added,
+            done.collections_kept,
+            done.items_added,
+            done.grants_added
+        ),
+        (0, 1, 2, 0)
+    );
+    let Reply::Secret(reply) = client.call(Call::GetSecret(ById { id: ids[1] })).unwrap() else {
+        panic!("no secret");
+    };
+    assert!(reply.secret.expose() == most, "the large secret changed");
+    let (label, items) = listed(&mut client);
+    assert_eq!(label, label_before, "the store's own label stays");
+    let small = items.iter().find(|item| item.id == ids[0]).unwrap();
+    let about = small.meta.as_ref().unwrap();
+    assert_eq!(
+        (about.created, about.modified),
+        (1_700_000_000, 1_700_000_500)
+    );
+    // What came in this way belongs to nobody.
+    let Reply::Grants(grants) = client.call(Call::ListGrants).unwrap() else {
+        panic!("no grants");
+    };
+    assert!(grants.is_empty(), "{grants:?}");
+    assert_eq!(audited(&mut client, "Import").len(), 1);
+    assert!(check(&mut client).ok);
+
+    // One item too many for the store, and nothing of the file goes in.
+    for (misfit, why) in [
+        (
+            an_item("big", vec![0; MAX_SECRET + 1]),
+            "the secret is too large",
+        ),
+        (
+            an_item(&"l".repeat(MAX_LABEL + 1), Vec::new()),
+            "the label is too long",
+        ),
+    ] {
+        let backup = contents_of(default, vec![an_item("fine", b"f".to_vec()), misfit]);
+        let contents = frame::encode(&backup).unwrap();
+        if contents.len() > MAX_SECRET + 4096 {
+            // Larger than one request, and still read: it comes as a file.
+            assert!(contents.len() > MAX_FRAME);
+        }
+        let refused = import_plain(&mut client, &daemon, &contents).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Invalid);
+        assert!(refused.msg.ends_with(why), "{}", refused.msg);
+    }
+    assert_eq!(listed(&mut client).1.len(), 2);
+
+    // An encrypted backup is not mistaken for contents in the clear, and
+    // neither is anything else.
+    let sealed = daemon.file("sealed");
+    export(&mut client, &sealed, Some("a passphrase")).unwrap();
+    let refused = import_plain(&mut client, &daemon, &everything(&sealed)).unwrap_err();
+    assert_eq!(
+        (refused.code, refused.msg.as_str()),
+        (
+            ErrorCode::Invalid,
+            "the file is an encrypted backup and no passphrase came with it"
+        )
+    );
+    let refused =
+        import_plain(&mut client, &daemon, b"{\"format\": \"vaultd-export\"}").unwrap_err();
+    assert_eq!(
+        (refused.code, refused.msg.as_str()),
+        (ErrorCode::Invalid, "this is not a vaultd backup")
+    );
+
+    // The same rules as for a backup: the password, typed a moment ago.
+    let mut stranger = daemon.connect();
+    let refused = import_plain(
+        &mut stranger,
+        &daemon,
+        &frame::encode(&contents_of(default, Vec::new())).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NeedsConsent);
 }
 
 #[test]

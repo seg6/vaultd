@@ -287,7 +287,7 @@ impl Rig {
             Change::Delete(id) => client.call(Call::DeleteItem(ById { id: *id })),
             Change::Seed => client.call_with_fd(
                 Call::Import(Import {
-                    passphrase: Secret::from("the passphrase of the seed"),
+                    passphrase: Some(Secret::from("the passphrase of the seed")),
                     grants: true,
                 }),
                 Some(self.backup().as_fd()),
