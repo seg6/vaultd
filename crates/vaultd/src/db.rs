@@ -2,9 +2,10 @@
 //! or a plaintext.
 
 use std::cell::Cell;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use vaultd_proto::Id;
@@ -81,7 +82,21 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 ";
 
+/// The format this code writes. It goes up whenever a store written by
+/// this version could not be read by the one before.
 pub const FORMAT_VERSION: u8 = 1;
+
+/// One step from a format to the next. It runs inside the transaction that
+/// brings a store up to date, so it either happens or does not.
+pub struct Step {
+    pub from: u8,
+    pub run: fn(&Connection) -> rusqlite::Result<()>,
+}
+
+/// How a store of each older format becomes the next one. Format 1 is the
+/// first, so there is nothing here yet. A step, once released, is never
+/// changed: stores out there have been through it.
+pub const STEPS: &[Step] = &[];
 
 pub const SLOT_PASSWORD: i64 = 0;
 pub const SLOT_FIDO2: i64 = 1;
@@ -167,12 +182,34 @@ impl Db {
             .mode(0o600)
             .open(path)?;
 
+        Db::open_as(path, FORMAT_VERSION, STEPS)
+    }
+
+    /// [`Db::open`] for a given current format and the steps that lead to
+    /// it, so the machinery can be tested before a second format exists.
+    fn open_as(path: &Path, current: u8, steps: &[Step]) -> Result<Db> {
         let conn = Connection::open(path)?;
+        // Before anything is written: a store from a newer version is left
+        // exactly as it was found.
+        let found = Self::format_of(&conn)?;
+        if let Some(found) = found
+            && found > current
+        {
+            return Err(Error::invalid(format!(
+                "the store has format {found} and this version reads up to {current}; \
+                 it was written by a newer vaultd"
+            )));
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         // Overwrite deleted rows instead of leaving them in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
+        if let Some(found) = found
+            && found < current
+        {
+            Self::bring_up(&conn, path, found, current, steps)?;
+        }
         conn.execute_batch(SCHEMA)?;
         Ok(Db {
             conn,
@@ -180,6 +217,90 @@ impl Db {
             failed: Cell::new(false),
             changes: Cell::new(0),
         })
+    }
+
+    /// The format a store says it has. `None` for a file that holds no
+    /// store yet.
+    fn format_of(conn: &Connection) -> Result<Option<u8>> {
+        let has_meta: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_meta {
+            return Ok(None);
+        }
+        let format: Option<Vec<u8>> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match format.as_deref() {
+            None => Ok(None),
+            Some([format]) if *format >= 1 => Ok(Some(*format)),
+            Some(_) => Err(Error::Corrupt("format version")),
+        }
+    }
+
+    /// Where the store is copied before it is changed to a newer format.
+    pub fn aside(path: &Path, format: u8) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(format!(".format-{format}"));
+        path.with_file_name(name)
+    }
+
+    /// Takes a store from format `found` to `current`, after copying the
+    /// file aside. Every step and the new version number are one
+    /// transaction.
+    fn bring_up(
+        conn: &Connection,
+        path: &Path,
+        found: u8,
+        current: u8,
+        steps: &[Step],
+    ) -> Result<()> {
+        // Everything into the main file, so the copy is the whole store.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let aside = Self::aside(path, found);
+        let mut copy = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&aside)?;
+        io::copy(&mut File::open(path)?, &mut copy)?;
+        copy.sync_all()?;
+
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let stepped = (|| {
+            for format in found..current {
+                let step = steps
+                    .iter()
+                    .find(|step| step.from == format)
+                    .ok_or(Error::Corrupt("format version"))?;
+                (step.run)(conn)?;
+            }
+            conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'format'",
+                [&[current][..]],
+            )?;
+            Ok(())
+        })();
+        match stepped {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                eprintln!(
+                    "vaultd: the store was brought from format {found} to {current}; \
+                     the old one is kept as {}",
+                    aside.display()
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     /// Starts a transaction, or joins the one that is open. Every `begin`
@@ -706,5 +827,127 @@ mod tests {
         // And the next transaction starts clean.
         db.transaction(|db| db.meta_set("g", b"7")).unwrap();
         assert_eq!(db.meta_get("g").unwrap().as_deref(), Some(&b"7"[..]));
+    }
+
+    /// An empty store of format 1 in a directory of its own.
+    fn store(name: &str) -> (TempDir, PathBuf) {
+        let dir = TempDir::new(name);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("store.db");
+        let db = Db::open_as(&path, 1, &[]).unwrap();
+        db.meta_set("format", &[1]).unwrap();
+        db.meta_set("kept", b"from format 1").unwrap();
+        (dir, path)
+    }
+
+    fn format(path: &Path) -> Vec<u8> {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("SELECT value FROM meta WHERE key = 'format'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn has_table(path: &Path, name: &str) -> bool {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
+            [name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    const TWO_STEPS: &[Step] = &[
+        Step {
+            from: 1,
+            run: |conn| conn.execute_batch("CREATE TABLE second (x INTEGER)"),
+        },
+        Step {
+            from: 2,
+            run: |conn| conn.execute_batch("CREATE TABLE third (x INTEGER)"),
+        },
+    ];
+
+    #[test]
+    fn a_store_from_a_newer_version_is_refused_and_left_as_it_was() {
+        let (_dir, path) = store("db-newer");
+        {
+            let db = Db::open_as(&path, 1, &[]).unwrap();
+            db.meta_set("format", &[9]).unwrap();
+            db.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let Err(err) = Db::open_as(&path, 1, &[]) else {
+            panic!("a newer store was opened");
+        };
+        let message = err.to_string();
+        assert!(message.contains("format 9"), "{message}");
+        assert!(message.contains("newer vaultd"), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!Db::aside(&path, 9).exists());
+    }
+
+    #[test]
+    fn an_older_store_is_brought_up_step_by_step_and_a_copy_is_kept() {
+        let (_dir, path) = store("db-older");
+        let db = Db::open_as(&path, 3, TWO_STEPS).unwrap();
+        assert_eq!(db.meta_get("format").unwrap().as_deref(), Some(&[3][..]));
+        assert_eq!(
+            db.meta_get("kept").unwrap().as_deref(),
+            Some(&b"from format 1"[..])
+        );
+        drop(db);
+        assert!(has_table(&path, "second") && has_table(&path, "third"));
+
+        // The copy is the store as it was, and opens as that.
+        let aside = Db::aside(&path, 1);
+        assert_eq!(
+            aside.file_name().unwrap().to_str(),
+            Some("store.db.format-1")
+        );
+        assert_eq!(format(&aside), [1]);
+        assert!(!has_table(&aside, "second"));
+        let mode = std::fs::metadata(&aside).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777,
+            0o600
+        );
+
+        // Opening again changes nothing more.
+        drop(Db::open_as(&path, 3, TWO_STEPS).unwrap());
+        assert_eq!(format(&path), [3]);
+    }
+
+    #[test]
+    fn a_step_that_fails_leaves_the_store_in_its_old_format() {
+        let (_dir, path) = store("db-failing");
+        let steps = [
+            Step {
+                from: 1,
+                run: |conn| conn.execute_batch("CREATE TABLE second (x INTEGER)"),
+            },
+            Step {
+                from: 2,
+                run: |conn| conn.execute_batch("CREATE TABLE meta (again INTEGER)"),
+            },
+        ];
+        assert!(Db::open_as(&path, 3, &steps).is_err());
+        assert_eq!(format(&path), [1]);
+        assert!(!has_table(&path, "second"));
+
+        // So does a format nothing leads away from.
+        assert!(matches!(
+            Db::open_as(&path, 3, &steps[..1]),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(format(&path), [1]);
+        assert!(!has_table(&path, "second"));
+
+        // With the steps that work, the same store comes up.
+        drop(Db::open_as(&path, 3, TWO_STEPS).unwrap());
+        assert_eq!(format(&path), [3]);
     }
 }

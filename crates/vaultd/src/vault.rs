@@ -192,8 +192,10 @@ impl Vault {
 
         if let Some(id) = vault.db.meta_get("store_id")? {
             let format = vault.db.meta_get("format")?;
+            // Opening the database has brought an older store up to date
+            // and refused a newer one.
             if format.as_deref() != Some(&[db::FORMAT_VERSION]) {
-                return Err(Error::invalid("the store was written by a newer version"));
+                return Err(Error::Corrupt("format version"));
             }
             vault.store_id = Some(id.try_into().map_err(|_| Error::Corrupt("store id"))?);
 
