@@ -16,7 +16,7 @@ use vaultd_proto::{
     Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
     ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, GetSecretFor, Id, Init,
     ItemRef, Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret,
-    SetAlias, SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState,
+    SetAlias, SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState, UpdateItem,
 };
 
 use crate::output::{Paint, fields, short, table, time, word};
@@ -272,6 +272,13 @@ enum ItemCommand {
         /// Attribute the item must have (repeatable)
         #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
         attrs: Vec<(String, String)>,
+    },
+    /// Change an item's label
+    Rename {
+        /// Item id
+        item: String,
+        /// New label
+        label: String,
     },
     /// Delete an item
     Rm {
@@ -944,6 +951,18 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
                 }
                 other => return Err(unexpected(&other).into()),
             }
+        }
+        ItemCommand::Rename { item, label } => {
+            let id = item_id(session, &item)?;
+            session.request(|| {
+                Call::UpdateItem(UpdateItem {
+                    id,
+                    label: Some(label.clone()),
+                    attrs: None,
+                    secret: None,
+                    content_type: None,
+                })
+            })?;
         }
         ItemCommand::Rm { item } => {
             let id = item_id(session, &item)?;

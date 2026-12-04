@@ -178,6 +178,10 @@ Print the secret of an item. Name the item by id, or select it with
 The attributes must match exactly one item. vaultctl adds a newline only
 when standard output is a terminal.
 .TP
+.BI "item rename " "ITEM LABEL"
+Change the label of an item. The attributes and the secret stay as they
+are.
+.TP
 .BI "item rm " ITEM
 Delete an item.
 .SS SSH keys

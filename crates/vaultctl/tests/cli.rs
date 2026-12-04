@@ -204,6 +204,16 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
             .contains("chain intact")
     );
 
+    let renamed = daemon.with_password(&["item", "rename", &id[..12], "Post"], "pw\n");
+    assert!(renamed.is_empty(), "{renamed}");
+    let list = daemon.with_password(&["item", "list"], "pw\n");
+    assert!(list.contains("Post") && !list.contains("Mail"), "{list}");
+    let shown = daemon.with_password(&["item", "show", &id], "pw\n");
+    assert!(
+        shown.contains("service=mail"),
+        "the attributes stay: {shown}"
+    );
+
     daemon.with_password(&["item", "rm", &id], "pw\n");
     assert!(
         !daemon
