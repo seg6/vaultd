@@ -14,13 +14,14 @@
 //! so the store is also locked when logind says the user's last session is
 //! gone.
 
+use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use vaultd_proto::{Call, Client};
+use vaultd_proto::{Call, Client, ClientError};
 use zbus::blocking::{Connection, MessageIterator, connection};
 use zbus::zvariant::Value;
 use zbus::{MatchRule, message};
@@ -47,21 +48,48 @@ pub struct Watch {
 const LOCK_WITHIN: Duration = Duration::from_secs(3);
 
 /// Asks the core to drop its keys, on a connection of its own so it works
-/// whatever the rest of the service is doing. True when the core did in
-/// time.
-pub fn lock(socket: &Path) -> bool {
+/// whatever the rest of the service is doing. Why not, when the core did
+/// not in time.
+pub fn lock(socket: &Path) -> Result<(), String> {
     let socket = socket.to_owned();
     let (done, outcome) = mpsc::channel();
     // On a thread of its own: a core that is stopped or being shut down
     // may accept the connection and never answer.
-    let asked = thread::Builder::new().name("lock".into()).spawn(move || {
-        let locked = match Client::connect(&socket, "vault-session") {
-            Ok((mut core, _)) => core.call(Call::Lock).is_ok(),
-            Err(_) => false,
-        };
-        let _ = done.send(locked);
-    });
-    asked.is_ok() && outcome.recv_timeout(LOCK_WITHIN).unwrap_or(false)
+    thread::Builder::new()
+        .name("lock".into())
+        .spawn(move || {
+            let locked = Client::connect(&socket, "vault-session")
+                .and_then(|(mut core, _)| core.call(Call::Lock))
+                .map(drop)
+                .map_err(|err| match err {
+                    ClientError::Io(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        "vaultd is not running".to_owned()
+                    }
+                    other => other.to_string(),
+                });
+            let _ = done.send(locked);
+        })
+        .map_err(|err| err.to_string())?;
+    outcome.recv_timeout(LOCK_WITHIN).unwrap_or_else(|_| {
+        Err(format!(
+            "vaultd did not answer within {} s",
+            LOCK_WITHIN.as_secs()
+        ))
+    })
+}
+
+/// Locks the store and says how that went. `when` finishes the sentence:
+/// "on exit", "before sleep".
+pub fn lock_and_say(socket: &Path, when: &str) {
+    match lock(socket) {
+        Ok(()) => eprintln!("vault-session: locked the store {when}"),
+        Err(why) => eprintln!("vault-session: cannot lock the store {when}: {why}"),
+    }
 }
 
 /// Asks logind to wait for us before sleeping. The lock is held for as
@@ -105,12 +133,6 @@ fn logged_out(system: &Connection, user: &str) -> bool {
     }
 }
 
-fn lock_or_say(socket: &Path, when: &str) {
-    if !lock(socket) {
-        eprintln!("vault-session: cannot lock the store {when}");
-    }
-}
-
 fn watch(system: &Connection, socket: &Path, what: &Watch) -> zbus::Result<()> {
     let rule = MatchRule::builder()
         .msg_type(message::Type::Signal)
@@ -139,7 +161,7 @@ fn watch(system: &Connection, socket: &Path, what: &Watch) -> zbus::Result<()> {
                     continue;
                 };
                 if going_down {
-                    lock_or_say(socket, "before sleep");
+                    lock_and_say(socket, "before sleep");
                     // Closing the descriptor tells logind to go ahead.
                     held = None;
                 } else {
@@ -149,7 +171,7 @@ fn watch(system: &Connection, socket: &Path, what: &Watch) -> zbus::Result<()> {
             // Anybody's session: whether it was this user's last one is
             // logind's to say.
             Some("SessionRemoved") if what.logout && logged_out(system, &user) => {
-                lock_or_say(socket, "after logout");
+                lock_and_say(socket, "after logout");
             }
             _ => {}
         }
@@ -203,12 +225,18 @@ mod tests {
         let _mute = UnixListener::bind(&socket).unwrap();
 
         let started = Instant::now();
-        assert!(!lock(&socket));
+        assert_eq!(
+            lock(&socket),
+            Err("vaultd did not answer within 3 s".to_owned())
+        );
         assert!(started.elapsed() < LOCK_WITHIN * 2);
 
         // And one that is not there at all is not waited for either.
         let started = Instant::now();
-        assert!(!lock(&dir.join("nothing")));
+        assert_eq!(
+            lock(&dir.join("nothing")),
+            Err("vaultd is not running".to_owned())
+        );
         assert!(started.elapsed() < LOCK_WITHIN);
         std::fs::remove_dir_all(&dir).unwrap();
     }

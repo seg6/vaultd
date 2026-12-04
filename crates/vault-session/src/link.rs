@@ -8,7 +8,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -28,8 +28,9 @@ pub enum Notice {
 
 #[derive(Debug)]
 pub enum LinkError {
-    /// The core cannot be reached.
-    Down(String),
+    /// The core cannot be reached. Why, when it is more than that nothing
+    /// is listening on the socket.
+    Down(Option<String>),
     /// The core answered with an error.
     Refused(ErrorBody),
 }
@@ -40,11 +41,37 @@ struct Live {
     generation: u64,
 }
 
+/// What was last said about the core, so each change is said once.
+const UNKNOWN: u8 = 0;
+const REACHED: u8 = 1;
+const LOST: u8 = 2;
+const UNREACHABLE: u8 = 3;
+
 struct Shared {
     path: PathBuf,
     live: Mutex<Option<Live>>,
     connections: AtomicU64,
     notices: Sender<Notice>,
+    /// One of the states above.
+    said: AtomicU8,
+}
+
+/// Why the core cannot be reached, in the words a client is given. A
+/// socket that is not there or that nobody listens on needs no more words
+/// than that the core is not running.
+fn down(err: &ClientError) -> LinkError {
+    match err {
+        ClientError::Io(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            LinkError::Down(None)
+        }
+        ClientError::Io(err) => LinkError::Down(Some(err.to_string())),
+        other => LinkError::Down(Some(other.to_string())),
+    }
 }
 
 #[derive(Clone)]
@@ -58,7 +85,53 @@ impl Link {
             live: Mutex::new(None),
             connections: AtomicU64::new(0),
             notices,
+            said: AtomicU8::new(UNKNOWN),
         }))
+    }
+
+    /// Connects now rather than with the first request, so that a core
+    /// that is not there is said at once, and its events are heard from
+    /// the start.
+    pub fn reach(&self) {
+        let mut live = self.live();
+        if live.is_none()
+            && let Ok(connected) = self.connect()
+        {
+            *live = Some(connected);
+        }
+    }
+
+    /// Says in the log when the core comes and goes: once each time, not
+    /// for every request that finds it gone.
+    fn say(&self, now: u8, err: Option<&LinkError>) {
+        let before = self.0.said.swap(now, Ordering::Relaxed);
+        if before == now {
+            return;
+        }
+        let path = self.0.path.display();
+        match now {
+            REACHED if before != UNKNOWN => {
+                eprintln!("vault-session: connected to vaultd at {path} again");
+            }
+            LOST => eprintln!("vault-session: vaultd went away. The next request connects again."),
+            UNREACHABLE => {
+                let why = match err {
+                    Some(LinkError::Down(Some(why))) => format!(" ({why})"),
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "vault-session: cannot reach vaultd at {path}{why}. Requests fail until it is \
+                     running."
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The connection ended under a request or the watcher.
+    fn lost(&self) {
+        self.say(LOST, None);
+        self.notify(Notice::Lost);
     }
 
     /// The core's socket.
@@ -95,8 +168,8 @@ impl Link {
             (Err(ClientError::Server(body)), Ok(())) => Err(LinkError::Refused(body)),
             (Err(err), _) | (_, Err(err)) => {
                 *live = None;
-                self.notify(Notice::Lost);
-                Err(LinkError::Down(err.to_string()))
+                self.lost();
+                Err(down(&err))
             }
         }
     }
@@ -110,20 +183,29 @@ impl Link {
     }
 
     fn connect(&self) -> Result<Live, LinkError> {
-        let down = |err: &dyn std::fmt::Display| LinkError::Down(err.to_string());
+        let connected = self.try_connect();
+        match &connected {
+            Ok(_) => self.say(REACHED, None),
+            Err(err) => self.say(UNREACHABLE, Some(err)),
+        }
+        connected
+    }
+
+    fn try_connect(&self) -> Result<Live, LinkError> {
+        let failed = |err: &dyn std::fmt::Display| LinkError::Down(Some(err.to_string()));
         let (mut client, _) = Client::connect_on(&self.0.path, CLIENT_NAME, Channel::Relayed)
-            .map_err(|e| down(&e))?;
-        client.call(Call::Subscribe).map_err(|e| down(&e))?;
+            .map_err(|err| down(&err))?;
+        client.call(Call::Subscribe).map_err(|err| down(&err))?;
         let generation = self.0.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let socket = client
             .as_fd()
             .try_clone_to_owned()
-            .map_err(|err| down(&err))?;
+            .map_err(|err| failed(&err))?;
         let link = self.clone();
         thread::Builder::new()
             .name("core-events".into())
             .spawn(move || link.watch(socket, generation))
-            .map_err(|err| down(&err))?;
+            .map_err(|err| failed(&err))?;
         Ok(Live { client, generation })
     }
 
@@ -142,7 +224,7 @@ impl Link {
             };
             if self.drain(&mut current.client).is_err() {
                 *live = None;
-                self.notify(Notice::Lost);
+                self.lost();
                 return;
             }
         }

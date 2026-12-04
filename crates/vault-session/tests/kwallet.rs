@@ -901,17 +901,16 @@ fn another_programs_entry_waits_for_the_user() {
     assert!(access.ops.read && !access.ops.write);
     assert_eq!(access.labels, ["mail/ada"]);
 
-    // Allowed for one read, the call that waited carries the value, and
-    // the next read asks again.
-    rig.stub
-        .will(&[Answer::Allow(Lifetime::Once), Answer::Deny]);
+    // Allowed for one request, the call that waited carries the value,
+    // and a read that follows at once is part of the same request.
+    rig.stub.will(&[Answer::Allow(Lifetime::Once)]);
     assert_eq!(app.read_password(handle, "mail", "ada"), "theirs");
-    assert_eq!(app.read_password(handle, "mail", "ada"), "");
-    assert_eq!(rig.stub.seen().len(), 3);
+    assert_eq!(app.read_password(handle, "mail", "ada"), "theirs");
+    assert_eq!(rig.stub.seen().len(), 2);
 
     rig.stub.will(&[Answer::Allow(Lifetime::Once)]);
     assert_eq!(app.read_map(handle, "mail", "form"), qmap(&[("a", "1")]));
-    assert_eq!(rig.stub.seen().len(), 4);
+    assert_eq!(rig.stub.seen().len(), 3);
 
     // Writing over it is asked about as well.
     rig.stub.will(&[Answer::Deny]);
@@ -921,8 +920,8 @@ fn another_programs_entry_waits_for_the_user() {
     assert_eq!(app.write_password(handle, "mail", "ada", "mine"), 0);
     assert_eq!(rig.admin_secret(item).as_deref(), Some("mine"));
     let seen = rig.stub.seen();
-    assert_eq!(seen.len(), 6);
-    let PromptWhat::Access(access) = &seen[5].what else {
+    assert_eq!(seen.len(), 5);
+    let PromptWhat::Access(access) = &seen[4].what else {
         panic!("not an access prompt");
     };
     assert!(access.ops.write);
@@ -935,7 +934,7 @@ fn another_programs_entry_waits_for_the_user() {
     rig.stub.will(&[Answer::Allow(Lifetime::Once)]);
     assert_eq!(remove(), 0);
     assert!(rig.admin_secret(form).is_none());
-    assert_eq!(rig.stub.seen().len(), 8);
+    assert_eq!(rig.stub.seen().len(), 7);
 
     // A folder goes with the entries that are the caller's to remove
     // and with no others: nobody is asked once for each.
@@ -944,7 +943,7 @@ fn another_programs_entry_waits_for_the_user() {
     assert!(!app.kw::<_, bool>("removeFolder", &(handle, "mixed", APP)));
     assert!(!app.has_entry(handle, "mixed", "mine"));
     assert_eq!(rig.admin_secret(kept).as_deref(), Some("kept"));
-    assert_eq!(rig.stub.seen().len(), 8);
+    assert_eq!(rig.stub.seen().len(), 7);
 }
 
 #[test]

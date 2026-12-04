@@ -61,6 +61,10 @@ one run to the next.
 - Cancelling the prompt makes secret-tool exit with status 1 at once.
 - `search` lists locked items without their secrets. It prompts only
   with `--unlock`.
+- `clear` deletes only items the run may already use, so an item stored
+  by an earlier run stays, with no prompt and no error. libsecret never
+  asks to unlock before it deletes. Remove such an item with
+  `vaultctl item rm`.
 
 Test: `secret_tool_stores_and_reads`.
 

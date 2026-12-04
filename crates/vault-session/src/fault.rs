@@ -4,10 +4,24 @@ use vaultd_proto::ErrorCode;
 
 use crate::link::LinkError;
 
+/// What a client is told when the core cannot be reached.
+const UNAVAILABLE: &str = "vaultd is not running. Run `vaultctl doctor` for details.";
+
+/// What a client is told when it needs the user's leave to read an item.
+pub const NOT_ALLOWED_TO_READ: &str =
+    "this program needs your approval to read this item. Call Unlock to ask for it.";
+
+/// What a client is told when the user did not agree to a change.
+pub const NOT_ALLOWED_TO_CHANGE: &str = "the change to this item was not allowed";
+
 #[derive(Debug)]
 pub enum Fault {
-    /// The object cannot be used until it is unlocked.
+    /// The store is locked.
     IsLocked,
+    /// The store is open, and the caller needs the user's leave for the
+    /// object. Clients know only the name of `IsLocked` for this, and
+    /// answer it with `Unlock`, which asks.
+    NotAllowed(&'static str),
     NoSession,
     NoSuchObject,
     UnknownMethod,
@@ -19,15 +33,16 @@ pub enum Fault {
     AccessDenied(String),
     LimitsExceeded(String),
     Failed(String),
-    /// The core cannot be reached.
-    Unavailable(String),
+    /// The core cannot be reached, and why when it is more than that
+    /// nothing is listening.
+    Unavailable(Option<String>),
 }
 
 impl Fault {
     /// The D-Bus error name.
     pub fn name(&self) -> &'static str {
         match self {
-            Fault::IsLocked => "org.freedesktop.Secret.Error.IsLocked",
+            Fault::IsLocked | Fault::NotAllowed(_) => "org.freedesktop.Secret.Error.IsLocked",
             Fault::NoSession => "org.freedesktop.Secret.Error.NoSession",
             Fault::NoSuchObject => "org.freedesktop.Secret.Error.NoSuchObject",
             Fault::UnknownMethod => "org.freedesktop.DBus.Error.UnknownMethod",
@@ -44,7 +59,8 @@ impl Fault {
 
     pub fn message(&self) -> String {
         match self {
-            Fault::IsLocked => "the object is locked and must be unlocked first".into(),
+            Fault::IsLocked => "the store is locked and must be unlocked first".into(),
+            Fault::NotAllowed(msg) => (*msg).into(),
             Fault::NoSession => "the session does not exist".into(),
             Fault::NoSuchObject => "no such object".into(),
             Fault::UnknownMethod => "no such method".into(),
@@ -56,7 +72,8 @@ impl Fault {
             | Fault::AccessDenied(msg)
             | Fault::LimitsExceeded(msg)
             | Fault::Failed(msg) => msg.clone(),
-            Fault::Unavailable(msg) => format!("vaultd is not available: {msg}"),
+            Fault::Unavailable(None) => UNAVAILABLE.into(),
+            Fault::Unavailable(Some(why)) => format!("{UNAVAILABLE} ({why})"),
         }
     }
 }
@@ -64,12 +81,14 @@ impl Fault {
 impl From<LinkError> for Fault {
     fn from(err: LinkError) -> Fault {
         let body = match err {
-            LinkError::Down(msg) => return Fault::Unavailable(msg),
+            LinkError::Down(why) => return Fault::Unavailable(why),
             LinkError::Refused(body) => body,
         };
         match body.code {
-            // To a client both mean the same: unlock, then try again.
-            ErrorCode::Locked | ErrorCode::NeedsConsent => Fault::IsLocked,
+            // To a client both mean the same: unlock, then try again. The
+            // message says which it is.
+            ErrorCode::Locked => Fault::IsLocked,
+            ErrorCode::NeedsConsent => Fault::NotAllowed(NOT_ALLOWED_TO_READ),
             ErrorCode::Denied => Fault::AccessDenied(body.msg),
             ErrorCode::NotFound => Fault::NoSuchObject,
             ErrorCode::Invalid => Fault::InvalidArgs(body.msg),

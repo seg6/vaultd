@@ -138,6 +138,8 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
         logind::spawn(options.socket.clone(), watch.clone());
     }
     ready();
+    // After saying it serves: a core that is not there is said next.
+    link.reach();
     let prompt = options.prompt.clone().or_else(installed_prompt);
     let mut service = Service::new(bus, link, display(), prompt);
     if options.kwallet {

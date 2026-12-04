@@ -19,16 +19,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vaultd_proto::{
-    Access, Attrs, ById, Call, CollectionInfo, CollectionRef, ConsentState, ConsentWhat,
-    CreateCollection, CreateItem, ErrorCode, Event, Id, ItemRef, Lifetime, ListItems, MetadataMode,
-    Ops, Reply, RequestAccess, Search, Secret, StartConsent, UpdateItem,
+    Access, Attrs, ById, Call, CollectionInfo, CollectionRef, ConsentInfo, ConsentState,
+    ConsentWhat, CreateCollection, CreateItem, ErrorCode, Event, Id, ItemRef, Lifetime, ListItems,
+    MetadataMode, Ops, Reply, RequestAccess, Search, Secret, StartConsent, UpdateItem,
 };
 use zbus::blocking::Connection;
 use zbus::message::{Flags, Message};
 use zbus::zvariant::{DynamicType, ObjectPath, OwnedObjectPath, OwnedValue, Type, Value};
 
 use crate::dh;
-use crate::fault::Fault;
+use crate::fault::{self, Fault};
 use crate::introspect;
 use crate::link::{Link, LinkError, Notice};
 use crate::paths::{self, Folder, Named, Target};
@@ -95,6 +95,8 @@ struct Peer {
     /// The process that opened the client's bus connection, as the bus
     /// reported it.
     pidfd: OwnedFd,
+    /// Who it is, for the log.
+    program: String,
     sessions: usize,
     /// Items this client was last told are unlocked, so it can be told when
     /// that stops being true.
@@ -199,6 +201,57 @@ where
 fn unexpected(reply: Reply) -> Fault {
     eprintln!("vault-session: unexpected reply from vaultd: {reply:?}");
     Fault::Failed("unexpected reply from vaultd".into())
+}
+
+/// The same for a caller that passes the core's errors on.
+fn odd(reply: Reply) -> LinkError {
+    unexpected(reply);
+    LinkError::Refused(vaultd_proto::ErrorBody::new(
+        ErrorCode::Internal,
+        "unexpected reply from vaultd".to_owned(),
+    ))
+}
+
+/// The program behind a pidfd, as the log names it: its path and its
+/// process. The pidfd is only read here, to say who, never to decide.
+fn program(pidfd: &OwnedFd) -> String {
+    let fdinfo = format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd());
+    let pid = std::fs::read_to_string(fdinfo).ok().and_then(|info| {
+        info.lines()
+            .find_map(|line| line.strip_prefix("Pid:"))
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+            .filter(|pid| *pid > 0)
+    });
+    let Some(pid) = pid else {
+        return "a program that has exited".to_owned();
+    };
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => format!("{} (pid {pid})", exe.display()),
+        Err(_) => format!("pid {pid}"),
+    }
+}
+
+/// What a request is for, as the log says it: "read \"npm\"", "unlock
+/// the store".
+fn wanted(what: &ConsentWhat, names: &[String]) -> String {
+    let ConsentWhat::Access(access) = what else {
+        return "unlock the store".to_owned();
+    };
+    let mut verbs = Vec::new();
+    if access.ops.read {
+        verbs.push("read");
+    }
+    if access.ops.write {
+        verbs.push("change");
+    }
+    if access.ops.delete {
+        verbs.push("delete");
+    }
+    let objects = match names {
+        [one] => one.clone(),
+        _ => format!("{} items", access.items.len()),
+    };
+    format!("{} {objects}", verbs.join(" and "))
 }
 
 fn item_path(item: &ItemRef) -> ObjectPath<'static> {
@@ -401,6 +454,7 @@ impl Service {
         self.peers.insert(
             sender.to_owned(),
             Peer {
+                program: program(&pidfd),
                 pidfd,
                 sessions: 0,
                 unlocked: HashSet::new(),
@@ -1090,7 +1144,7 @@ impl Service {
                 self.told(sender, &item);
                 Ok(item)
             }
-            other => Err(LinkError::Down(format!("unexpected reply: {other:?}"))),
+            other => Err(odd(other)),
         }
     }
 
@@ -1181,13 +1235,17 @@ impl Service {
         match member {
             "Prompt" => {
                 let _window: String = args(rq.msg)?;
-                let started = asking.consent.is_some();
-                // The answer to this call only says the prompt is on its
-                // way. The outcome is the Completed signal.
-                self.reply(rq.msg, &());
-                if !started {
-                    self.start(name);
+                if asking.consent.is_some() {
+                    self.reply(rq.msg, &());
+                    return Ok(());
                 }
+                // A request the core refuses outright fails this call with
+                // the core's reason. Otherwise the answer only says the
+                // prompt is on its way, and the outcome is the Completed
+                // signal that follows it.
+                let info = self.consent(name)?;
+                self.reply(rq.msg, &());
+                self.asked(name, info);
                 Ok(())
             }
             "Dismiss" => {
@@ -1202,26 +1260,124 @@ impl Service {
         }
     }
 
-    /// Has the core ask the user.
+    /// Has the core ask the user, for a request whose call waits for the
+    /// outcome.
     fn start(&mut self, name: &str) {
+        if let Ok(info) = self.consent(name) {
+            self.asked(name, info);
+        }
+    }
+
+    /// Puts a request to the core. A refusal is logged and ends the
+    /// request: a call waiting on it fails with the core's reason, and for
+    /// a prompt object the reason is returned, for its `Prompt` call to
+    /// fail with.
+    fn consent(&mut self, name: &str) -> Result<ConsentInfo, Fault> {
         let Some(asking) = self.asking.get(name) else {
-            return;
+            return Err(Fault::NoSuchObject);
         };
         let owner = asking.owner.clone();
         let start = StartConsent {
             what: asking.what.clone(),
             display: self.display_now(),
         };
-        match self.ask(&owner, Call::StartConsent(start)) {
-            Ok(Reply::Consent(info)) if info.state == ConsentState::Pending => {
+        let fault = match self.ask(&owner, Call::StartConsent(start)) {
+            Ok(Reply::Consent(info)) => return Ok(info),
+            Ok(other) => unexpected(other),
+            Err(err) => Fault::from(err),
+        };
+        let Some(asking) = self.asking.remove(name) else {
+            return Err(fault);
+        };
+        self.say_refused(&asking, &fault.message());
+        match asking.job {
+            Job::Held(msg, _) => self.fail(&msg, &fault),
+            Job::Portal(waiting) => {
+                for retrieval in waiting {
+                    self.portal_reply(&retrieval.msg, PORTAL_CANCELLED);
+                }
+            }
+            Job::KWallet(waiting) => self.kwallet_decided(&asking.owner, waiting, false),
+            Job::Unlock(_) | Job::DeleteItem(_) | Job::CreateCollection(_) => {}
+        }
+        Err(fault)
+    }
+
+    /// Acts on what the core made of a request.
+    fn asked(&mut self, name: &str, info: ConsentInfo) {
+        match info.state {
+            ConsentState::Pending => {
+                // A program that asks for the same thing again is given
+                // the request that is already waiting, which was said.
+                let again = self.asking.values().any(|a| a.consent == Some(info.id));
                 if let Some(asking) = self.asking.get_mut(name) {
                     asking.consent = Some(info.id);
                 }
+                if !again {
+                    self.say_waiting(name, &info);
+                }
             }
-            // Nothing needed asking, or policy has already said no.
-            Ok(Reply::Consent(info)) => self.complete(name, info.state == ConsentState::Granted),
-            Ok(_) | Err(_) => self.complete(name, false),
+            // Nothing needed asking.
+            ConsentState::Granted => self.complete(name, true),
+            // Policy has already said no.
+            ConsentState::Denied | ConsentState::Dismissed => {
+                if let Some(asking) = self.asking.get(name) {
+                    self.say_refused(asking, "vaultd's policy does not allow it");
+                }
+                self.complete(name, false);
+            }
         }
+    }
+
+    /// One line in the log for a request the core turned down before
+    /// anyone was asked. The client may only see a dismissed prompt.
+    fn say_refused(&self, asking: &Asking, why: &str) {
+        let who = self
+            .peers
+            .get(&asking.owner)
+            .map_or("a program that has left the bus", |peer| {
+                peer.program.as_str()
+            });
+        let what = wanted(&asking.what, &self.names(asking));
+        eprintln!("vault-session: vaultd refused to let {who} {what}: {why}");
+    }
+
+    /// One line in the log for a request that waits for an answer. Without
+    /// a prompter nothing else shows that it does.
+    fn say_waiting(&self, name: &str, info: &ConsentInfo) {
+        let Some(asking) = self.asking.get(name) else {
+            return;
+        };
+        let id: String = info.id.to_string().chars().take(12).collect();
+        eprintln!(
+            "vault-session: waiting for consent: {} wants to {}. Answer with `vaultctl consent \
+             allow {id}` or `vaultctl consent deny {id}`.",
+            info.subject.exe,
+            wanted(&asking.what, &self.names(asking)),
+        );
+    }
+
+    /// The name of the item a request is about, when it is about one: its
+    /// label where this service may see it, or else its id.
+    fn names(&self, asking: &Asking) -> Vec<String> {
+        let ConsentWhat::Access(access) = &asking.what else {
+            return Vec::new();
+        };
+        let [id] = access.items.as_slice() else {
+            return Vec::new();
+        };
+        let given = match &asking.job {
+            Job::Held(_, Write::Create(new)) => Some(new.label.clone()),
+            _ => match self.link.call(Call::GetItem(ById { id: *id }), None) {
+                Ok(Reply::Item(item)) => item.meta.map(|meta| meta.label),
+                _ => None,
+            },
+        };
+        let short: String = id.to_string().chars().take(12).collect();
+        vec![match given.filter(|label| !label.is_empty()) {
+            Some(label) => format!("{label:?}"),
+            None => format!("item {short}"),
+        }]
     }
 
     /// Ends a request: runs its job if the user agreed and tells the client.
@@ -1258,19 +1414,37 @@ impl Service {
                 }
             }
             Job::DeleteItem(id) => {
-                let done = granted && self.ask(owner, Call::DeleteItem(ById { id })).is_ok();
+                let done = granted
+                    && match self.ask(owner, Call::DeleteItem(ById { id })) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            eprintln!(
+                                "vault-session: cannot delete item {id} after it was allowed: {}",
+                                Fault::from(err).message()
+                            );
+                            false
+                        }
+                    };
                 completed(self, !done, Value::from(""));
             }
             Job::CreateCollection(new) => {
                 let made = match granted.then(|| self.ask(owner, Call::CreateCollection(new))) {
                     Some(Ok(Reply::Collection(info))) => Some(op(paths::collection(&info.id))),
+                    Some(Err(err)) => {
+                        eprintln!(
+                            "vault-session: cannot create a collection after the store was \
+                             unlocked: {}",
+                            Fault::from(err).message()
+                        );
+                        None
+                    }
                     _ => None,
                 };
                 completed(self, made.is_none(), Value::from(made.unwrap_or_else(none)));
             }
             Job::Held(msg, write) => {
                 if !granted {
-                    self.fail(&msg, &Fault::IsLocked);
+                    self.fail(&msg, &Fault::NotAllowed(fault::NOT_ALLOWED_TO_CHANGE));
                     return;
                 }
                 match self.perform(owner, write.clone()) {
@@ -1420,7 +1594,7 @@ impl Service {
         };
         let found = match self.ask(sender, Call::Search(search))? {
             Reply::Items(items) => items,
-            other => return Err(LinkError::Down(format!("unexpected reply: {other:?}"))),
+            other => return Err(odd(other)),
         };
         // Only a key the caller may already read counts. An item somebody
         // else stored under the same name is not this program's key, and
@@ -1433,7 +1607,7 @@ impl Service {
         if let Some(item) = own {
             return match self.ask(sender, Call::GetSecret(ById { id: item.id }))? {
                 Reply::Secret(reply) => Ok(reply.secret),
-                other => Err(LinkError::Down(format!("unexpected reply: {other:?}"))),
+                other => Err(odd(other)),
             };
         }
         let mut bytes = vec![0u8; APP_KEY_BYTES];
@@ -1441,7 +1615,7 @@ impl Service {
         let key = Secret::new(bytes);
         let new = CreateItem {
             collection: CollectionRef::Alias("default".into()),
-            label: format!("Keyring key of the sandboxed program {app}"),
+            label: app.to_owned(),
             attrs,
             secret: key.clone(),
             content_type: "application/octet-stream".into(),
@@ -1640,7 +1814,11 @@ impl Service {
                         // The type lives among the attributes, which the
                         // caller has to be able to see to change one.
                         let kind = String::try_from(value).map_err(|_| bad())?;
-                        let mut attrs = item.meta.ok_or(Fault::IsLocked)?.attrs;
+                        let mut attrs = match item.meta {
+                            Some(meta) => meta.attrs,
+                            None if item.access == Access::Locked => return Err(Fault::IsLocked),
+                            None => return Err(Fault::NotAllowed(fault::NOT_ALLOWED_TO_READ)),
+                        };
                         attrs.insert(SCHEMA_ATTR.to_owned(), kind);
                         update.attrs = Some(attrs);
                     }

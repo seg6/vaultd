@@ -185,6 +185,12 @@ impl Rig {
     /// The same with a choice of front end. `prepare` is given the bus's
     /// address before any front end starts.
     fn build(name: &str, front: Front, prepare: impl FnOnce(&str)) -> Rig {
+        Rig::cooling(name, front, Duration::ZERO, prepare)
+    }
+
+    /// The same, with the core waiting `cooldown` after a refusal before
+    /// it asks for the same thing again.
+    fn cooling(name: &str, front: Front, cooldown: Duration, prepare: impl FnOnce(&str)) -> Rig {
         let dir = std::env::temp_dir().join(format!("vault-session-{name}-{}", Id::random()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -243,8 +249,7 @@ impl Rig {
                 audit_keep: None,
                 consent: Settings {
                     prompter,
-                    // No waiting between a refusal and the next request.
-                    cooldown: Duration::ZERO,
+                    cooldown,
                     ..Settings::default()
                 },
             },
@@ -594,10 +599,9 @@ impl App {
 }
 
 /// The name a prompt shows for the service that passed a request on: its
-/// program's file name. Here the service runs inside the test binary.
+/// program's path. Here the service runs inside the test binary.
 fn relay() -> String {
-    let exe = std::env::current_exe().unwrap();
-    exe.file_name().unwrap().to_string_lossy().into_owned()
+    std::env::current_exe().unwrap().display().to_string()
 }
 
 /// Where the portal would put request number `n`.
@@ -884,6 +888,137 @@ fn an_encrypted_session_carries_secrets_both_ways() {
     }
 }
 
+/// An error reply's name and message.
+fn failure(err: zbus::Error) -> (String, String) {
+    match err {
+        zbus::Error::MethodError(name, message, _) => {
+            (name.to_string(), message.unwrap_or_default())
+        }
+        other => panic!("not an error reply: {other}"),
+    }
+}
+
+#[test]
+fn a_refused_request_fails_with_the_reason() {
+    let mut rig = Rig::cooling("refused", Front::Here, Duration::from_secs(300), |_| {});
+    let item = rig.orphan("Bank", "0000");
+    let app = rig.app();
+    let read = |app: &App| {
+        app.bus
+            .call_method(
+                Some(NAME),
+                item.as_str(),
+                Some(ITEM),
+                "GetSecret",
+                &(app.session.clone(),),
+            )
+            .map(drop)
+            .map_err(failure)
+    };
+
+    // The store is open: the error has the name clients unlock for, and
+    // does not say that anything is locked.
+    assert_eq!(
+        read(&app),
+        Err((
+            IS_LOCKED.to_owned(),
+            "this program needs your approval to read this item. Call Unlock to ask for it."
+                .to_owned()
+        ))
+    );
+
+    // Turned down once, the core does not ask again for a while. The
+    // client hears why from its Prompt call, not a prompt dismissed in
+    // silence.
+    rig.stub.will(&[Answer::Deny]);
+    let (_, prompt) = app.unlock(&[&item]);
+    assert!(app.prompt(&prompt).0);
+    let (_, prompt) = app.unlock(&[&item]);
+    let (name, message) = failure(
+        app.bus
+            .call_method(Some(NAME), prompt.as_str(), Some(PROMPT), "Prompt", &("",))
+            .unwrap_err(),
+    );
+    assert_eq!(name, "org.freedesktop.DBus.Error.LimitsExceeded");
+    assert!(
+        message.starts_with("the last request was declined. Try again in "),
+        "{message}"
+    );
+    assert_eq!(
+        app.call(&prompt, PROMPT, "Prompt", &("",)).unwrap_err(),
+        NO_SUCH_OBJECT
+    );
+    assert_eq!(rig.stub.seen().len(), 1);
+
+    // A locked store is called locked.
+    rig.admin.call(Call::Lock).unwrap();
+    assert_eq!(
+        read(&app),
+        Err((
+            IS_LOCKED.to_owned(),
+            "the store is locked and must be unlocked first".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn clients_say_why_a_request_was_refused() {
+    let mut rig = Rig::cooling(
+        "refused-clients",
+        Front::Here,
+        Duration::from_secs(300),
+        |_| {},
+    );
+    rig.orphan("Bank", "0000");
+
+    if installed("secret-tool") {
+        let lookup = || {
+            rig.run(
+                Command::new("secret-tool").args(["lookup", "name", "Bank"]),
+                "",
+            )
+        };
+        rig.stub.will(&[Answer::Deny]);
+        let declined = lookup();
+        assert!(!declined.status.success(), "{declined:?}");
+        let refused = lookup();
+        assert!(!refused.status.success(), "{refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.starts_with("secret-tool: the last request was declined. Try again in "),
+            "{said}"
+        );
+    } else {
+        eprintln!("skipped: secret-tool is not installed");
+    }
+
+    let usable = Command::new("python3")
+        .args(["-c", "import secretstorage"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if usable {
+        let script = "import secretstorage\n\
+                      bus = secretstorage.dbus_init()\n\
+                      item = next(secretstorage.search_items(bus, {'name': 'Bank'}))\n\
+                      print(item.unlock())";
+        rig.stub.will(&[Answer::Deny]);
+        let declined = rig.run(Command::new("python3").args(["-c", script]), "");
+        assert_eq!(
+            String::from_utf8_lossy(&declined.stdout),
+            "True\n",
+            "{declined:?}"
+        );
+        let refused = rig.run(Command::new("python3").args(["-c", script]), "");
+        assert!(!refused.status.success(), "{refused:?}");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains("the last request was declined."), "{said}");
+    } else {
+        eprintln!("skipped: python3 with secretstorage is not installed");
+    }
+    assert_eq!(rig.stub.seen().len(), 2);
+}
+
 #[test]
 fn another_programs_item_is_locked_until_the_user_agrees() {
     let mut rig = Rig::start("locked-item");
@@ -1081,9 +1216,11 @@ fn a_locked_store_opens_through_a_prompt() {
     assert_eq!(unlocked_paths(result), vec![other.clone()]);
     assert_eq!(app.secret(&other).unwrap(), "0000");
     assert_eq!(rig.stub.seen().len(), 2);
-    // That grant was for one read, and the client was told the item
-    // locked again.
-    assert!(app.locked(&other, ITEM));
+    // That grant was for one request, whose reads come close together: the
+    // client may read the item again at once, and it stays unlocked for it
+    // that long.
+    assert!(!app.locked(&other, ITEM));
+    assert_eq!(app.secret(&other).unwrap(), "0000");
 
     // A client may lock the store itself.
     let reply = app
@@ -1552,6 +1689,10 @@ fn a_sandboxed_programs_key_is_kept_for_the_portal() {
     ];
     let (unlocked, locked) = app.search(&marks);
     assert_eq!((unlocked.len(), locked.len()), (1, 0));
+    assert_eq!(
+        app.get::<String>(&unlocked[0], ITEM, "Label").unwrap(),
+        "org.example.Mail"
+    );
 
     // A program that is not the portal and asks all the same gets a key of
     // its own, never the one the portal holds, and nobody is bothered.
@@ -1924,6 +2065,90 @@ fn the_store_locks_when_the_session_ends() {
     said.read_to_string(&mut rest).unwrap();
     assert!(child.wait().unwrap().success(), "{rest}");
     assert_eq!(rig.state(), StoreState::Locked);
+}
+
+#[test]
+fn the_log_says_what_happens() {
+    let mut rig = Rig::build("log", Front::Absent, |_| {});
+    let item = rig.orphan("Bank", "0000");
+    let (mut child, mut said) = front_end(&rig);
+    let mut line = String::new();
+
+    // A request that waits for an answer says so once, with the words to
+    // answer it from a terminal: the core may have no prompt to show.
+    let app = rig.app();
+    let (_, prompt) = app.unlock(&[&item]);
+    app.call(&prompt, PROMPT, "Prompt", &("",)).unwrap();
+    said.read_line(&mut line).unwrap();
+    let id = item.rsplit('/').next().unwrap();
+    let me = std::env::current_exe().unwrap();
+    let expected = format!(
+        "vault-session: waiting for consent: {} wants to read item {}. Answer with `vaultctl \
+         consent allow ",
+        me.display(),
+        &id[..12]
+    );
+    assert!(line.starts_with(&expected), "{line}");
+    assert!(line.contains("` or `vaultctl consent deny "), "{line}");
+    app.call(&prompt, PROMPT, "Dismiss", &()).unwrap();
+
+    // Stopped, it says what became of the store.
+    // SAFETY: a signal to the child started above.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(rest, "vault-session: locked the store on exit\n");
+}
+
+#[test]
+fn a_core_that_is_not_running_is_said_plainly() {
+    let rig = Rig::build("no-core", Front::Absent, |_| {});
+    let nowhere = rig.dir.join("nothing.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-session"))
+        .arg("--socket")
+        .arg(&nowhere)
+        .args(["--keep-open-on-sleep", "--keep-open-on-exit"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &rig.address)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert_eq!(line, "vault-session: serving org.freedesktop.secrets\n");
+    line.clear();
+    said.read_line(&mut line).unwrap();
+    assert_eq!(
+        line,
+        format!(
+            "vault-session: cannot reach vaultd at {}. Requests fail until it is running.\n",
+            nowhere.display()
+        )
+    );
+
+    let bus = connection::Builder::address(rig.address.as_str())
+        .unwrap()
+        .build()
+        .unwrap();
+    let err = bus
+        .call_method(
+            Some(NAME),
+            ROOT,
+            Some(PROPERTIES),
+            "Get",
+            &(SERVICE, "Collections"),
+        )
+        .unwrap_err();
+    assert_eq!(
+        failure(err),
+        (
+            "org.freedesktop.DBus.Error.Failed".to_owned(),
+            "vaultd is not running. Run `vaultctl doctor` for details.".to_owned()
+        )
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 // --- programs people actually have -------------------------------------------
