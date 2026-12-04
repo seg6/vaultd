@@ -64,8 +64,17 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
                 count: labels.len() as u32,
                 labels: labels.into_iter().take(3).collect(),
                 ops: Ops::READ,
+                locked: false,
             })
         }
+        // A request made while the store is locked: nothing has a name yet.
+        "locked" => PromptWhat::Access(PromptAccess {
+            collection: None,
+            count: labels.len().max(1) as u32,
+            labels: Vec::new(),
+            ops: Ops::READ,
+            locked: true,
+        }),
         other => return Err(format!("unknown kind {other:?}")),
     };
     let unlock = matches!(what, PromptWhat::Unlock);

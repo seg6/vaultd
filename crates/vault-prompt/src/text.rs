@@ -75,6 +75,8 @@ pub fn unnamed_items(access: &PromptAccess) -> Option<String> {
     let named = access.labels.len() as u32;
     let rest = access.count.checked_sub(named).filter(|rest| *rest > 0)?;
     Some(match (named, rest) {
+        (0, 1) if access.locked => "One secret, hidden while the vault is locked".to_owned(),
+        (0, n) if access.locked => format!("{n} secrets, hidden while the vault is locked"),
         (0, 1) => "One secret, name hidden from this program".to_owned(),
         (0, n) => format!("{n} secrets, names hidden from this program"),
         (_, 1) => "and one more".to_owned(),
@@ -179,6 +181,7 @@ mod tests {
             labels: labels.iter().map(|label| (*label).to_owned()).collect(),
             count,
             ops,
+            locked: false,
         }
     }
 
@@ -211,6 +214,12 @@ mod tests {
         assert_eq!(
             unnamed_items(&access(&[], 5, Ops::READ)).as_deref(),
             Some("5 secrets, names hidden from this program")
+        );
+        let mut locked = access(&[], 2, Ops::READ);
+        locked.locked = true;
+        assert_eq!(
+            unnamed_items(&locked).as_deref(),
+            Some("2 secrets, hidden while the vault is locked")
         );
         // A count below the number of labels is the core's mistake, not a panic.
         assert_eq!(unnamed_items(&access(&["a", "b"], 1, Ops::READ)), None);

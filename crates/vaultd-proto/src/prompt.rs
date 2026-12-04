@@ -50,6 +50,10 @@ pub struct PromptAccess {
     /// How many items the request covers, including those without a label here.
     pub count: u32,
     pub ops: Ops,
+    /// The store is locked: the password opens it as well, and until then
+    /// the items have no names to show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
