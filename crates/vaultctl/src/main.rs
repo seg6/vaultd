@@ -494,6 +494,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Audit(AuditCommand::Verify) => match session.call(Call::AuditVerify)? {
             Reply::AuditVerify(verdict) if verdict.ok => {
                 println!("{} records, chain intact", verdict.records);
+                println!(
+                    "This shows that no record in the store was changed or taken out of \
+                     the middle. Records removed from the end do not show here: the \
+                     journal has a copy of each (`journalctl --user -t vaultd`)."
+                );
             }
             Reply::AuditVerify(verdict) => {
                 return Err(Failure(format!(
@@ -868,7 +873,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure(msg)) => {
-            eprintln!("vaultctl: {msg}");
+            eprintln!("vaultctl: {}", output::plain(&msg));
             ExitCode::FAILURE
         }
     }

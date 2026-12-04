@@ -48,8 +48,31 @@ pub fn time(ts: i64) -> String {
     String::from_utf8_lossy(&buf[..written]).into_owned()
 }
 
+/// Text from the store, fit to print. Paths, labels and names are chosen
+/// by the programs they belong to, and a terminal acts on control
+/// characters: a name could otherwise wipe the line above it or write one
+/// of its own, right where the user is about to type the password. Those
+/// characters, and the ones that reorder text, come out as `?`.
+pub fn plain(text: &str) -> String {
+    let reorders = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    text.chars()
+        .map(|c| {
+            if c.is_control() || reorders(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Prints rows under headers, padding every column but the last.
 pub fn table(headers: &[&str], rows: &[Vec<String>]) {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| plain(cell)).collect())
+        .collect();
+    let rows = &rows;
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -77,7 +100,7 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) {
 pub fn fields(pairs: &[(&str, String)]) {
     let width = pairs.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
     for (name, value) in pairs {
-        println!("{:<width$} {value}", format!("{name}:"));
+        println!("{:<width$} {}", format!("{name}:"), plain(value));
     }
 }
 
@@ -261,4 +284,20 @@ pub fn audit(entries: &[AuditEntry]) {
         &["SEQ", "TIME", "EVENT", "OUTCOME", "SUBJECT", "DETAIL"],
         &rows,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_store_holds_cannot_drive_the_terminal() {
+        assert_eq!(plain("GitHub token"), "GitHub token");
+        assert_eq!(plain("naïve ключ 鍵"), "naïve ключ 鍵");
+        assert_eq!(
+            plain("x\x1b[1A\x1b[2Kpassword: \r\n\x07"),
+            "x?[1A?[2Kpassword: ???"
+        );
+        assert_eq!(plain("a\u{202e}b\u{200b}c\u{feff}"), "a?b?c?");
+    }
 }

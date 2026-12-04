@@ -64,6 +64,8 @@ const PROMPTER_EXIT: Duration = Duration::from_secs(2);
 const SHOWN_LABELS: usize = 3;
 const SHOWN_ANCESTORS: usize = 3;
 const MAX_LABEL_CHARS: usize = 80;
+/// How much of a path a prompt is given.
+const MAX_PATH_CHARS: usize = 512;
 
 /// Starts a prompter.
 pub trait Launch: Send + Sync {
@@ -172,8 +174,22 @@ pub(crate) enum Checked {
     Done(ConsentInfo),
 }
 
+/// The last part of a path, fit to show.
 fn file_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_owned()
+    shown(path.rsplit('/').next().unwrap_or(path), MAX_LABEL_CHARS)
+}
+
+/// Text that a program chose, which is what a path or a label is, made
+/// fit to put in front of the user: no line breaks or other control
+/// characters, nothing that reorders the text around it, and no longer
+/// than `most` characters. A name cannot then write lines of its own into
+/// a prompt.
+fn shown(text: &str, most: usize) -> String {
+    let reorders = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    text.chars()
+        .filter(|c| !c.is_control() && !reorders(*c))
+        .take(most)
+        .collect()
 }
 
 fn exited(pidfd: BorrowedFd<'_>) -> bool {
@@ -840,8 +856,8 @@ impl State {
         let mut asked = None;
         let subject = &pending.subject;
         let name = match (subject.class, &subject.package, &subject.sandbox) {
-            (Class::Package, Some(package), _) => package.clone(),
-            (Class::Sandboxed, _, Some((_, app_id))) => app_id.clone(),
+            (Class::Package, Some(package), _) => shown(package, MAX_LABEL_CHARS),
+            (Class::Sandboxed, _, Some((_, app_id))) => shown(app_id, MAX_LABEL_CHARS),
             _ => file_name(&subject.exe),
         };
         let what = match &pending.what {
@@ -872,13 +888,7 @@ impl State {
                         .iter()
                         .take(SHOWN_LABELS)
                         .filter_map(|item| self.vault.item_meta(item).ok())
-                        .map(|meta| {
-                            meta.label
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(MAX_LABEL_CHARS)
-                                .collect()
-                        })
+                        .map(|meta| shown(&meta.label, MAX_LABEL_CHARS))
                         .collect();
                     let mut homes = items
                         .iter()
@@ -890,7 +900,8 @@ impl State {
                             .vault
                             .collection_info(&first)
                             .ok()
-                            .and_then(|info| info.label);
+                            .and_then(|info| info.label)
+                            .map(|label| shown(&label, MAX_LABEL_CHARS));
                     }
                 }
                 let count = items.len() as u32;
@@ -909,7 +920,7 @@ impl State {
             subject: PromptSubject {
                 class: subject.class,
                 name,
-                exe: subject.exe.clone(),
+                exe: shown(&subject.exe, MAX_PATH_CHARS),
                 pid: subject.pid,
                 // Names, nearest first, as far up as they are known.
                 ancestry: subject
@@ -1369,6 +1380,22 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn what_a_program_named_cannot_write_lines_of_its_own_into_a_prompt() {
+        assert_eq!(shown("Firefox", 64), "Firefox");
+        assert_eq!(
+            shown("evil\n\nFirefox wants your password\r\x1b[2J\x07", 64),
+            "evilFirefox wants your password[2J"
+        );
+        // Right-to-left override and friends: "exe.txt" must not read "txt.exe".
+        assert_eq!(
+            shown("a\u{202e}txt.exe\u{202c}\u{200b}\u{feff}", 64),
+            "atxt.exe"
+        );
+        assert_eq!(shown(&"x".repeat(1000), 64).chars().count(), 64);
+        assert_eq!(shown("naïve ключ 鍵", 64), "naïve ключ 鍵");
     }
 
     #[test]
