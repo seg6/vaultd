@@ -115,9 +115,10 @@ impl View {
                 ui.add(Label::new(RichText::new(reason).size(BODY).color(palette.muted)).wrap());
             }
             ui.add_space(8.0);
+            let exe = shorten_path(ui, &self.request.subject.exe);
             ui.add(
                 Label::new(
-                    RichText::new(&self.request.subject.exe)
+                    RichText::new(exe)
                         .text_style(TextStyle::Monospace)
                         .color(palette.muted),
                 )
@@ -266,4 +267,36 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> f32 {
         output.textures_delta.clear();
     }
     height.ceil() + 1.0
+}
+
+/// Fits a path on one line by leaving out directories in the middle. Where a
+/// program lives and what it is called both say more than the way between.
+fn shorten_path(ui: &Ui, path: &str) -> String {
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let room = ui.available_width();
+    let fits = |text: &str| {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER);
+        galley.size().x <= room
+    };
+    if fits(path) {
+        return path.to_owned();
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    for head in (0..=2usize).rev() {
+        for tail in (1..parts.len().saturating_sub(head)).rev() {
+            let mut short = String::new();
+            for part in &parts[..head] {
+                short.push('/');
+                short.push_str(part);
+            }
+            short.push_str("/\u{2026}/");
+            short.push_str(&parts[parts.len() - tail..].join("/"));
+            if fits(&short) {
+                return short;
+            }
+        }
+    }
+    path.to_owned()
 }
