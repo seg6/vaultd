@@ -1,0 +1,181 @@
+//! A connection to the core that unlocks or authenticates when asked to.
+
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
+use std::path::Path;
+
+use vaultd_proto::{
+    Authenticate, Call, Client, ClientError, Credential, ErrorCode, HelloReply, Level, Reply,
+    Secret, Unlock,
+};
+
+pub type Result<T> = std::result::Result<T, Failure>;
+
+/// What the user is told when a command cannot be carried out.
+#[derive(Debug)]
+pub struct Failure(pub String);
+
+impl Failure {
+    pub fn new(msg: impl Into<String>) -> Failure {
+        Failure(msg.into())
+    }
+}
+
+impl From<ClientError> for Failure {
+    fn from(err: ClientError) -> Self {
+        Failure(err.to_string())
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(err: io::Error) -> Self {
+        Failure(err.to_string())
+    }
+}
+
+pub struct Session {
+    client: Client,
+    pub hello: HelloReply,
+    password_fd: Option<i32>,
+    /// Whether the password was already presented on this connection.
+    elevated: bool,
+}
+
+fn copy(secret: &Secret) -> Secret {
+    Secret::new(secret.expose().to_vec())
+}
+
+/// Reads one line from a descriptor without consuming anything after it.
+fn read_line(fd: i32) -> io::Result<Vec<u8>> {
+    // SAFETY: the descriptor belongs to whoever started this process; it is
+    // borrowed for the read and never closed here.
+    let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while file.read(&mut byte)? == 1 && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+impl Session {
+    pub fn connect(socket: &Path, password_fd: Option<i32>) -> Result<Session> {
+        let (client, hello) = Client::connect(socket, "vaultctl").map_err(|err| match err {
+            ClientError::Io(io) => {
+                Failure(format!("cannot reach vaultd at {}: {io}", socket.display()))
+            }
+            other => other.into(),
+        })?;
+        Ok(Session {
+            client,
+            hello,
+            password_fd,
+            elevated: false,
+        })
+    }
+
+    /// A password or code, from the next line of the configured descriptor
+    /// or typed at the terminal.
+    pub fn password(&mut self, prompt: &str) -> Result<Secret> {
+        if let Some(fd) = self.password_fd {
+            let line = read_line(fd)
+                .map_err(|err| Failure(format!("cannot read descriptor {fd}: {err}")))?;
+            if line.is_empty() {
+                return Err(Failure(format!(
+                    "expected the {} on descriptor {fd}",
+                    prompt.to_lowercase()
+                )));
+            }
+            return Ok(Secret::new(line));
+        }
+        let typed = rpassword::prompt_password(format!("{prompt}: "))
+            .map_err(|err| Failure(format!("cannot read the {}: {err}", prompt.to_lowercase())))?;
+        Ok(Secret::new(typed.into_bytes()))
+    }
+
+    /// A new password. Asked twice on a terminal.
+    pub fn new_password(&mut self, prompt: &str) -> Result<Secret> {
+        let first = self.password(prompt)?;
+        if self.password_fd.is_none() {
+            let second = self.password("Again")?;
+            if first.expose() != second.expose() {
+                return Err(Failure::new("the two entries differ"));
+            }
+        }
+        if first.is_empty() {
+            return Err(Failure::new("the password is empty"));
+        }
+        Ok(first)
+    }
+
+    /// A secret to store: all of standard input when it is piped, otherwise
+    /// typed without echo.
+    pub fn secret_to_store(&self) -> Result<Secret> {
+        if io::stdin().is_terminal() {
+            let typed = rpassword::prompt_password("Secret: ")
+                .map_err(|err| Failure(format!("cannot read the secret: {err}")))?;
+            return Ok(Secret::new(typed.into_bytes()));
+        }
+        let mut bytes = Vec::new();
+        io::stdin().lock().read_to_end(&mut bytes)?;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        Ok(Secret::new(bytes))
+    }
+
+    /// One call, exactly as given.
+    pub fn call(&mut self, call: Call) -> Result<Reply> {
+        Ok(self.client.call(call)?)
+    }
+
+    /// Unlocks with a credential, which also presents it on this connection.
+    pub fn unlock(&mut self, credential: Credential) -> Result<()> {
+        self.call(Call::Unlock(Unlock { credential }))?;
+        self.elevated = true;
+        Ok(())
+    }
+
+    /// Presents the password, unlocking the store if it is locked. Asks at
+    /// most once per run.
+    pub fn elevate(&mut self) -> Result<()> {
+        if self.elevated {
+            return Ok(());
+        }
+        let password = self.password("Password")?;
+        match self.client.call(Call::Authenticate(Authenticate {
+            password: copy(&password),
+        })) {
+            Ok(_) => {
+                self.elevated = true;
+                Ok(())
+            }
+            Err(ClientError::Server(body)) if body.code == ErrorCode::Locked => {
+                self.unlock(Credential::Password(password))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Makes a call, asking for the password when the core says it is
+    /// locked or wants consent, then tries once more.
+    pub fn request(&mut self, make: impl Fn() -> Call) -> Result<Reply> {
+        match self.client.call(make()) {
+            Err(ClientError::Server(body))
+                if !self.elevated
+                    && (body.code == ErrorCode::Locked
+                        || (body.code == ErrorCode::NeedsConsent
+                            && body.level != Some(Level::Touch))) =>
+            {
+                self.elevate()?;
+                Ok(self.client.call(make())?)
+            }
+            other => Ok(other?),
+        }
+    }
+}

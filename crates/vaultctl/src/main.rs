@@ -1,0 +1,602 @@
+//! Command-line client for the vaultd secret store.
+
+mod output;
+mod session;
+
+use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use vaultd_proto::client::unexpected;
+use vaultd_proto::{
+    Access, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef, CreateCollection,
+    CreateItem, Credential, Id, Init, ItemRef, ListItems, MetadataMode, Policy, Reply, Search,
+    Secret, SetAlias, SetPassword, SetPolicy, StoreState,
+};
+
+use crate::output::{fields, short, table, time, word};
+use crate::session::{Failure, Result, Session};
+
+#[derive(Parser)]
+#[command(
+    name = "vaultctl",
+    version,
+    about = "Command-line client for the vaultd secret store"
+)]
+struct Cli {
+    /// Socket of the core
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Read the store password from this descriptor instead of the terminal
+    #[arg(long, global = true, value_name = "FD")]
+    password_fd: Option<i32>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create the store and print its recovery code
+    Init,
+    /// Show whether the store is unlocked and how much it holds
+    Status,
+    /// Show how the core sees this process
+    Whoami,
+    /// Unlock the store
+    Unlock {
+        /// Use the recovery code instead of the password
+        #[arg(long)]
+        recovery: bool,
+    },
+    /// Drop every key from the core's memory
+    Lock,
+    /// Change the store password
+    Passwd {
+        /// Prove ownership with the recovery code instead of the old password
+        #[arg(long)]
+        recovery: bool,
+    },
+    /// Manage collections
+    #[command(subcommand)]
+    Collection(CollectionCommand),
+    /// Store, find and read items
+    #[command(subcommand)]
+    Item(ItemCommand),
+    /// Inspect and revoke standing permissions
+    #[command(subcommand)]
+    Grant(GrantCommand),
+    /// Show or replace the access policy
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+    /// Read the decision log
+    #[command(subcommand)]
+    Audit(AuditCommand),
+}
+
+#[derive(Subcommand)]
+enum CollectionCommand {
+    /// List collections
+    List,
+    /// Create a collection
+    Create {
+        label: String,
+        /// Let every program of this user read labels and attributes
+        #[arg(long)]
+        open: bool,
+        /// Name the collection can be referred to by
+        #[arg(long)]
+        alias: Option<String>,
+    },
+    /// Delete a collection and everything in it
+    Delete { collection: String },
+    /// Point an alias at a collection, or remove it with --remove
+    Alias {
+        name: String,
+        #[arg(required_unless_present = "remove")]
+        collection: Option<String>,
+        #[arg(long, conflicts_with = "collection")]
+        remove: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ItemCommand {
+    /// Store a secret read from standard input or typed at the prompt
+    Add {
+        #[arg(long)]
+        label: String,
+        /// Attribute to find the item by, as key=value
+        #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
+        attrs: Vec<(String, String)>,
+        #[arg(short, long, default_value = "default")]
+        collection: String,
+        /// Overwrite the item that has exactly these attributes
+        #[arg(long)]
+        replace: bool,
+        #[arg(long = "type", value_name = "MIME", default_value = "text/plain")]
+        content_type: String,
+    },
+    /// Find items carrying every given attribute
+    Search {
+        #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
+        attrs: Vec<(String, String)>,
+        #[arg(short, long)]
+        collection: Option<String>,
+    },
+    /// List the items of a collection
+    List {
+        #[arg(short, long, default_value = "default")]
+        collection: String,
+    },
+    /// Show an item's label and attributes
+    Show { item: String },
+    /// Print an item's secret
+    Get {
+        /// Item id, or leave out and select with --attr
+        item: Option<String>,
+        #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
+        attrs: Vec<(String, String)>,
+    },
+    /// Delete an item
+    Rm { item: String },
+}
+
+#[derive(Subcommand)]
+enum GrantCommand {
+    /// List every grant
+    List,
+    /// Revoke a grant
+    Revoke { grant: String },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    /// Print the policy as TOML
+    Show,
+    /// Replace the policy with the rules in a TOML file
+    Set {
+        file: PathBuf,
+        /// Accept a file without rules, which leaves only the built-in
+        /// fallback: ask for the password every time and remember nothing
+        #[arg(long)]
+        allow_empty: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Show the newest records
+    Tail {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        count: u32,
+    },
+    /// Check the log's chain for edits and gaps
+    Verify,
+}
+
+fn parse_attr(text: &str) -> std::result::Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
+        _ => Err("expected key=value".into()),
+    }
+}
+
+fn attr_map(pairs: Vec<(String, String)>) -> Attrs {
+    pairs.into_iter().collect()
+}
+
+fn collections(session: &mut Session) -> Result<Vec<CollectionInfo>> {
+    match session.call(Call::ListCollections)? {
+        Reply::Collections(list) => Ok(list),
+        other => Err(unexpected(&other).into()),
+    }
+}
+
+/// A full id, or the one id in `known` that starts with `text`.
+fn pick(text: &str, known: impl Iterator<Item = Id>, what: &str) -> Result<Id> {
+    if let Ok(id) = text.parse::<Id>() {
+        return Ok(id);
+    }
+    let text = text.to_ascii_lowercase();
+    let mut matches = known.filter(|id| id.to_string().starts_with(&text));
+    match (matches.next(), matches.next()) {
+        (Some(id), None) if text.len() >= 4 => Ok(id),
+        (Some(_), None) => Err(Failure(format!("give at least 4 digits of the {what} id"))),
+        (Some(_), Some(_)) => Err(Failure(format!("more than one {what} starts with {text}"))),
+        (None, _) => Err(Failure(format!("no {what} starts with {text}"))),
+    }
+}
+
+/// A collection named by alias, id or id prefix.
+fn collection_id(session: &mut Session, text: &str) -> Result<Id> {
+    let known = collections(session)?;
+    if let Some(found) = known.iter().find(|c| c.aliases.iter().any(|a| a == text)) {
+        return Ok(found.id);
+    }
+    pick(text, known.iter().map(|c| c.id), "collection")
+}
+
+fn items(reply: Reply) -> Result<Vec<ItemRef>> {
+    match reply {
+        Reply::Items(items) => Ok(items),
+        other => Err(unexpected(&other).into()),
+    }
+}
+
+fn item_id(session: &mut Session, text: &str) -> Result<Id> {
+    if let Ok(id) = text.parse::<Id>() {
+        return Ok(id);
+    }
+    let all = items(session.call(Call::Search(Search {
+        attrs: Attrs::new(),
+        collection: None,
+    }))?)?;
+    pick(text, all.iter().map(|item| item.id), "item")
+}
+
+/// Runs a listing, and once more with the password if some of it came back
+/// locked or without its metadata.
+fn listing(session: &mut Session, make: impl Fn() -> Call) -> Result<Vec<ItemRef>> {
+    let found = items(session.request(&make)?)?;
+    let hidden = found.iter().any(|item| {
+        item.access == Access::Locked || (item.access == Access::Ask && item.meta.is_none())
+    });
+    if !hidden {
+        return Ok(found);
+    }
+    session.elevate()?;
+    items(session.call(make())?)
+}
+
+fn print_items(found: &[ItemRef]) {
+    let rows: Vec<Vec<String>> = found
+        .iter()
+        .map(|item| {
+            let (label, attrs) = match &item.meta {
+                Some(meta) => (
+                    meta.label.clone(),
+                    meta.attrs
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                None => ("-".into(), String::new()),
+            };
+            vec![short(item.id), word(item.access), label, attrs]
+        })
+        .collect();
+    table(&["ITEM", "ACCESS", "LABEL", "ATTRIBUTES"], &rows);
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let socket = cli.socket.unwrap_or_else(vaultd_proto::default_socket_path);
+    let mut session = Session::connect(&socket, cli.password_fd)?;
+
+    match cli.command {
+        Command::Init => {
+            if session.hello.state != StoreState::Uninitialised {
+                return Err(Failure::new("the store already exists"));
+            }
+            let password = session.new_password("New password")?;
+            match session.call(Call::Init(Init { password }))? {
+                Reply::Init(init) => {
+                    println!("The store is ready and unlocked.");
+                    println!();
+                    println!("Recovery code: {}", init.recovery_code);
+                    println!();
+                    println!(
+                        "It unlocks the store if the password is lost, and is not shown again."
+                    );
+                }
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        Command::Status => match session.call(Call::Status)? {
+            Reply::Status(status) => fields(&[
+                ("state", word(status.state)),
+                ("mode", word(status.mode)),
+                ("collections", status.collections.to_string()),
+                ("items", status.items.to_string()),
+            ]),
+            other => return Err(unexpected(&other).into()),
+        },
+        Command::Whoami => match session.call(Call::Whoami)? {
+            Reply::Whoami(subject) => output::subject(&subject),
+            other => return Err(unexpected(&other).into()),
+        },
+        Command::Unlock { recovery } => {
+            let credential = if recovery {
+                Credential::Recovery(session.password("Recovery code")?)
+            } else {
+                Credential::Password(session.password("Password")?)
+            };
+            session.unlock(credential)?;
+            if recovery {
+                println!("Unlocked. Set a new password with `vaultctl passwd --recovery`.");
+            }
+        }
+        Command::Lock => {
+            session.call(Call::Lock)?;
+        }
+        Command::Passwd { recovery } => {
+            if recovery {
+                let code = session.password("Recovery code")?;
+                session.unlock(Credential::Recovery(code))?;
+            } else {
+                session.elevate()?;
+            }
+            let password = session.new_password("New password")?;
+            session.call(Call::SetPassword(SetPassword { password }))?;
+        }
+        Command::Collection(command) => collection(&mut session, command)?,
+        Command::Item(command) => item(&mut session, command)?,
+        Command::Grant(command) => grant(&mut session, command)?,
+        Command::Policy(command) => policy(&mut session, command)?,
+        Command::Audit(AuditCommand::Tail { count }) => {
+            match session.call(Call::AuditTail(AuditTail { count }))? {
+                Reply::Audit(entries) => output::audit(&entries),
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        Command::Audit(AuditCommand::Verify) => match session.call(Call::AuditVerify)? {
+            Reply::AuditVerify(verdict) if verdict.ok => {
+                println!("{} records, chain intact", verdict.records);
+            }
+            Reply::AuditVerify(verdict) => {
+                return Err(Failure(format!(
+                    "the chain breaks at record {} ({} records before it are intact)",
+                    verdict.first_bad.unwrap_or(0),
+                    verdict.records
+                )));
+            }
+            other => return Err(unexpected(&other).into()),
+        },
+    }
+    Ok(())
+}
+
+fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
+    match command {
+        CollectionCommand::List => {
+            let rows: Vec<Vec<String>> = collections(session)?
+                .into_iter()
+                .map(|c| {
+                    vec![
+                        short(c.id),
+                        c.label.unwrap_or_else(|| "-".into()),
+                        c.items.to_string(),
+                        word(c.metadata),
+                        c.aliases.join(","),
+                    ]
+                })
+                .collect();
+            table(
+                &["COLLECTION", "LABEL", "ITEMS", "METADATA", "ALIASES"],
+                &rows,
+            );
+        }
+        CollectionCommand::Create { label, open, alias } => {
+            let reply = session.request(|| {
+                Call::CreateCollection(CreateCollection {
+                    label: label.clone(),
+                    metadata: if open {
+                        MetadataMode::Open
+                    } else {
+                        MetadataMode::Private
+                    },
+                    alias: alias.clone(),
+                })
+            })?;
+            match reply {
+                Reply::Collection(info) => println!("{}", info.id),
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        CollectionCommand::Delete { collection } => {
+            let id = collection_id(session, &collection)?;
+            session.request(|| Call::DeleteCollection(ById { id }))?;
+        }
+        CollectionCommand::Alias {
+            name,
+            collection,
+            remove: _,
+        } => {
+            let target = match collection {
+                Some(text) => Some(collection_id(session, &text)?),
+                None => None,
+            };
+            session.request(|| {
+                Call::SetAlias(SetAlias {
+                    name: name.clone(),
+                    collection: target,
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
+    match command {
+        ItemCommand::Add {
+            label,
+            attrs,
+            collection,
+            replace,
+            content_type,
+        } => {
+            let secret = session.secret_to_store()?;
+            let attrs = attr_map(attrs);
+            let collection = CollectionRef::Id(collection_id(session, &collection)?);
+            let reply = session.request(|| {
+                Call::CreateItem(CreateItem {
+                    collection: collection.clone(),
+                    label: label.clone(),
+                    attrs: attrs.clone(),
+                    secret: Secret::new(secret.expose().to_vec()),
+                    content_type: content_type.clone(),
+                    replace,
+                })
+            })?;
+            match reply {
+                Reply::Item(item) => println!("{}", item.id),
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        ItemCommand::Search { attrs, collection } => {
+            let attrs = attr_map(attrs);
+            let collection = match collection {
+                Some(text) => Some(CollectionRef::Id(collection_id(session, &text)?)),
+                None => None,
+            };
+            let found = listing(session, || {
+                Call::Search(Search {
+                    attrs: attrs.clone(),
+                    collection: collection.clone(),
+                })
+            })?;
+            print_items(&found);
+        }
+        ItemCommand::List { collection } => {
+            let collection = CollectionRef::Id(collection_id(session, &collection)?);
+            let found = listing(session, || {
+                Call::ListItems(ListItems {
+                    collection: collection.clone(),
+                })
+            })?;
+            print_items(&found);
+        }
+        ItemCommand::Show { item } => {
+            let id = item_id(session, &item)?;
+            let mut shown = match session.request(|| Call::GetItem(ById { id }))? {
+                Reply::Item(item) => item,
+                other => return Err(unexpected(&other).into()),
+            };
+            if shown.meta.is_none() && matches!(shown.access, Access::Ask | Access::Locked) {
+                session.elevate()?;
+                shown = match session.call(Call::GetItem(ById { id }))? {
+                    Reply::Item(item) => item,
+                    other => return Err(unexpected(&other).into()),
+                };
+            }
+            let mut pairs = vec![
+                ("item", shown.id.to_string()),
+                ("collection", shown.collection.to_string()),
+                ("access", word(shown.access)),
+            ];
+            if let Some(meta) = &shown.meta {
+                pairs.push(("label", meta.label.clone()));
+                pairs.push(("type", meta.content_type.clone()));
+                pairs.push(("created", time(meta.created)));
+                pairs.push(("modified", time(meta.modified)));
+                for (key, value) in &meta.attrs {
+                    pairs.push(("attribute", format!("{key}={value}")));
+                }
+            }
+            fields(&pairs);
+        }
+        ItemCommand::Get { item, attrs } => {
+            let id = match (item, attrs.is_empty()) {
+                (Some(text), true) => item_id(session, &text)?,
+                (None, false) => {
+                    let found = items(session.request(|| {
+                        Call::Search(Search {
+                            attrs: attr_map(attrs.clone()),
+                            collection: None,
+                        })
+                    })?)?;
+                    match found.as_slice() {
+                        [one] => one.id,
+                        [] => return Err(Failure::new("no item has these attributes")),
+                        many => {
+                            return Err(Failure(format!(
+                                "{} items have these attributes; name one by id",
+                                many.len()
+                            )));
+                        }
+                    }
+                }
+                _ => return Err(Failure::new("name an item by id or by --attr, not both")),
+            };
+            match session.request(|| Call::GetSecret(ById { id }))? {
+                Reply::Secret(reply) => {
+                    let mut out = io::stdout().lock();
+                    out.write_all(reply.secret.expose())?;
+                    if out.is_terminal() {
+                        out.write_all(b"\n")?;
+                    }
+                    out.flush()?;
+                }
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        ItemCommand::Rm { item } => {
+            let id = item_id(session, &item)?;
+            session.request(|| Call::DeleteItem(ById { id }))?;
+        }
+    }
+    Ok(())
+}
+
+fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
+    let list = |session: &mut Session| match session.request(|| Call::ListGrants)? {
+        Reply::Grants(grants) => Ok(grants),
+        other => Err(Failure::from(unexpected(&other))),
+    };
+    match command {
+        GrantCommand::List => output::grants(&list(session)?),
+        GrantCommand::Revoke { grant } => {
+            let known = list(session)?;
+            let id = pick(&grant, known.iter().map(|g| g.id), "grant")?;
+            session.request(|| Call::RevokeGrant(ById { id }))?;
+        }
+    }
+    Ok(())
+}
+
+fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
+    match command {
+        PolicyCommand::Show => match session.request(|| Call::GetPolicy)? {
+            Reply::Policy(policy) => {
+                let text = toml::to_string(&policy)
+                    .map_err(|err| Failure(format!("cannot render the policy: {err}")))?;
+                print!("{text}");
+            }
+            other => return Err(unexpected(&other).into()),
+        },
+        PolicyCommand::Set { file, allow_empty } => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|err| Failure(format!("cannot read {}: {err}", file.display())))?;
+            let policy: Policy = toml::from_str(&text)
+                .map_err(|err| Failure(format!("{}: {err}", file.display())))?;
+            let rules = policy.rules.len();
+            if rules == 0 && !allow_empty {
+                return Err(Failure(format!(
+                    "{} has no rules; pass --allow-empty if that is intended",
+                    file.display()
+                )));
+            }
+            session.request(|| {
+                Call::SetPolicy(SetPolicy {
+                    policy: policy.clone(),
+                })
+            })?;
+            println!("{rules} rules in force");
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure(msg)) => {
+            eprintln!("vaultctl: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
