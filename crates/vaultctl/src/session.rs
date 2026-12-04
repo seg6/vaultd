@@ -174,26 +174,34 @@ impl Session {
         }
     }
 
-    /// A call that takes a file and needs the password presented a moment
-    /// ago, which [`Session::elevate`] did. A moment may have passed while
-    /// the user typed something else, so the password is presented again
-    /// when the core asks for it.
-    pub fn call_with_file(
+    /// A call that needs the password presented a moment ago, which
+    /// [`Session::elevate`] did, and may take a file. A moment may have
+    /// passed while the user did something else, so the password is
+    /// presented again when the core asks for it.
+    pub fn call_fresh(
         &mut self,
         make: impl Fn() -> Call,
-        file: BorrowedFd<'_>,
+        file: Option<BorrowedFd<'_>>,
     ) -> std::result::Result<Reply, ClientError> {
-        match self.client.call_with_fd(make(), Some(file)) {
+        match self.client.call_with_fd(make(), file) {
             Err(ClientError::Server(body))
                 if body.code == ErrorCode::NeedsConsent && self.presented.is_some() =>
             {
                 let password = self.presented.as_ref().map(copy).expect("checked above");
                 self.client
                     .call(Call::Authenticate(Authenticate { password }))?;
-                self.client.call_with_fd(make(), Some(file))
+                self.client.call_with_fd(make(), file)
             }
             other => other,
         }
+    }
+
+    pub fn call_with_file(
+        &mut self,
+        make: impl Fn() -> Call,
+        file: BorrowedFd<'_>,
+    ) -> std::result::Result<Reply, ClientError> {
+        self.call_fresh(make, Some(file))
     }
 
     /// Makes a call, asking for the password when the core says it is

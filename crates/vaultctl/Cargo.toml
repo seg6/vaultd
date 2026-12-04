@@ -14,8 +14,10 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+vault-session = { path = "../vault-session" }
 vaultd-proto = { path = "../vaultd-proto" }
 
 [dev-dependencies]
 rusqlite.workspace = true
 vaultd = { path = "../vaultd" }
+zbus.workspace = true

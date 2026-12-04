@@ -1,6 +1,7 @@
 //! Command-line client for the vaultd secret store.
 
 mod backup;
+mod keyring;
 mod output;
 mod session;
 
@@ -13,8 +14,8 @@ use vaultd_proto::client::unexpected;
 use vaultd_proto::{
     Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
     ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, Id, Init, ItemRef,
-    Lifetime, ListItems, MetadataMode, Policy, Reply, Search, Secret, SetAlias, SetPassword,
-    SetPolicy, StoreState,
+    Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret, SetAlias,
+    SetPassword, SetPolicy, StoreState,
 };
 
 use crate::output::{fields, short, table, time, word};
@@ -97,9 +98,12 @@ enum Command {
         #[arg(long, conflicts_with = "plain")]
         passphrase: bool,
     },
-    /// Add what a backup holds and the store does not
+    /// Add what a backup holds and the store does not, or what another
+    /// keyring holds with --from-secret-service
     Import {
-        file: PathBuf,
+        /// The backup to read
+        #[arg(required_unless_present = "from_secret_service")]
+        file: Option<PathBuf>,
         /// Ask for the passphrase of the backup without trying the store
         /// password first
         #[arg(long)]
@@ -107,6 +111,18 @@ enum Command {
         /// Leave out the standing permissions, so every program asks again
         #[arg(long)]
         no_permissions: bool,
+        /// Read the keyring that answers the Secret Service (GNOME Keyring,
+        /// KWallet, KeePassXC and others) instead of a backup
+        #[arg(long, conflicts_with_all = ["file", "passphrase", "no_permissions"])]
+        from_secret_service: bool,
+        /// The message bus that keyring is on, when it is not the session
+        /// bus
+        #[arg(long, value_name = "ADDRESS", requires = "from_secret_service")]
+        bus: Option<String>,
+        /// Let the browsers whose keys come over read them without asking,
+        /// instead of being asked about each on a terminal
+        #[arg(long, requires = "from_secret_service")]
+        allow_known: bool,
     },
 }
 
@@ -226,6 +242,34 @@ enum GrantCommand {
     List,
     /// Revoke a grant
     Revoke { grant: String },
+    /// Let a program use an item, or everything in a collection, without
+    /// being asked
+    Add {
+        /// The program, by the path of its executable
+        #[arg(long, value_name = "PATH")]
+        exe: PathBuf,
+        /// The item, by id
+        #[arg(long, required_unless_present = "collection")]
+        item: Option<String>,
+        /// The collection, by alias or id
+        #[arg(long, conflicts_with = "item")]
+        collection: Option<String>,
+        /// What it may do
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            default_value = "read,write,delete"
+        )]
+        ops: Vec<OpArg>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum OpArg {
+    Read,
+    Write,
+    Delete,
 }
 
 #[derive(Subcommand)]
@@ -445,10 +489,17 @@ fn run(cli: Cli) -> Result<()> {
             passphrase,
         } => backup::export(&mut session, &file, plain, passphrase)?,
         Command::Import {
-            file,
+            file: Some(file),
             passphrase,
             no_permissions,
+            ..
         } => backup::import(&mut session, &file, passphrase, !no_permissions)?,
+        Command::Import {
+            file: None,
+            bus,
+            allow_known,
+            ..
+        } => keyring::import(&mut session, bus.as_deref(), allow_known)?,
     }
     Ok(())
 }
@@ -729,6 +780,27 @@ fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
             let known = list(session)?;
             let id = pick(&grant, known.iter().map(|g| g.id), "grant")?;
             session.request(|| Call::RevokeGrant(ById { id }))?;
+        }
+        GrantCommand::Add {
+            exe,
+            item,
+            collection,
+            ops,
+        } => {
+            session.elevate()?;
+            let object = match (item, collection) {
+                (Some(item), _) => ObjectMatch::Item(item_id(session, &item)?),
+                (None, Some(collection)) => {
+                    ObjectMatch::Collection(collection_id(session, &collection)?)
+                }
+                (None, None) => return Err(Failure::new("name an item or a collection")),
+            };
+            let ops = Ops {
+                read: ops.contains(&OpArg::Read),
+                write: ops.contains(&OpArg::Write),
+                delete: ops.contains(&OpArg::Delete),
+            };
+            keyring::grant(session, &exe, object, ops)?;
         }
     }
     Ok(())

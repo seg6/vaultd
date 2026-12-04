@@ -3603,8 +3603,10 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "vault-session",
  "vaultd",
  "vaultd-proto",
+ "zbus",
 ]
 
 [[package]]

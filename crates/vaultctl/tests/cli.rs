@@ -4,6 +4,9 @@
 //! unidentified process: it never inherits a grant and reads only with the
 //! password.
 
+#[path = "../../vault-session/tests/keyring/mod.rs"]
+mod keyring;
+
 use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -563,4 +566,225 @@ fn a_store_is_checked_backed_up_and_restored() {
         "{}",
         checked.stderr
     );
+}
+
+/// The id the line for `label` starts with in a listing.
+fn first_word(listing: &str, label: &str) -> String {
+    let line = listing
+        .lines()
+        .find(|line| line.contains(label))
+        .unwrap_or_else(|| panic!("{label:?} is not in:\n{listing}"));
+    line.split_whitespace().next().unwrap().to_owned()
+}
+
+/// The id of the item with this label, in the default collection or the
+/// one named.
+fn listed_id(daemon: &Daemon, collection: Option<&str>, label: &str) -> String {
+    let mut args = vec!["item", "list"];
+    if let Some(collection) = collection {
+        args.extend_from_slice(&["-c", collection]);
+    }
+    first_word(&daemon.with_password(&args, "pw\n"), label)
+}
+
+#[test]
+fn another_keyring_is_brought_over_and_a_program_is_let_in() {
+    use keyring::{Entry, Keyring, Shelf};
+
+    let daemon = Daemon::start("keyring");
+    daemon.init();
+    // Stored since the old keyring was left: the newer of the two.
+    daemon.add("Mail", &["service=mail", "user=ada"], "newer");
+
+    let mut refused = Entry::new("Refused", &[("n", "1")], b"r");
+    refused.refuses = Some("org.freedesktop.Secret.Error.IsLocked");
+    let mut login = Shelf::new(
+        "login",
+        "Login",
+        vec![
+            Entry::new("Mail", &[("service", "mail"), ("user", "ada")], b"older"),
+            Entry::new("Git", &[("server", "example.org")], b"token"),
+            Entry::new(
+                "Chromium Safe Storage",
+                &[
+                    ("xdg:schema", "chrome_libsecret_os_crypt_password_v2"),
+                    ("application", "chromium"),
+                ],
+                b"cookie key",
+            ),
+            refused,
+        ],
+    );
+    login.locked = true;
+    let work = Shelf::new("work", "Work", vec![Entry::new("VPN", &[], b"\x00\xff")]);
+    let keyring = Keyring::start("cli", Some("login"), vec![login, work]);
+    let from = ["import", "--from-secret-service", "--bus", &keyring.address];
+
+    // Nothing is read for a store that does not open.
+    let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "wrong\n");
+    assert!(!ran.ok);
+    assert!(keyring.sessions().is_empty(), "{}", ran.stderr);
+
+    let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "pw\n");
+    let me = std::env::current_exe().unwrap();
+    let me = me.file_name().unwrap().to_str().unwrap();
+    assert!(
+        ran.stdout.starts_with(&format!(
+            "Read 4 items in 2 collections from {me} (process {}).\n\
+             Added 3 items and 1 collection.\n\
+             Left out 1 item: the store has an item with the same attributes, stored since.\n",
+            std::process::id()
+        )),
+        "{}",
+        ran.stdout
+    );
+    assert_eq!(
+        ran.stderr,
+        "Login is locked. The keyring asks for its password in a window of its own.\n\
+         Not brought over:\n  \
+         Login: Refused: org.freedesktop.Secret.Error.IsLocked: this one is not given out\n\
+         vaultctl: one thing was not brought over; the rest is in the store\n"
+    );
+    assert!(
+        !ran.ok,
+        "something was left behind, and the exit status says so"
+    );
+
+    // What came over reads back, in the collections it was in.
+    let git = listed_id(&daemon, None, "Git");
+    assert_eq!(
+        daemon.with_password(&["item", "get", &git], "pw\n"),
+        "token"
+    );
+    let collections = daemon.run(&["collection", "list"], "").stdout;
+    assert!(!collections.contains("Login"), "{collections}");
+    let work = first_word(&collections, "Work");
+    let (ok, vpn, _) = {
+        let id = listed_id(&daemon, Some(&work), "VPN");
+        daemon.run_bytes(&["--password-fd", "0", "item", "get", &id], b"pw\n")
+    };
+    assert!(ok);
+    assert_eq!(vpn, b"\x00\xff");
+    let mail = daemon.with_password(&["item", "search", "-a", "service=mail"], "pw\n");
+    assert_eq!(
+        mail.lines().filter(|line| line.contains("Mail")).count(),
+        1,
+        "{mail}"
+    );
+    let check = daemon.with_password(&["check"], "pw\n");
+    assert!(check.contains("everything reads back"), "{check}");
+
+    // A browser's key is spotted where the browser is installed, and the
+    // command that lets the browser in is printed for a run that has
+    // nobody to ask.
+    let key = listed_id(&daemon, None, "Chromium Safe Storage");
+    let chromium = "/usr/lib/chromium/chromium";
+    let offer = format!("vaultctl grant add --exe {chromium} --item {key}");
+    let installed = std::path::Path::new(chromium).is_file();
+    assert_eq!(ran.stdout.contains(&offer), installed, "{}", ran.stdout);
+
+    // A second run adds nothing, and with the word given lets the browser
+    // in.
+    keyring.change(|shelves| shelves[0].items.pop().map(drop).unwrap());
+    let ran = daemon.run(
+        &[&["--password-fd", "0"], &from[..], &["--allow-known"]].concat(),
+        "pw\n",
+    );
+    assert!(ran.ok, "{}", ran.stderr);
+    assert!(
+        ran.stdout
+            .contains("Nothing to add: the store already has everything that was read.\n"),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout
+            .contains("Left alone 3 items the store already had from this keyring.\n"),
+        "{}",
+        ran.stdout
+    );
+    let grants = daemon.with_password(&["grant", "list"], "pw\n");
+    assert_eq!(grants.contains(chromium), installed, "{grants}");
+    if installed {
+        assert!(
+            ran.stdout.contains("may read, write and delete item"),
+            "{}",
+            ran.stdout
+        );
+    }
+
+    // Once the browser is in, a later run has nothing left to offer.
+    let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "pw\n");
+    assert!(ran.ok, "{}", ran.stderr);
+    assert!(
+        !ran.stdout.contains("grant add") && !ran.stdout.contains("without being asked"),
+        "{}",
+        ran.stdout
+    );
+
+    // The same by hand, for any program: here a copy of this test.
+    let program = daemon.dir.join("app");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let program = program.to_str().unwrap();
+    let out = daemon.with_password(
+        &[
+            "grant", "add", "--exe", program, "--item", &git, "--ops", "read",
+        ],
+        "pw\n",
+    );
+    assert!(
+        out.starts_with(&format!("{program} (sha256 ")) && out.contains(") may read item "),
+        "{out}"
+    );
+    let out = daemon.with_password(
+        &["grant", "add", "--exe", program, "--collection", "default"],
+        "pw\n",
+    );
+    assert!(
+        out.contains("may read, write and delete collection "),
+        "{out}"
+    );
+    let grants = daemon.with_password(&["grant", "list"], "pw\n");
+    assert_eq!(grants.matches(program).count(), 2, "{grants}");
+    assert!(grants.contains("admin"), "{grants}");
+
+    // Not for a shell, and not without the password.
+    let ran = daemon.run(
+        &[
+            "--password-fd",
+            "0",
+            "grant",
+            "add",
+            "--exe",
+            "/bin/sh",
+            "--item",
+            &git,
+        ],
+        "pw\n",
+    );
+    assert!(!ran.ok);
+    assert!(ran.stderr.contains("asked each time"), "{}", ran.stderr);
+    assert!(
+        !daemon
+            .run(
+                &[
+                    "--password-fd",
+                    "0",
+                    "grant",
+                    "add",
+                    "--exe",
+                    program,
+                    "--item",
+                    &git
+                ],
+                ""
+            )
+            .ok
+    );
+
+    // A file and a keyring are two different things to import.
+    let ran = daemon.run(&["import"], "");
+    assert!(!ran.ok);
+    let ran = daemon.run(&["import", "backup.vaultd", "--from-secret-service"], "");
+    assert!(!ran.ok);
 }
