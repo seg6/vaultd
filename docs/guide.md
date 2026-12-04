@@ -25,15 +25,26 @@ What you will do here:
 
 ## Check the install
 
-`vaultctl doctor` looks over the install and reports what is wrong with
-it. It changes nothing. Run it at any time.
+`vaultctl doctor` checks the installation and reports what needs
+attention. It changes nothing. Run it at any time.
 
 ```sh
 vaultctl doctor
 ```
 
-Each line starts with `ok`, `note` or `problem`. A problem has a second
-line that says what to do. The command fails when it finds a problem.
+It prints one line for each problem and each note, then a count:
+
+```
+problem  vaultd  exits at startup: /usr/bin/vaultd has no file capabilities
+                 fix: sudo setcap ...
+note     login   logging in does not unlock the store
+
+1 problem, 1 note, 10 checks passed. `vaultctl doctor -v` shows everything.
+```
+
+A `fix:` line is a command to run. `vaultctl doctor -v` lists every
+check, including those that passed, and explains each finding. The
+command fails when it finds a problem.
 
 ## Unlock the store
 

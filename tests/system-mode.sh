@@ -213,17 +213,17 @@ refused "and their core's user is gone" getent passwd "vaultd-$other_uid"
 as "$stranger" rm -rf "$(getent passwd "$stranger" | cut -d: -f6)/.local/share/vaultd"
 
 say "doctor, as $owner"
-report=$(as "$owner" vaultctl doctor 2>&1)
+report=$(as "$owner" vaultctl doctor -v 2>&1)
 printf '%s\n' "$report" | sed 's/^/    /'
 for line in \
-    "System mode: vaultd runs as a separate system user" \
-    "Your programs cannot read the store files" \
-    "Your programs cannot read vaultd's memory" \
+    "system mode: vaultd runs as a separate system user" \
+    "your programs cannot read the store files" \
+    "your programs cannot read vaultd's memory" \
     "vaultd@$uid.socket is enabled"; do
     has "doctor: $line" "$line" printf '%s\n' "$report"
 done
 core_faults() {
-    printf '%s\n' "$report" | grep -E '^ *problem .*(vaultd is not|vaultd does not|vaultd process|store files)'
+    printf '%s\n' "$report" | grep -E '^problem +vaultd '
 }
 refused "doctor finds no fault with the core" core_faults
 

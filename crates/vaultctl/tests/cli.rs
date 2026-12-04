@@ -849,18 +849,18 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
 
     // While that keyring has the name, the look over the install says so
     // and fails.
-    let looked = daemon.run(&["doctor", "--bus", &keyring.address], "");
+    let looked = daemon.run(&["doctor", "-v", "--bus", &keyring.address], "");
     assert!(!looked.ok, "{}", looked.stdout);
     assert!(
         looked.stdout.contains(&format!(
-            "problem  org.freedesktop.secrets is provided by {me} (pid {})",
+            "org.freedesktop.secrets is provided by {me} (pid {})",
             std::process::id()
         )),
         "{}",
         looked.stdout
     );
     assert!(
-        looked.stdout.contains("vaultd is running") && looked.stdout.contains("store unlocked"),
+        looked.stdout.contains("running (pid") && looked.stdout.contains("store unlocked"),
         "{}",
         looked.stdout
     );
@@ -868,7 +868,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(
         looked
             .stdout
-            .contains("problem  Your programs can get at the vaultd process"),
+            .contains("your programs can read or debug the vaultd process"),
         "{}",
         looked.stdout
     );
@@ -991,7 +991,7 @@ fn doctor_tries_the_process_that_answers_and_not_the_one_that_made_the_socket() 
     let daemon = Daemon { dir, socket };
     let (mut bus, address) = keyring::private_bus(&daemon.dir);
 
-    let looked = daemon.run(&["doctor", "--bus", &address], "");
+    let looked = daemon.run(&["doctor", "-v", "--bus", &address], "");
     maker.kill().unwrap();
     maker.wait().unwrap();
     bus.kill().unwrap();
@@ -999,7 +999,7 @@ fn doctor_tries_the_process_that_answers_and_not_the_one_that_made_the_socket() 
     assert!(
         looked
             .stdout
-            .contains(&format!("vaultd is running (pid {})", std::process::id())),
+            .contains(&format!("running (pid {})", std::process::id())),
         "it should name this process, not {}:\n{}",
         maker.id(),
         looked.stdout

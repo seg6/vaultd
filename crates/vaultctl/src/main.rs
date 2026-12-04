@@ -139,6 +139,9 @@ enum Command {
         /// Check the D-Bus at this address instead of the session bus
         #[arg(long, value_name = "ADDRESS")]
         bus: Option<String>,
+        /// List every check, with an explanation of each finding
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Write an encrypted backup, or unencrypted JSON with --plain
     Export {
@@ -616,7 +619,9 @@ fn run(cli: Cli) -> Result<()> {
     };
     // The commands that have to work when the core does not.
     match &cli.command {
-        Command::Doctor { bus } => return doctor::run(&socket, bus.as_deref()),
+        Command::Doctor { bus, verbose } => {
+            return doctor::run(&socket, bus.as_deref(), *verbose);
+        }
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(*shell, &mut command, "vaultctl", &mut io::stdout());
