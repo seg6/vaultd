@@ -232,6 +232,43 @@ fn pidfd_info(pidfd: BorrowedFd<'_>) -> io::Result<PidfdInfo> {
     Ok(info)
 }
 
+/// The pid behind a pidfd as this process sees it, from the kernel's
+/// description of the descriptor. This is what there is on kernels before
+/// `PIDFD_GET_INFO` (6.13). On its own the number proves nothing: the
+/// caller pins it to the process the same way it does a pid from the
+/// ioctl, by opening `/proc/PID` and then seeing that the pidfd's process
+/// is still there.
+fn pidfd_pid(pidfd: BorrowedFd<'_>) -> io::Result<u32> {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("Pid:"))
+        .and_then(|pid| pid.trim().parse::<i64>().ok())
+        // -1 once the process is gone, 0 for one in a pid namespace this
+        // process cannot see into.
+        .filter(|pid| *pid > 0)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(|| io::Error::other("the descriptor names no process this one can see"))
+}
+
+/// `statfs` magic of pidfs, where every process instance has an inode
+/// number of its own (Linux 6.9). Before that all pidfds share one inode.
+const PID_FS_MAGIC: i64 = 0x5049_4446;
+
+/// Whether this kernel can tell one process from the next that gets its
+/// number. Everything that lasts "until the process exits" rests on it.
+pub fn kernel_tells_processes_apart() -> bool {
+    let Ok(own) = pidfd_open(std::process::id()) else {
+        return false;
+    };
+    // SAFETY: an all-zero statfs is a valid value for the kernel to fill.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `own` is a live descriptor and `fs` is writable.
+    let rc = unsafe { libc::fstatfs(own.as_raw_fd(), &raw mut fs) };
+    #[allow(clippy::unnecessary_cast)]
+    let magic = fs.f_type as i64;
+    rc == 0 && magic == PID_FS_MAGIC
+}
+
 fn pidfd_alive(pidfd: BorrowedFd<'_>) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     let rc = unsafe {
@@ -282,11 +319,13 @@ fn read_small(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     Ok(text)
 }
 
+/// The first number of a line of `/proc/PID/status`. Some lines have
+/// several: the real id comes first in `Uid:`.
 fn status_field(status: &str, field: &str) -> Option<u32> {
     status
         .lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
-        .and_then(|value| value.trim().parse().ok())
+        .and_then(|value| value.split_whitespace().next()?.parse().ok())
 }
 
 /// Whether `path` and every directory above it can only be changed by root.
@@ -325,6 +364,12 @@ impl Inspector {
     /// Describes the process behind `pidfd`. Never fails: whatever cannot
     /// be established makes the subject opaque.
     pub fn inspect(&self, pidfd: BorrowedFd<'_>) -> Subject {
+        self.inspect_as(pidfd, true)
+    }
+
+    /// `ask_kernel` is whether to try `PIDFD_GET_INFO`. The tests turn it
+    /// off to go the way an older kernel makes this go.
+    fn inspect_as(&self, pidfd: BorrowedFd<'_>, ask_kernel: bool) -> Subject {
         let instance = File::from(pidfd.try_clone_to_owned().expect("dup pidfd"))
             .metadata()
             .map(|m| m.ino())
@@ -344,15 +389,27 @@ impl Inspector {
             ancestry: Vec::new(),
         };
 
-        match pidfd_info(pidfd) {
+        // The kernel says both at once where it can (6.13). Before that
+        // the pid comes from the descriptor and the user from the process
+        // directory, once that is known to be the right one.
+        let mut uid = None;
+        let info = if ask_kernel {
+            pidfd_info(pidfd)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ENOTTY))
+        };
+        match info {
             Ok(info) => {
                 subject.pid = info.pid;
-                subject.uid = info.ruid;
+                uid = Some(info.ruid);
             }
-            Err(_) => {
-                subject.flags.push("no-pidfd-info");
-                return subject;
-            }
+            Err(_) => match pidfd_pid(pidfd) {
+                Ok(pid) => subject.pid = pid,
+                Err(_) => {
+                    subject.flags.push("no-pidfd-info");
+                    return subject;
+                }
+            },
         }
 
         // The pid cannot be reused while its process exists, so if the
@@ -365,6 +422,16 @@ impl Inspector {
                 return subject;
             }
         };
+        match uid.or_else(|| {
+            let status = read_small(dir.as_fd(), c"status").ok()?;
+            status_field(&status, "Uid")
+        }) {
+            Some(uid) => subject.uid = uid,
+            None => {
+                subject.flags.push("no-pidfd-info");
+                return subject;
+            }
+        }
         self.fill(&mut subject, dir.as_fd());
         subject
     }
@@ -625,6 +692,59 @@ mod tests {
         assert_eq!(gone.class, Class::Opaque);
         assert_eq!(gone.instance, sleep.instance);
         assert_eq!(gone.max_lifetime(), Lifetime::Once);
+    }
+
+    #[test]
+    fn a_kernel_without_the_info_call_gives_the_same_answers() {
+        assert!(kernel_tells_processes_apart());
+        let inspector = Inspector::default();
+        let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        settled(&child);
+        for pid in [std::process::id(), child.id()] {
+            let pidfd = pidfd_open(pid).unwrap();
+            assert_eq!(pidfd_pid(pidfd.as_fd()).unwrap(), pid);
+            let new = inspector.inspect_as(pidfd.as_fd(), true);
+            let old = inspector.inspect_as(pidfd.as_fd(), false);
+            assert_eq!(
+                (
+                    old.pid,
+                    old.uid,
+                    old.instance,
+                    &old.exe,
+                    old.class,
+                    &old.flags
+                ),
+                (
+                    new.pid,
+                    new.uid,
+                    new.instance,
+                    &new.exe,
+                    new.class,
+                    &new.flags
+                )
+            );
+            // SAFETY: getuid has no preconditions.
+            assert_eq!(old.uid, unsafe { libc::getuid() });
+            assert!(old.flags.is_empty(), "{:?}", old.flags);
+        }
+
+        // A process that is gone is nobody, whichever way it is asked.
+        let pidfd = pidfd_open(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(pidfd_pid(pidfd.as_fd()).is_err());
+        let gone = inspector.inspect_as(pidfd.as_fd(), false);
+        assert_eq!(gone.class, Class::Opaque);
+        assert_eq!(gone.uid, u32::MAX);
+        assert_eq!(gone.flags, ["no-pidfd-info"]);
+
+        // Something that is not a pidfd names nobody either.
+        let file = File::open("/proc/self/status").unwrap();
+        assert!(pidfd_pid(file.as_fd()).is_err());
+        assert_eq!(
+            status_field("Name:\tx\nUid:\t1000\t1001\t1002\t1003\n", "Uid"),
+            Some(1000)
+        );
     }
 
     #[test]

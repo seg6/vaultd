@@ -194,6 +194,13 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 .into(),
         );
     }
+    if !vaultd::subject::kernel_tells_processes_apart() {
+        return Err(
+            "this kernel cannot tell one process from the next by its descriptor \
+             (pidfs, Linux 6.9), and vaultd does not run without that"
+                .into(),
+        );
+    }
     let data_dir = match options.data_dir {
         Some(dir) => dir,
         None => home_dir()
