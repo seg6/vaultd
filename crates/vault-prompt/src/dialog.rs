@@ -145,6 +145,16 @@ impl eframe::App for Dialog {
         }
     }
 
+    /// Nothing behind the rounded corners of a window that draws its own
+    /// outline.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.view.bare() {
+            [0.0; 4]
+        } else {
+            visuals.panel_fill.to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let (action, _) = self.view.show(ui);
         if self.ended() {

@@ -17,6 +17,7 @@ image.workspace = true
 libc.workspace = true
 unic-langid.workspace = true
 vaultd-proto = { path = "../vaultd-proto" }
+wayland-client.workspace = true
 zbus.workspace = true
 zeroize.workspace = true
 

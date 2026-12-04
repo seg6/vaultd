@@ -9,6 +9,7 @@ mod app;
 mod demo;
 mod dialog;
 mod field;
+mod frame_probe;
 mod text;
 mod theme;
 mod view;
@@ -105,10 +106,17 @@ fn run() -> Result<ExitCode, String> {
         .unwrap_or_else(|| text::fallback_name(&request.subject));
     let height = view::measure(&request, &fonts, &name);
 
+    // GNOME's compositor leaves title bars to the programs, and the one the
+    // toolkit would draw is a grey strip with three boxes in it. There the
+    // prompt is a window without a frame that rounds its own corners.
+    let bare = !frame_probe::compositor_draws_title_bars();
+
     let ending = Arc::new(Mutex::new(Ending::None));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(text::window_title(&request))
+            .with_decorations(!bare)
+            .with_transparent(bare)
             .with_app_id("vault-prompt")
             .with_inner_size([theme::WIDTH, height])
             .with_resizable(false)
@@ -142,7 +150,7 @@ fn run() -> Result<ExitCode, String> {
                         Face::Letter(name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?'))
                     }
                 };
-                let view = View::new(request, strong, name, face);
+                let view = View::new(request, strong, name, face, bare);
                 Ok(Box::new(Dialog::new(ctx, view, sock, ending)))
             }),
         )

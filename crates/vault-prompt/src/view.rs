@@ -14,6 +14,9 @@ use crate::text;
 use crate::theme::{BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
 use crate::widgets::{self, Face, Look, Row};
 
+/// How round the corners of a window without a frame are.
+const BARE_RADIUS: f32 = 14.0;
+
 pub enum State {
     Editing,
     /// An answer is with the core.
@@ -42,10 +45,19 @@ pub struct View {
     /// The requesting program as the user knows it.
     name: String,
     face: Face,
+    /// The window has no frame from anybody: the prompt rounds its own
+    /// corners, draws its own edge and is moved by its background.
+    bare: bool,
 }
 
 impl View {
-    pub fn new(request: PromptRequest, strong: Strong, name: String, face: Face) -> View {
+    pub fn new(
+        request: PromptRequest,
+        strong: Strong,
+        name: String,
+        face: Face,
+        bare: bool,
+    ) -> View {
         View {
             field: PasswordField::new(),
             lifetime: request.lifetime,
@@ -56,8 +68,14 @@ impl View {
             strong,
             name,
             face,
+            bare,
             request,
         }
+    }
+
+    /// Whether the prompt draws the outline of its own window.
+    pub fn bare(&self) -> bool {
+        self.bare
     }
 
     /// The answer the user has entered. Wipes the field.
@@ -78,8 +96,26 @@ impl View {
             palette: Palette::of(ui),
             strong: self.strong,
         };
-        ui.painter()
-            .rect_filled(ui.max_rect(), 0.0, look.palette.bg);
+        if self.bare {
+            let whole = ui.max_rect();
+            ui.painter()
+                .rect_filled(whole, BARE_RADIUS, look.palette.bg);
+            ui.painter().rect_stroke(
+                whole,
+                BARE_RADIUS,
+                egui::Stroke::new(1.0, look.palette.border),
+                egui::StrokeKind::Inside,
+            );
+            // With no title bar to take hold of, the background moves the
+            // window. Everything drawn after this is in front of it.
+            let background = ui.interact(whole, ui.scope_id().with("window"), egui::Sense::drag());
+            if background.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        } else {
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0.0, look.palette.bg);
+        }
         // What a screen reader announces when the window opens.
         let title = text::window_title(&self.request);
         ui.ctx()
@@ -251,7 +287,7 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> f32 {
     let ctx = egui::Context::default();
     fonts.install(&ctx);
     let face = Face::Letter('a');
-    let mut view = View::new(request.clone(), fonts.strong, name.to_owned(), face);
+    let mut view = View::new(request.clone(), fonts.strong, name.to_owned(), face, false);
     let input = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

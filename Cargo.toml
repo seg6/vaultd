@@ -45,6 +45,9 @@ fluent-bundle = "0.16"
 fontique = "0.13"
 image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+# Already in the tree through winit. The prompt asks the compositor one
+# question with it before it opens its window.
+wayland-client = "0.31"
 hkdf = "0.13"
 hmac = "0.13"
 libc = "0.2"
