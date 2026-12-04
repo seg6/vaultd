@@ -107,9 +107,9 @@ fn a_prompt_started_for_the_core_connects_and_is_answered() {
 
     let ticket = ask(&mut client);
     await_prompt_wanted(&mut front_end);
-    let prompt = sway.prompt(&["--attach", socket]);
-    wait_for("the overlay", || !sway.overlays().is_empty());
-    std::thread::sleep(Duration::from_millis(300));
+    let prompt = sway
+        .prompt(&["--attach", socket])
+        .shown("the overlay", || !sway.overlays().is_empty());
     sway.type_text("pw");
     sway.press("Return");
     let done = client
@@ -125,9 +125,9 @@ fn a_prompt_started_for_the_core_connects_and_is_answered() {
     admin.call(Call::Lock).unwrap();
     let ticket = ask(&mut client);
     await_prompt_wanted(&mut front_end);
-    let _prompt = sway.prompt(&["--attach", socket]);
-    wait_for("the overlay", || !sway.overlays().is_empty());
-    std::thread::sleep(Duration::from_millis(300));
+    let _prompt = sway
+        .prompt(&["--attach", socket])
+        .shown("the overlay", || !sway.overlays().is_empty());
     sway.press("Escape");
     let done = client
         .wait_consent(&ticket.id, SOON)

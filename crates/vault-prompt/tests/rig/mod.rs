@@ -53,8 +53,9 @@ pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A prompt that was started, and what it said when it ended.
-pub struct Prompt(Child);
+/// A prompt that was started, and what it said when it ended. It knows
+/// where the compositor it runs in keeps its log.
+pub struct Prompt(Child, PathBuf);
 
 impl Prompt {
     pub fn running(&mut self) -> bool {
@@ -79,15 +80,16 @@ impl Prompt {
     /// Waits for the prompt to be on screen. A prompt that never gets
     /// there is ended, and what it had to say about it goes with the
     /// failure: on a machine nobody sits at, that is all there is to go by.
-    fn shown(mut self, what: &str, mut there: impl FnMut() -> bool) -> Prompt {
+    pub fn shown(mut self, what: &str, mut there: impl FnMut() -> bool) -> Prompt {
         let deadline = Instant::now() + PATIENCE;
         while !there() {
             if Instant::now() >= deadline {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
                 panic!(
-                    "timed out waiting for {what}; the prompt said:\n{}",
-                    self.said()
+                    "timed out waiting for {what}; the prompt said:\n{}\nand sway:\n{}",
+                    self.said(),
+                    fs::read_to_string(&self.1).unwrap_or_default()
                 );
             }
             sleep(Duration::from_millis(50));
@@ -108,6 +110,7 @@ impl Drop for Prompt {
 /// A headless sway with a directory, a socket and a keyboard of its own.
 pub struct Sway {
     pub dir: PathBuf,
+    log: PathBuf,
     sway: Child,
     keyboard: Option<Child>,
 }
@@ -140,6 +143,10 @@ impl Sway {
         )
         .expect("write sway's configuration");
 
+        // What sway has to say outlives the directory, for a test that
+        // fails where nobody can look.
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sway-{name}.log"));
+        let said = fs::File::create(&log).expect("a file for sway's log");
         let sway = Command::new("sway")
             .arg("--config")
             .arg(&config)
@@ -152,11 +159,12 @@ impl Sway {
             .env_remove("DISPLAY")
             .env_remove("I3SOCK")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(said)
             .spawn()
             .expect("start sway");
         let mut rig = Sway {
             dir,
+            log,
             sway,
             keyboard: None,
         };
@@ -200,7 +208,7 @@ impl Sway {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start the prompt");
-        Prompt(child)
+        Prompt(child, self.log.clone())
     }
 
     pub fn ask(&self, kind: &str) -> Value {
