@@ -31,6 +31,9 @@ const MOST_INPUT: usize = 64 * 1024;
 /// How long the user has to open a locked store before git asks for the
 /// password itself.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// How long a request waits in silence before the user is told what it
+/// is waiting for. Most are answered sooner, at a prompt the user sees.
+const QUIET: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "\
 Usage: git-credential-vaultd [OPTIONS] <get|store|erase>
@@ -200,16 +203,40 @@ fn opened(client: &mut Client) -> Result<bool, ClientError> {
     let Reply::Consent(info) = reply else {
         return Err(vaultd_proto::client::unexpected(&reply));
     };
-    if info.state != ConsentState::Pending {
-        return Ok(info.state == ConsentState::Granted);
-    }
-    match client.wait_consent(&info.id, Some(PATIENCE))? {
-        Some(done) => Ok(done.state == ConsentState::Granted),
-        None => {
-            let _ = client.call(Call::CancelConsent(ById { id: info.id }));
-            Ok(false)
+    let state = if info.state != ConsentState::Pending {
+        info.state
+    } else {
+        let done = match client.wait_consent(&info.id, Some(QUIET))? {
+            Some(done) => Some(done),
+            None => {
+                // git shows what a helper writes on standard error.
+                eprintln!("git-credential-vaultd: waiting for approval in the vaultd prompt");
+                client.wait_consent(&info.id, Some(PATIENCE.saturating_sub(QUIET)))?
+            }
+        };
+        match done {
+            Some(done) => done.state,
+            None => {
+                let _ = client.call(Call::CancelConsent(ById { id: info.id }));
+                eprintln!(
+                    "git-credential-vaultd: timed out after {} s waiting for the store to be \
+                     unlocked. Answer the request at the vaultd prompt, or with `vaultctl \
+                     consent list` and `vaultctl consent allow`.",
+                    PATIENCE.as_secs()
+                );
+                return Ok(false);
+            }
         }
+    };
+    match state {
+        ConsentState::Granted => return Ok(true),
+        ConsentState::Denied => eprintln!(
+            "git-credential-vaultd: vaultd refused to unlock the store for this program: \
+             the policy forbids it"
+        ),
+        _ => eprintln!("git-credential-vaultd: unlocking the store was declined"),
     }
+    Ok(false)
 }
 
 fn get(client: &mut Client, state: StoreState, asked: &Asked) -> Result<(), ClientError> {
@@ -245,11 +272,18 @@ fn store(client: &mut Client, state: StoreState, asked: &Asked) -> Result<(), Cl
     // git stores what has just worked. A store that is locked now was
     // not opened for the question either, and the user typed the
     // password to git: asking to open it for this would be asking twice.
-    let (Some(attrs), Some(password), Some(_), StoreState::Unlocked) =
-        (asked.attrs(), &asked.password, &asked.username, state)
+    // So it is not stored, and the user is told.
+    let (Some(attrs), Some(password), Some(_)) = (asked.attrs(), &asked.password, &asked.username)
     else {
         return Ok(());
     };
+    if state != StoreState::Unlocked {
+        eprintln!(
+            "git-credential-vaultd: the password was not saved because the vaultd store is \
+             locked. It is saved the next time git uses it while the store is unlocked."
+        );
+        return Ok(());
+    }
     client.call(Call::CreateItem(CreateItem {
         collection: CollectionRef::Alias("default".to_owned()),
         label: asked.label(),
@@ -285,7 +319,16 @@ fn main() -> ExitCode {
     let mut unexpected = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--socket") => socket = args.next().map(PathBuf::from),
+            Some("--socket") => match args.next() {
+                Some(path) => socket = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!(
+                        "git-credential-vaultd: --socket requires a path\n\
+                         Try 'git-credential-vaultd --help'."
+                    );
+                    return ExitCode::from(2);
+                }
+            },
             Some("-h" | "--help") => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -333,8 +376,25 @@ fn main() -> ExitCode {
         }
     };
     let socket = socket.unwrap_or_else(vaultd_proto::default_socket_path);
-    let done = Client::connect(&socket, "git-credential-vaultd")
-        .and_then(|(mut client, hello)| work(&mut client, hello.state, &asked));
+    let done = match Client::connect(&socket, "git-credential-vaultd") {
+        Ok((mut client, hello)) => work(&mut client, hello.state, &asked),
+        // Nothing listens there: no socket, or one left by a vaultd
+        // that is gone.
+        Err(ClientError::Io(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            eprintln!(
+                "git-credential-vaultd: vaultd is not running at {}. Run `vaultctl doctor` for \
+                 details.",
+                socket.display()
+            );
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => Err(err),
+    };
     if let Err(err) = done {
         // Said, and no more than said: git carries on without this
         // helper, which is better than a fetch that fails.

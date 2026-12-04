@@ -179,32 +179,43 @@ impl Rig {
         }
     }
 
-    /// Runs the helper as git would, with `lines` on its input.
+    /// Runs the helper as git would, with `lines` on its input. It must
+    /// have nothing to say on standard error.
     fn helper(&self, action: &str, lines: &str) -> String {
-        let mut child = Command::new(HELPER)
-            .arg("--socket")
-            .arg(&self.socket)
-            .arg(action)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(lines.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success());
-        assert!(
-            output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
+        let (out, said) = self.helper_says(action, lines);
+        assert!(said.is_empty(), "{said}");
+        out
     }
+
+    /// The same, with what the helper said on standard error.
+    fn helper_says(&self, action: &str, lines: &str) -> (String, String) {
+        helper_at(&self.socket, action, lines)
+    }
+}
+
+/// Runs the helper against the socket at `socket`.
+fn helper_at(socket: &Path, action: &str, lines: &str) -> (String, String) {
+    let mut child = Command::new(HELPER)
+        .arg("--socket")
+        .arg(socket)
+        .arg(action)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
 }
 
 impl Drop for Rig {
@@ -392,8 +403,13 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
     let mut client = rig.client();
     client.call(Call::Lock).unwrap();
 
-    // Storing does not ask for the store to be opened, and stores nothing.
-    rig.helper("store", &format!("{remote}username=other\npassword=x\n"));
+    // Storing does not ask for the store to be opened, and stores
+    // nothing, and says so.
+    let (_, said) = rig.helper_says("store", &format!("{remote}username=other\npassword=x\n"));
+    assert!(
+        said.contains("was not saved because the vaultd store is locked"),
+        "{said}"
+    );
     assert!(
         matches!(client.call(Call::ListConsents), Ok(Reply::Consents(waiting)) if waiting.is_empty())
     );
@@ -415,11 +431,25 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
         }));
     };
 
-    // Turned down: the helper says nothing, and git would ask the user.
+    // Turned down: the helper answers nothing and says why, and git
+    // would ask the user.
     std::thread::scope(|scope| {
-        let asking = scope.spawn(|| rig.helper("get", remote));
+        let asking = scope.spawn(|| rig.helper_says("get", remote));
         answer_with(&mut client, None);
-        assert_eq!(asking.join().unwrap(), "");
+        let (out, said) = asking.join().unwrap();
+        assert_eq!(out, "");
+        assert!(said.contains("unlocking the store was declined"), "{said}");
+    });
+    // A request that waits says what it waits for.
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| rig.helper_says("get", remote));
+        std::thread::sleep(Duration::from_secs(3));
+        answer_with(&mut client, None);
+        let (_, said) = asking.join().unwrap();
+        assert!(
+            said.contains("waiting for approval in the vaultd prompt"),
+            "{said}"
+        );
     });
     // Opened: the answer comes as if the store had been open.
     std::thread::scope(|scope| {
@@ -427,4 +457,25 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
         answer_with(&mut client, Some("pw"));
         assert_eq!(asking.join().unwrap(), "username=me\npassword=one\n");
     });
+}
+
+#[test]
+fn the_helper_says_what_is_wrong_with_its_arguments_and_a_missing_vaultd() {
+    let missing = Command::new(HELPER).arg("--socket").output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&missing.stderr);
+    assert!(said.contains("--socket requires a path"), "{said}");
+
+    let dir = std::env::temp_dir().join(format!("vaultd-git-{}", Id::random()));
+    let socket = dir.join("nothing.sock");
+    let (out, said) = helper_at(&socket, "get", "protocol=https\nhost=example.org\n");
+    assert_eq!(out, "");
+    assert_eq!(
+        said,
+        format!(
+            "git-credential-vaultd: vaultd is not running at {}. Run `vaultctl doctor` for \
+             details.\n",
+            socket.display()
+        )
+    );
 }
