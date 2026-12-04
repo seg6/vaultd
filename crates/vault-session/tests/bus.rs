@@ -4,7 +4,7 @@
 //! the `secret` example copied under other names.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -131,6 +131,24 @@ impl Launch for Stub {
 }
 
 // --- the bus, the core and the service --------------------------------------
+
+/// Starts a program that may have been copied into place a moment ago.
+/// While the copy was being written, a test on another thread may have
+/// started a child of its own, and until that child runs its program it
+/// holds the copy open for writing: the kernel then refuses to run it.
+fn started(program: &mut Command) -> Child {
+    let deadline = Instant::now() + SOON;
+    loop {
+        match program.spawn() {
+            Ok(child) => return child,
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                assert!(Instant::now() < deadline, "{program:?}: {err}");
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => panic!("{program:?}: {err}"),
+        }
+    }
+}
 
 struct Rig {
     dir: PathBuf,
@@ -294,13 +312,13 @@ impl Rig {
 
     /// Runs a client program on this rig's bus, feeding it `stdin`.
     fn run(&self, program: &mut Command, stdin: &str) -> Output {
-        let mut child = program
-            .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = started(
+            program
+                .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         child
             .stdin
             .take()
@@ -732,11 +750,14 @@ fn an_encrypted_session_carries_secrets_both_ways() {
     let (_, iv, value, _) = &secrets[&item];
     assert_eq!(&**key.open(iv, value).unwrap(), b"over the wire");
 
-    // What does not decrypt is refused, not stored.
+    // What does not decrypt is refused, not stored. The cipher of this
+    // protocol checks nothing but its padding, and a whole block of noise
+    // has valid padding once in a few hundred keys, so this sends what no
+    // key can make valid: less than a block.
     let garbage: Wire = (
         session.clone(),
         vec![0; 16],
-        vec![1; 16],
+        vec![1; 15],
         "text/plain".into(),
     );
     assert_eq!(
@@ -1003,13 +1024,13 @@ fn a_program_that_leaves_takes_its_question_with_it() {
     let asker = rig.program("asker");
 
     // The prompt is up and nobody answers it.
-    let mut child = Command::new(&asker)
-        .args(["lookup", "name=Bank"])
-        .env("DBUS_SESSION_BUS_ADDRESS", &rig.address)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = started(
+        Command::new(&asker)
+            .args(["lookup", "name=Bank"])
+            .env("DBUS_SESSION_BUS_ADDRESS", &rig.address)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     rig.stub.await_prompts(1);
     let waiting = |rig: &mut Rig| match rig.admin.call(Call::ListConsents).unwrap() {
         Reply::Consents(waiting) => waiting.len(),
