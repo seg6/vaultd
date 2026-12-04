@@ -115,6 +115,11 @@ fn nobody_but_the_owner_is_answered() {
     play("strangers");
 }
 
+#[test]
+fn a_flatpak_app_of_the_owner_is_known_by_its_app_id() {
+    play("sandboxed");
+}
+
 /// What a package puts on the core's binary. With a file capability the
 /// kernel clears what the unit gave the process, unless the file names
 /// the same capabilities as ones it may inherit. A binary marked with the
@@ -169,6 +174,8 @@ fn stage() {
         "owner:whoami" => owner_whoami(&dir),
         "owner:hello" => owner_hello(&dir),
         "owner:admin" => owner_admin(&dir),
+        "root:sandboxed" => root_sandboxed(&dir),
+        "sandboxed" => sandboxed(&dir),
         "stranger" => refused_at_the_door(&dir),
         other => panic!("no stage {other}"),
     }
@@ -375,17 +382,17 @@ fn powerless(core: &Core) {
     for thread in &threads {
         assert_eq!(thread.capabilities, [0, 0, 0, 0], "{thread:?}");
         assert!(thread.no_new_privs, "{thread:?}");
-        assert_eq!(thread.uids[..3], [CORE, CORE, CORE], "{thread:?}");
         assert_eq!(thread.gids[..3], [CORE, CORE, CORE], "{thread:?}");
         if thread.name == "reader" {
             readers += 1;
-            assert_eq!(
-                (thread.uids[3], thread.gids[3]),
-                (OWNER, OWNER),
-                "{thread:?}"
-            );
+            // The owner's effective user, to look into the owner's user
+            // namespaces. The real and saved users, which say who may
+            // signal or trace the thread, stay the core's.
+            assert_eq!(thread.uids, [CORE, OWNER, CORE, OWNER], "{thread:?}");
+            assert_eq!(thread.gids[3], OWNER, "{thread:?}");
         } else {
-            assert_eq!((thread.uids[3], thread.gids[3]), (CORE, CORE), "{thread:?}");
+            assert_eq!(thread.uids, [CORE, CORE, CORE, CORE], "{thread:?}");
+            assert_eq!(thread.gids[3], CORE, "{thread:?}");
         }
     }
     assert_eq!(readers, 4, "{threads:?}");
@@ -526,7 +533,58 @@ fn root_strangers(dir: &Path) {
     refused(0, true, OWNER, "running as root");
 }
 
+/// A program of the owner's in a sandbox as Flatpak makes one: a user
+/// and mount namespace of its own, with the metadata file at the root it
+/// sees. The core's readers are not in that namespace, nor its owner.
+fn root_sandboxed(dir: &Path) {
+    let core = system_core(dir);
+    let root = dir.join("sandbox");
+    directory(&root, OWNER, 0o755);
+    let _tidy = Tidy(root.clone());
+    let script = format!(
+        "set -e; r={root}; mount -t tmpfs none $r; \
+         printf '[Application]\\nname=org.example.Sandboxed\\n' > $r/.flatpak-info; \
+         mkdir -p $r/usr $r/proc $r{dir}; \
+         mount --rbind /usr $r/usr; mount --rbind /proc $r/proc; mount --rbind {dir} $r{dir}; \
+         for l in bin lib lib64; do [ -e /$l ] && ln -s usr/$l $r/$l; done; \
+         exec chroot $r {stage} {args}",
+        root = root.display(),
+        dir = dir.display(),
+        stage = dir.join("bin/stage").display(),
+        args = STAGE_ARGS.join(" "),
+    );
+    let output = setpriv(OWNER)
+        .args([
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "sh",
+            "-c",
+        ])
+        .arg(script)
+        .env("VAULTD_STAGE", "sandboxed")
+        .env("VAULTD_STAGE_DIR", dir)
+        .env("VAULTD_STAGE_SOCKET", &core.socket)
+        .env("VAULTD_STAGE_CORE", core.pid().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    passed("the sandboxed program", &output, &core);
+}
+
 // --- the users -----------------------------------------------------------------
+
+/// Inside the sandbox of [`root_sandboxed`]: the core names it by its app.
+fn sandboxed(_dir: &Path) {
+    let me = whoami(&mut connect());
+    assert_eq!(me.class, vaultd_proto::Class::Sandboxed, "{me:?}");
+    assert_eq!(
+        me.app_id.as_deref(),
+        Some("org.example.Sandboxed"),
+        "{me:?}"
+    );
+}
 
 fn socket() -> PathBuf {
     PathBuf::from(std::env::var("VAULTD_STAGE_SOCKET").unwrap())
@@ -640,9 +698,22 @@ fn owner_boundary(dir: &Path) {
     // SAFETY: system calls on a process id, with no memory handed over
     // but two buffers of this function's that outlive the call.
     unsafe {
-        for signal in [0, libc::SIGSTOP, libc::SIGTERM, libc::SIGKILL] {
-            assert_eq!(libc::kill(pid, signal), -1, "signal {signal} was sent");
-            assert_eq!(errno(), libc::EPERM);
+        // Every thread, the readers with the owner's effective user too.
+        let mut tasks = Vec::new();
+        for task in fs::read_dir(proc_("task")).unwrap() {
+            let tid: libc::pid_t = task.unwrap().file_name().to_str().unwrap().parse().unwrap();
+            tasks.push(tid);
+        }
+        assert!(tasks.len() > 4, "{tasks:?}");
+        for tid in tasks {
+            for signal in [0, libc::SIGSTOP, libc::SIGTERM, libc::SIGKILL] {
+                assert_eq!(
+                    libc::kill(tid, signal),
+                    -1,
+                    "signal {signal} was sent to {tid}"
+                );
+                assert_eq!(errno(), libc::EPERM);
+            }
         }
         for request in [libc::PTRACE_ATTACH, libc::PTRACE_SEIZE] {
             let none = std::ptr::null_mut::<libc::c_void>();
@@ -863,12 +934,16 @@ fn root_admin(dir: &Path, core: &Core) {
     client.call(Call::GetItem(ById { id: item })).unwrap();
 }
 
-/// The socket that answers root does not answer the owner.
+/// The socket that answers root does not answer the owner, past telling
+/// them that it is root's.
 fn owner_admin(_dir: &Path) {
     let admin = vaultd_proto::admin_socket_beside(&socket());
     match Client::connect(&admin, "owner") {
-        Err(ClientError::Server(body)) => panic!("answered: {body:?}"),
-        Err(_) => {}
+        Err(ClientError::Server(body)) => {
+            assert_eq!(body.code, ErrorCode::Denied);
+            assert!(body.msg.contains("sudo"), "{body:?}");
+        }
+        Err(other) => panic!("turned away without a word: {other}"),
         Ok((_, hello)) => panic!("let in: {hello:?}"),
     }
 }

@@ -2,9 +2,9 @@
 
 use std::ffi::CStr;
 use std::fs;
-use std::io;
-use std::os::fd::FromRawFd;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +21,8 @@ use vaultd::{agent, secmem, server};
 const READERS: usize = 4;
 /// How long a prompt started by the front end has to connect.
 const PROMPT_WAIT: Duration = Duration::from_secs(10);
+/// The file in the data directory that a running core holds locked.
+const LOCK_FILE: &str = "vaultd.lock";
 
 const USAGE: &str = "\
 Usage: vaultd [OPTIONS]
@@ -60,7 +62,8 @@ Options:
       --audit-keep-days N      Delete audit records older than N days, or keep
                                them forever with 0 [default: 365]
       --journal-socket PATH    Copy audit records to the journal at this socket
-                               [default: /run/systemd/journal/socket]
+                               [default: /run/systemd/journal/socket when
+                               systemd started vaultd, otherwise none]
       --require-secure-exec    Exit unless started in secure-execution mode
   -h, --help                   Print help
   -V, --version                Print version
@@ -81,7 +84,9 @@ struct Options {
     /// `None` looks for the front end next to this program.
     front_end: Option<PathBuf>,
     audit_keep_days: u64,
-    journal: PathBuf,
+    /// `None` is the journal's own socket for a core that systemd started,
+    /// and no copy for any other.
+    journal: Option<PathBuf>,
     require_secure_exec: bool,
 }
 
@@ -97,9 +102,10 @@ fn parse_args() -> Result<Option<Options>, String> {
         prompter: None,
         front_end: None,
         audit_keep_days: 365,
-        journal: vaultd::audit::JOURNAL_SOCKET.into(),
+        journal: None,
         require_secure_exec: false,
     };
+    let mut no_prompter = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -131,7 +137,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             Some("--prompter") => {
                 options.prompter = Some(Prompter::Program(value("--prompter")?));
             }
-            Some("--no-prompter") => options.prompter = Some(Prompter::None),
+            Some("--no-prompter") => no_prompter = true,
             Some("--front-end-prompts") => options.front_end_prompts = true,
             Some("--front-end") => options.front_end = Some(value("--front-end")?),
             Some("--audit-keep-days") => {
@@ -146,7 +152,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                         )
                     })?;
             }
-            Some("--journal-socket") => options.journal = value("--journal-socket")?,
+            Some("--journal-socket") => options.journal = Some(value("--journal-socket")?),
             Some("--require-secure-exec") => options.require_secure_exec = true,
             Some("-h" | "--help") => {
                 print!("{USAGE}");
@@ -159,7 +165,112 @@ fn parse_args() -> Result<Option<Options>, String> {
             _ => return Err(format!("unexpected argument '{}'", arg.to_string_lossy())),
         }
     }
+    match (&options.prompter, no_prompter) {
+        (Some(_), true) => {
+            return Err("--no-prompter and --prompter cannot be used together".into());
+        }
+        (Some(Prompter::Program(program)), false) => check_prompter(program)?,
+        (_, true) => options.prompter = Some(Prompter::None),
+        _ => {}
+    }
+    if options.owner_group.is_some() && options.owner.is_none() {
+        return Err("--owner-group requires --owner".into());
+    }
     Ok(Some(options))
+}
+
+/// A prompter named on the command line has to be a program, or the
+/// first request that needs one would be the first to find out.
+fn check_prompter(program: &Path) -> Result<(), String> {
+    let shown = program.display();
+    match fs::metadata(program) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(format!("--prompter {shown} does not exist"))
+        }
+        Err(err) => Err(format!("--prompter {shown} cannot be read: {err}")),
+        Ok(meta) if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 => {
+            Err(format!("--prompter {shown} is not an executable file"))
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Whether systemd started this process as a service: its standard error
+/// or output is the stream systemd connected to the journal. Only then
+/// are its audit records copied there by default.
+///
+/// `JOURNAL_STREAM` alone does not say so. It is passed on to everything
+/// a service starts, which is every program of a desktop session that
+/// runs as a service, so the device and inode it names are compared with
+/// those of the descriptors this process has.
+fn run_by_systemd() -> bool {
+    std::env::var_os("JOURNAL_STREAM").is_some_and(|stream| {
+        [libc::STDERR_FILENO, libc::STDOUT_FILENO]
+            .iter()
+            .any(|&fd| is_journal_stream(&stream, fd))
+    })
+}
+
+/// Whether descriptor `fd` is the stream that `JOURNAL_STREAM`, given as
+/// `stream`, names by device and inode.
+fn is_journal_stream(stream: &std::ffi::OsStr, fd: i32) -> bool {
+    let Some((dev, ino)) = stream.to_str().and_then(|stream| {
+        let (dev, ino) = stream.split_once(':')?;
+        Some((dev.parse::<u64>().ok()?, ino.parse::<u64>().ok()?))
+    }) else {
+        return false;
+    };
+    // SAFETY: a zeroed stat is a valid one to have filled in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on a number; it fails if nothing is open there.
+    let open = unsafe { libc::fstat(fd, &mut stat) } == 0;
+    #[allow(clippy::unnecessary_cast)]
+    let same = stat.st_dev as u64 == dev && stat.st_ino as u64 == ino;
+    open && same
+}
+
+/// The lock that keeps a second core off the store in `dir`, held for as
+/// long as the returned file is open. Two cores on one store would each
+/// have a lock state and an audit chain of their own.
+fn lock_store(dir: &Path) -> Result<fs::File, String> {
+    let cannot = |err: io::Error| format!("cannot lock the store in {}: {err}", dir.display());
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(cannot)?;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(LOCK_FILE))
+        .map_err(cannot)?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(cannot(err));
+        }
+        // The holder wrote its number into the file once it had the lock.
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        let holder = match text.trim().parse::<u32>() {
+            Ok(pid) => format!("another vaultd (pid {pid})"),
+            Err(_) => "another vaultd".to_owned(),
+        };
+        return Err(format!(
+            "the store in {} is already open by {holder}. Stop that vaultd first, \
+             or give this one another --data-dir.",
+            dir.display()
+        ));
+    }
+    let written = file
+        .set_len(0)
+        .and_then(|()| file.write_all(format!("{}\n", std::process::id()).as_bytes()));
+    written.map_err(cannot)?;
+    Ok(file)
 }
 
 /// Shuts the usual same-user windows into the process. Returns whether the
@@ -404,6 +515,8 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             .0
             .join(".local/share/vaultd"),
     };
+    // Held until the process exits, which is when the store is closed.
+    let _store_lock = lock_store(&data_dir)?;
     let socket = match (options.socket, options.owner) {
         (Some(socket), _) => socket,
         (None, Some(owner)) => vaultd_proto::system_socket_path(owner),
@@ -431,7 +544,10 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         &data_dir,
         Config {
             kdf: None,
-            journal: Some(options.journal),
+            journal: options.journal.or_else(|| {
+                (run_by_systemd() || inherited.is_some())
+                    .then(|| vaultd::audit::JOURNAL_SOCKET.into())
+            }),
             audit_keep: match options.audit_keep_days {
                 0 => None,
                 days => Some(Duration::from_secs(days.saturating_mul(24 * 60 * 60))),
@@ -591,5 +707,33 @@ fn main() -> ExitCode {
             eprintln!("vaultd: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn only_the_stream_systemd_gave_this_process_is_the_journals() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultd-journal-stream-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = fs::File::create(dir.join("stream")).unwrap();
+        let meta = file.metadata().unwrap();
+        let fd = file.as_raw_fd();
+        let named = format!("{}:{}", meta.dev(), meta.ino());
+        assert!(is_journal_stream(OsStr::new(&named), fd));
+        // Passed down from a service to a program it started, which
+        // writes somewhere else.
+        let other = format!("{}:{}", meta.dev(), meta.ino() + 1);
+        assert!(!is_journal_stream(OsStr::new(&other), fd));
+        for garbage in ["", "1", "a:b", "1:2:3"] {
+            assert!(!is_journal_stream(OsStr::new(garbage), fd), "{garbage}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

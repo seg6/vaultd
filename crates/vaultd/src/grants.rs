@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{GrantInfo, Id, Level, Lifetime, ObjectMatch, Op, Ops, Origin, SubjectMatch};
@@ -15,10 +16,28 @@ use crate::error::Result;
 use crate::subject::Subject;
 use crate::vault::{Vault, now};
 
+/// How long a single-use grant goes on covering reads of its item, by its
+/// process, after the first one.
+///
+/// "Once" is what the person allowed one request, and a Secret Service
+/// client makes one request in more than one call: libsecret reads the
+/// secrets with `Service.GetSecrets` and then reads the same item again
+/// with `Item.GetSecret`, a few milliseconds apart. A grant spent by the
+/// first call refuses the second, right after the person said yes. There
+/// is no end of a request the core could wait for (a D-Bus client has no
+/// such thing), so the grant lasts a few seconds instead: long enough for
+/// one client's sequence of calls, too short to serve a later request.
+/// It stays the grant of that process instance, for that item and for
+/// reading only, and goes when the process does.
+pub const ONCE_WINDOW: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 pub struct Grants {
     list: Vec<GrantInfo>,
     watched: HashMap<u64, OwnedFd>,
+    /// Single-use grants that have been read with once, and until when
+    /// they go on covering reads.
+    spent: HashMap<Id, Instant>,
 }
 
 pub struct NewGrant<'a> {
@@ -67,19 +86,40 @@ impl Grants {
     pub fn clear(&mut self) {
         self.list.clear();
         self.watched.clear();
+        self.spent.clear();
+    }
+
+    /// Whether `grant` still covers `op`: a single-use grant that was read
+    /// with covers further reads only, and only until its window closes.
+    fn live(&self, grant: &GrantInfo, op: Op, now: Instant) -> bool {
+        match self.spent.get(&grant.id) {
+            Some(until) => op == Op::Read && now < *until,
+            None => true,
+        }
     }
 
     pub fn list(&self) -> &[GrantInfo] {
         &self.list
     }
 
-    /// Drops the grants of processes that have exited.
+    /// Drops the grants of processes that have exited, and single-use
+    /// grants whose window has closed.
     pub fn sweep(&mut self) {
+        let now = Instant::now();
+        let spent = &mut self.spent;
         let list = &mut self.list;
+        spent.retain(|id, until| {
+            let open = now < *until;
+            if !open {
+                list.retain(|grant| grant.id != *id);
+            }
+            open
+        });
         self.watched.retain(|instance, pidfd| {
             let subject = SubjectMatch::Instance(*instance);
             if exited(pidfd.as_fd()) {
                 list.retain(|grant| grant.subject != subject);
+                spent.retain(|id, _| list.iter().any(|grant| grant.id == *id));
                 return false;
             }
             list.iter().any(|grant| grant.subject == subject)
@@ -97,9 +137,10 @@ impl Grants {
     ) -> Option<&GrantInfo> {
         let identity = subject.matcher();
         let instance = SubjectMatch::Instance(subject.instance);
+        let now = Instant::now();
         self.list
             .iter()
-            .filter(|grant| grant.ops.allows(op))
+            .filter(|grant| grant.ops.allows(op) && self.live(grant, op, now))
             .filter(|grant| match grant.object {
                 ObjectMatch::Item(id) => Some(&id) == item,
                 ObjectMatch::Collection(id) => id == *collection,
@@ -109,7 +150,9 @@ impl Grants {
     }
 
     /// A grant for one use by this very process, which is what an answer
-    /// to a prompt leaves when nothing longer may be given.
+    /// to a prompt leaves when nothing longer may be given. One that was
+    /// read with already does not count here: this is what a rule that
+    /// asks every time goes by, and there one answer is one read.
     pub fn find_once(
         &self,
         subject: &Subject,
@@ -120,7 +163,11 @@ impl Grants {
         let instance = SubjectMatch::Instance(subject.instance);
         self.list
             .iter()
-            .filter(|grant| grant.lifetime == Lifetime::Once && grant.ops.allows(op))
+            .filter(|grant| {
+                grant.lifetime == Lifetime::Once
+                    && grant.ops.allows(op)
+                    && !self.spent.contains_key(&grant.id)
+            })
             .filter(|grant| match grant.object {
                 ObjectMatch::Item(id) => Some(&id) == item,
                 ObjectMatch::Collection(id) => id == *collection,
@@ -137,8 +184,14 @@ impl Grants {
             new.subject.matcher()
         };
 
+        // A single-use grant that was read with is left to its window. One
+        // given since is a grant of its own, for whatever it allows.
+        let spent = &self.spent;
         if let Some(existing) = self.list.iter_mut().find(|grant| {
-            grant.subject == subject && grant.object == new.object && grant.lifetime == lifetime
+            grant.subject == subject
+                && grant.object == new.object
+                && grant.lifetime == lifetime
+                && !spent.contains_key(&grant.id)
         }) {
             let merged = Ops {
                 read: existing.ops.read || new.ops.read,
@@ -256,6 +309,18 @@ impl Grants {
     /// Records a use. A single-use grant is spent by a read or, when it
     /// does not cover reading, by its first use.
     pub fn used(&mut self, vault: &Vault, id: &Id, op: Op) {
+        self.record_use(vault, id, op, false);
+    }
+
+    /// Records that a secret was read with a grant. A single-use grant
+    /// goes on covering reads of its item by its process for
+    /// [`ONCE_WINDOW`] after the first, which is what a client's sequence
+    /// of calls for one request takes.
+    pub fn read_with(&mut self, vault: &Vault, id: &Id) {
+        self.record_use(vault, id, Op::Read, true);
+    }
+
+    fn record_use(&mut self, vault: &Vault, id: &Id, op: Op, window: bool) {
         let Some(index) = self.list.iter().position(|grant| grant.id == *id) else {
             return;
         };
@@ -268,8 +333,14 @@ impl Grants {
                     eprintln!("vaultd: cannot record the use of grant {id}: {err}");
                 }
             }
+            Lifetime::Once if window && op == Op::Read => {
+                self.spent
+                    .entry(*id)
+                    .or_insert_with(|| Instant::now() + ONCE_WINDOW);
+            }
             Lifetime::Once if op == Op::Read || !grant.ops.read => {
                 self.list.remove(index);
+                self.spent.remove(id);
             }
             _ => {}
         }
@@ -282,6 +353,7 @@ impl Grants {
         if self.list[index].lifetime == Lifetime::Persistent {
             vault.grant_delete(id)?;
         }
+        self.spent.remove(id);
         Ok(Some(self.list.remove(index)))
     }
 
@@ -325,6 +397,7 @@ pub(crate) mod tests {
             flags: Vec::new(),
             unit: None,
             ancestry: Vec::new(),
+            script: None,
         }
     }
 
@@ -464,6 +537,106 @@ pub(crate) mod tests {
         // Nothing above reached the database.
         grants.load(&vault).unwrap();
         assert!(grants.list().is_empty());
+    }
+
+    #[test]
+    fn a_grant_for_once_covers_the_reads_of_one_request_and_then_ends() {
+        let (_dir, vault, _code, collection) = new_vault("grants-once-window");
+        let me = pidfd_open(std::process::id()).unwrap();
+        let item = Id::random();
+        let mut grants = Grants::default();
+
+        let opaque = subject(Class::Opaque, 40);
+        let once = grants
+            .add(
+                &vault,
+                new_grant(&opaque, &me, ObjectMatch::Item(item), Lifetime::Once),
+            )
+            .unwrap();
+        let found = grants.find_once(&opaque, Some(&item), &collection, Op::Read);
+        assert_eq!(found.map(|grant| grant.id), Some(once.id));
+        // GetSecrets, and right after it GetSecret for the same item.
+        for _ in 0..3 {
+            let found = grants.find(&opaque, Some(&item), &collection, Op::Read);
+            assert_eq!(found.map(|grant| grant.id), Some(once.id));
+            grants.read_with(&vault, &once.id);
+            grants.sweep();
+        }
+        // Where a rule asks every time, one answer was one read.
+        assert!(
+            grants
+                .find_once(&opaque, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+        // Reading only, of that item only, by that process only.
+        assert!(
+            grants
+                .find(&opaque, Some(&item), &collection, Op::Write)
+                .is_none()
+        );
+        assert!(
+            grants
+                .find(&opaque, Some(&Id::random()), &collection, Op::Read)
+                .is_none()
+        );
+        let another = subject(Class::Opaque, 41);
+        assert!(
+            grants
+                .find(&another, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+
+        // A grant for once given meanwhile, to delete, is one of its own
+        // and is not held to reading by the window of the first.
+        let mut delete = new_grant(&opaque, &me, ObjectMatch::Item(item), Lifetime::Once);
+        delete.ops = Ops {
+            read: false,
+            write: false,
+            delete: true,
+        };
+        let delete = grants.add(&vault, delete).unwrap();
+        assert_ne!(delete.id, once.id);
+        let found = grants.find(&opaque, Some(&item), &collection, Op::Delete);
+        assert_eq!(found.map(|grant| grant.id), Some(delete.id));
+        grants.used(&vault, &delete.id, Op::Delete);
+        assert!(
+            grants
+                .find(&opaque, Some(&item), &collection, Op::Delete)
+                .is_none()
+        );
+
+        // When the window has closed it covers nothing, and goes.
+        grants
+            .spent
+            .insert(once.id, Instant::now() - Duration::from_millis(1));
+        assert!(
+            grants
+                .find(&opaque, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+        grants.sweep();
+        assert!(grants.list().is_empty());
+        assert!(grants.spent.is_empty());
+
+        // It ends with its process too, window or not.
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+        let script = subject(Class::Opaque, 42);
+        let once = grants
+            .add(
+                &vault,
+                new_grant(&script, &pidfd, ObjectMatch::Item(item), Lifetime::Once),
+            )
+            .unwrap();
+        grants.read_with(&vault, &once.id);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        grants.sweep();
+        assert!(grants.list().is_empty());
+        assert!(grants.spent.is_empty());
     }
 
     #[test]

@@ -302,6 +302,7 @@ mod tests {
                 exe: "/usr/lib/chromium/chromium".to_owned(),
                 pid: 7,
                 ancestry: Vec::new(),
+                script: None,
             },
             relayer: None,
             lifetimes: Vec::new(),
@@ -318,6 +319,7 @@ mod tests {
             ops,
             locked: false,
             key_use: None,
+            creator: None,
         }
     }
 

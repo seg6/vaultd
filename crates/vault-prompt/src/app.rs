@@ -308,6 +308,7 @@ mod tests {
                 exe: "/usr/lib/chromium/chromium".to_owned(),
                 pid: 1,
                 ancestry: Vec::new(),
+                script: None,
             });
             assert!(app.name.is_none() && app.icon.is_none());
         }

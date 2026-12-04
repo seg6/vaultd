@@ -982,3 +982,45 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
         other => panic!("unexpected reply: {other:?}"),
     }
 }
+
+#[test]
+fn roots_socket_tells_anyone_else_to_use_sudo() {
+    // SAFETY: getuid has no preconditions.
+    if unsafe { libc::getuid() } == 0 {
+        eprintln!("not run: this test is root, whom the socket answers");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("vaultd-it-admin-{}", Id::random()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("admin.sock");
+    let core = Core::open(
+        &dir.join("data"),
+        Config {
+            kdf: Some(KdfParams::TESTING),
+            journal: None,
+            relayers: Vec::new(),
+            audit_keep: None,
+            consent: Settings::default(),
+        },
+    )
+    .unwrap();
+    let listener = server::listen(&socket).unwrap();
+    thread::spawn(move || server::serve_root(listener, Arc::new(core)));
+
+    // Whether the Hello goes out before the core hangs up or after, the
+    // client reads the reason and not a reset connection.
+    for _ in 0..20 {
+        match Client::connect(&socket, "test") {
+            Err(ClientError::Server(body)) => {
+                assert_eq!(body.code, ErrorCode::Denied);
+                assert_eq!(
+                    body.msg,
+                    "only root can use this socket. Run the command with sudo."
+                );
+            }
+            Err(other) => panic!("turned away without a word: {other}"),
+            Ok(_) => panic!("let in"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

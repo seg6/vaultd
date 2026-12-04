@@ -71,6 +71,7 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
                 ops: Ops::READ,
                 locked: false,
                 key_use: None,
+                creator: None,
             })
         }
         // A program that wants a signature made with a key.
@@ -83,6 +84,7 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             key_use: Some(KeyUse::Login {
                 user: "git".to_owned(),
             }),
+            creator: None,
         }),
         // A request made while the store is locked: nothing has a name yet.
         "locked" => PromptWhat::Access(PromptAccess {
@@ -92,6 +94,7 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             ops: Ops::READ,
             locked: true,
             key_use: None,
+            creator: None,
         }),
         other => {
             return Err(format!(
@@ -109,6 +112,7 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             exe: exe.to_owned(),
             pid: 4242,
             ancestry,
+            script: None,
         },
         relayer: (class == Class::Sandboxed).then(|| "the Secret Service bridge".to_owned()),
         lifetimes: if unlock { Vec::new() } else { lifetimes },

@@ -214,3 +214,62 @@ impl Client {
 pub fn unexpected(reply: &Reply) -> ClientError {
     ClientError::Protocol(format!("unexpected reply: {reply:?}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ErrorCode, Outcome, Response};
+
+    /// What a core that turns a connection away writes before hanging up.
+    fn turn_away(sock: &UnixStream) {
+        let reply = frame::encode(&Response {
+            id: 0,
+            outcome: Outcome::Err(ErrorBody::new(ErrorCode::Denied, "go away")),
+        })
+        .unwrap();
+        frame::send(sock.as_fd(), &reply, None).unwrap();
+    }
+
+    fn told(result: Result<(Client, HelloReply), ClientError>) -> ErrorBody {
+        match result {
+            Err(ClientError::Server(body)) => body,
+            Err(other) => panic!("turned away without a word: {other}"),
+            Ok(_) => panic!("let in"),
+        }
+    }
+
+    #[test]
+    fn the_reason_is_read_when_the_first_read_fails() {
+        // The Hello is written and left unread, and the core hangs up
+        // after its word: the connection is reset, after the word.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let core = std::thread::spawn(move || {
+            let mut poll = libc::pollfd {
+                fd: theirs.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd that lives across the call.
+            unsafe { libc::poll(&mut poll, 1, 10_000) };
+            turn_away(&theirs);
+        });
+        let body = told(Client::over(ours, "test", Channel::Direct));
+        core.join().unwrap();
+        assert_eq!(
+            (body.code, body.msg.as_str()),
+            (ErrorCode::Denied, "go away")
+        );
+    }
+
+    #[test]
+    fn the_reason_is_read_when_the_first_send_fails() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        turn_away(&theirs);
+        drop(theirs);
+        let body = told(Client::over(ours, "test", Channel::Direct));
+        assert_eq!(
+            (body.code, body.msg.as_str()),
+            (ErrorCode::Denied, "go away")
+        );
+    }
+}

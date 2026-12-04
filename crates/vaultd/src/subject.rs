@@ -108,6 +108,11 @@ pub struct Subject {
     pub flags: Vec<&'static str>,
     pub unit: Option<String>,
     pub ancestry: Vec<String>,
+    /// For an interpreter, the script it says it runs: the first of its
+    /// arguments after its own options, where that is a file. What a
+    /// process's arguments say is the process's own claim, which nothing
+    /// checks, so this names the script and identifies nothing.
+    pub script: Option<String>,
 }
 
 impl Subject {
@@ -657,6 +662,7 @@ impl View {
             flags: Vec::new(),
             unit: None,
             ancestry: Vec::new(),
+            script: None,
         };
 
         // The kernel says both at once where it can (6.13). Before that
@@ -722,11 +728,21 @@ impl View {
                 .map(str::to_owned);
         }
 
+        // Asked before the executable is, and not made to wait on it: what
+        // a Flatpak app is comes from the file Flatpak puts at the root of
+        // its sandbox, whatever the process runs.
+        let flatpak = flatpak_app_id(dir);
         match readlinkat(dir, c"exe") {
             Ok(path) => subject.exe = path,
             Err(_) => {
                 // Non-dumpable processes hide their executable from peers.
                 subject.flags.push("unreadable");
+                if let Some(app_id) = flatpak
+                    && !subject.flags.contains(&"traced")
+                {
+                    subject.sandbox = Some(("flatpak".to_owned(), app_id));
+                    subject.class = Class::Sandboxed;
+                }
                 return;
             }
         }
@@ -735,12 +751,10 @@ impl View {
             subject.flags.push("exe-deleted");
         }
 
-        subject.sandbox = flatpak_app_id(dir)
-            .map(|id| ("flatpak".to_owned(), id))
-            .or_else(|| {
-                let snap = snap_of_unit(subject.unit.as_deref()?)?;
-                snap_installed(snap, &SNAP_DIRS).then(|| ("snap".to_owned(), snap.to_owned()))
-            });
+        subject.sandbox = flatpak.map(|id| ("flatpak".to_owned(), id)).or_else(|| {
+            let snap = snap_of_unit(subject.unit.as_deref()?)?;
+            snap_installed(snap, &SNAP_DIRS).then(|| ("snap".to_owned(), snap.to_owned()))
+        });
 
         // A process in its own user namespace holds the capabilities needed
         // to repoint its exe link, so the link proves nothing there.
@@ -788,6 +802,7 @@ impl View {
             subject.class = Class::Opaque;
         } else if is_generic_tool(&subject.exe) {
             subject.class = Class::Interpreter;
+            subject.script = script(dir);
         } else if let Some(program) = trusted {
             // A path only root can change says what the process runs only
             // while nothing else was loaded into it. A program from the
@@ -960,6 +975,31 @@ impl View {
             .insert(stamp, digest);
         Some(digest)
     }
+}
+
+/// The script an interpreter was started with, as its arguments name it:
+/// the first argument after the interpreter's own options, if that is a
+/// plain file where the process looks for it. `python3 -c CODE` and the
+/// like name none.
+fn script(dir: BorrowedFd<'_>) -> Option<String> {
+    let cmdline = read_small(dir, c"cmdline").ok()?;
+    let argument = cmdline
+        .split('\0')
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .filter(|arg| !arg.is_empty())?;
+    // Looked up in the process's own file system: from its root for a
+    // path that starts there, and from its working directory otherwise.
+    let place = match argument.strip_prefix('/') {
+        Some(rest) => format!("root/{rest}"),
+        None => format!("cwd/{argument}"),
+    };
+    let place = CString::new(place).ok()?;
+    let file = File::from(openat(dir, &place, libc::O_PATH).ok()?);
+    file.metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|_| argument.to_owned())
 }
 
 /// Application id from the metadata file Flatpak mounts into every sandbox.
@@ -1385,6 +1425,122 @@ mod tests {
         ] {
             assert!(!is_app_id(id), "{id:?}");
         }
+    }
+
+    /// A directory laid out as `/proc/PID` is for a process in a Flatpak
+    /// sandbox whose executable cannot be read, as in system mode before
+    /// the readers took the owner's effective user (see `owner.rs`).
+    fn sandboxed_without_exe(name: &str, tracer: u32) -> (std::path::PathBuf, Subject) {
+        let dir =
+            std::env::temp_dir().join(format!("vaultd-fake-proc-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\txdg-dbus-proxy\nPPid:\t0\nTracerPid:\t{tracer}\nUid:\t1000\t1000\t1000\t1000\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cgroup"),
+            "0::/user.slice/app-flatpak-org.example.App-1.scope\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("root/.flatpak-info"),
+            "[Application]\nname=org.example.App\nruntime=runtime/org.example.Platform\n",
+        )
+        .unwrap();
+        let view = View::new(PackageDb::default());
+        let mut subject = Subject {
+            instance: 1,
+            pid: 4242,
+            uid: 1000,
+            exe: String::new(),
+            sha256: None,
+            package: None,
+            sandbox: None,
+            class: Class::Opaque,
+            flags: Vec::new(),
+            unit: None,
+            ancestry: Vec::new(),
+            script: None,
+        };
+        let fd = OwnedFd::from(File::open(&dir).unwrap());
+        view.fill(&mut subject, fd.as_fd());
+        (dir, subject)
+    }
+
+    #[test]
+    fn a_flatpak_app_is_known_by_its_sandbox_when_its_executable_cannot_be_read() {
+        let (dir, subject) = sandboxed_without_exe("flatpak", 0);
+        assert_eq!(subject.class, Class::Sandboxed, "{subject:?}");
+        assert_eq!(
+            subject.sandbox,
+            Some(("flatpak".to_owned(), "org.example.App".to_owned()))
+        );
+        assert!(subject.flags.contains(&"unreadable"));
+        assert_eq!(
+            subject.matcher(),
+            SubjectMatch::Sandbox {
+                engine: "flatpak".into(),
+                app_id: "org.example.App".into()
+            }
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Traced, it is somebody else's to steer and has no identity.
+        let (dir, subject) = sandboxed_without_exe("flatpak-traced", 77);
+        assert_eq!(subject.class, Class::Opaque, "{subject:?}");
+        assert_eq!(subject.sandbox, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_process_in_its_own_user_namespace_with_flatpak_info_is_sandboxed() {
+        // What bubblewrap makes, in small: a user and mount namespace of
+        // the process's own, and a root with the metadata file in it.
+        let works = Command::new("unshare")
+            .args(["--user", "--map-root-user", "true"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !works {
+            eprintln!("not run: no unprivileged user namespaces here");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vaultd-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = format!(
+            "set -e; r={root}; mount -t tmpfs none $r; \
+             printf '[Application]\\nname=org.example.Sandboxed\\n' > $r/.flatpak-info; \
+             mkdir $r/usr; mount --rbind /usr $r/usr; \
+             for l in bin lib lib64; do [ -e /$l ] && ln -s usr/$l $r/$l; done; \
+             exec chroot $r /usr/bin/sleep 30",
+            root = dir.display()
+        );
+        let mut child = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "sh", "-c", &script])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Waits for the chroot, then looks.
+        let pidfd = pidfd_open(child.id()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let subject = loop {
+            let subject = Inspector::default().inspect(pidfd.as_fd());
+            if subject.class == Class::Sandboxed || std::time::Instant::now() > deadline {
+                break subject;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(subject.class, Class::Sandboxed, "{subject:?}");
+        assert_eq!(
+            subject.sandbox,
+            Some(("flatpak".to_owned(), "org.example.Sandboxed".to_owned()))
+        );
     }
 
     #[test]

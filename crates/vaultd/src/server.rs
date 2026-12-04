@@ -173,6 +173,16 @@ fn connection(stream: &UnixStream, core: &Core, admin: bool) -> io::Result<()> {
     // of the socket's file.
     let expected = if admin { 0 } else { core.inspector().owner() };
     if subject::peer_uid(sock)? != expected {
+        // Root's socket tells the user who came to it what to do instead.
+        // The core's own socket says nothing to other users: nothing of
+        // the store is theirs to know about, its existence included.
+        if admin {
+            return turn_away(
+                sock,
+                ErrorCode::Denied,
+                "only root can use this socket. Run the command with sudo.",
+            );
+        }
         return Ok(());
     }
     // A connection made before its listener was told to takes after the

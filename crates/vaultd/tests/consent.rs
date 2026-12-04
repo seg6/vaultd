@@ -524,9 +524,13 @@ fn a_wrong_password_can_be_tried_again_but_not_forever() {
         ]
     );
     assert_eq!(read(&mut client, second), Err(ErrorCode::NeedsConsent));
-    // Turned down, the program has to wait before it may ask again.
-    assert_eq!(code(client.call(access(&[second]))), ErrorCode::RateLimited);
-    assert_eq!(stub.seen().requests.len(), 2);
+    // Mistyped is not declined: the program may ask again at once.
+    let again = consent(client.call(access(&[second])));
+    assert_eq!(again.state, ConsentState::Pending);
+    stub.await_prompts(3);
+    client
+        .call(Call::CancelConsent(ById { id: again.id }))
+        .unwrap();
     assert!(
         consent_log(&mut admin)
             .contains(&"dismissed: too many wrong passwords at the prompt".to_owned())
@@ -546,10 +550,7 @@ fn saying_no_dismisses_the_request() {
         ConsentState::Dismissed
     );
     assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
-    assert_eq!(
-        consent_log(&mut admin),
-        ["dismissed: declined at the prompt"]
-    );
+    assert_eq!(consent_log(&mut admin), ["denied: denied at the prompt"]);
 }
 
 #[test]
@@ -626,6 +627,24 @@ fn without_a_display_the_request_waits_for_a_terminal() {
     assert_eq!(done.lifetime, Some(Lifetime::Once));
     assert_eq!(outcome(&mut client, &ticket.id), done);
     assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    // A client reads the item it was allowed once more than once for one
+    // request, as libsecret does with GetSecrets and then GetSecret.
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    // Another process gets nothing of it.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let mut sleeper = Command::new("/usr/bin/sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    settled(&sleeper);
+    let pidfd = pidfd_open(sleeper.id()).unwrap();
+    assert_eq!(
+        code(relay.call_with_fd(Call::GetSecret(ById { id: item }), Some(pidfd.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
     assert!(pending(&mut admin).is_empty());
     assert_eq!(code(admin.call(answer("pw"))), ErrorCode::NotFound);
     // The prompter was not tried a second time.
@@ -664,7 +683,7 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
     assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
     let log = consent_log(&mut admin);
     assert!(
-        log[0].starts_with("dismissed: declined from a terminal by "),
+        log[0].starts_with("denied: denied from a terminal by "),
         "{log:?}"
     );
     assert!(
@@ -873,6 +892,79 @@ fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
         log[1].starts_with("dismissed: the requester exited"),
         "{log:?}"
     );
+}
+
+#[test]
+fn only_a_person_saying_no_makes_a_program_wait_to_ask_again() {
+    let stub = Stub::playing(&[&[], &[], &[], &[Step::Cancel]]);
+    let settings = Settings {
+        cooldown: Duration::from_secs(60),
+        ..stub.settings()
+    };
+    let (daemon, mut admin) = Daemon::start("cool", settings);
+    let item = orphan(&mut admin, "x");
+
+    // The connection closes while its prompt is up.
+    let mut client = daemon.connect();
+    consent(client.call(access(&[item])));
+    stub.await_prompts(1);
+    drop(client);
+    stub.await_verdicts(1);
+
+    // The program exits while its prompt is up, and the same program
+    // asks again at once.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let sleeper = || {
+        let child = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        settled(&child);
+        let pidfd = pidfd_open(child.id()).unwrap();
+        (child, pidfd)
+    };
+    let (mut first, pidfd) = sleeper();
+    let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
+    stub.await_prompts(2);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert_eq!(
+        outcome(&mut relay, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+
+    // The requester withdraws its request.
+    let (mut second, pidfd) = sleeper();
+    let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
+    assert_eq!(ticket.state, ConsentState::Pending);
+    stub.await_prompts(3);
+    relay
+        .call(Call::CancelConsent(ById { id: ticket.id }))
+        .unwrap();
+
+    // Asked again, and now the person says no.
+    let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
+    assert_eq!(ticket.state, ConsentState::Pending);
+    assert_eq!(
+        outcome(&mut relay, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert_eq!(stub.seen().requests.len(), 4);
+    // That one counts.
+    assert_eq!(
+        code(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd()))),
+        ErrorCode::RateLimited
+    );
+    second.kill().unwrap();
+    second.wait().unwrap();
+
+    let log = consent_log(&mut admin);
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert!(log[0].starts_with("dismissed: the requester disconnected"));
+    assert!(log[1].starts_with("dismissed: the requester exited"));
+    assert!(log[2].starts_with("dismissed: cancelled by the requester"));
+    assert!(log[3].starts_with("denied: denied at the prompt"));
 }
 
 /// Waits until a child that was just started runs its own program. For a
@@ -1169,8 +1261,20 @@ fn a_yes_covers_what_the_prompt_listed_and_nothing_that_came_up_since() {
         }
         other => panic!("a prompt about {other:?}"),
     }
-    // While the prompt is up, the one use is spent.
+    // While the prompt is up, the one use is had, and what allowed it
+    // ends. (It would by itself a few seconds after the read.)
     assert_eq!(read(&mut client, first).as_deref(), Ok("s3cret"));
+    let Reply::Grants(grants) = admin.call(Call::ListGrants).unwrap() else {
+        panic!("not grants");
+    };
+    for grant in grants
+        .iter()
+        .filter(|grant| grant.lifetime == Lifetime::Once)
+    {
+        admin
+            .call(Call::RevokeGrant(ById { id: grant.id }))
+            .unwrap();
+    }
     assert_eq!(read(&mut client, first), Err(ErrorCode::NeedsConsent));
 
     stub.release();
@@ -1389,4 +1493,68 @@ fn a_prompt_that_goes_away_without_a_word_ends_the_request() {
     );
     assert!(pending(&mut admin).is_empty());
     assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
+}
+
+#[test]
+fn a_prompt_names_programs_by_what_they_run() {
+    let stub = Stub::playing(&[&[Step::Cancel]]);
+    let (daemon, mut admin) = Daemon::start("names", stub.settings());
+    // Created by this test binary, which keeps the grant it got for that.
+    let reply = admin
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "mail".into(),
+            attrs: BTreeMap::new(),
+            secret: Secret::from("s3cret"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap();
+    let Reply::Item(item) = reply else {
+        panic!("unexpected reply: {reply:?}");
+    };
+
+    // A script that waits, run by a shell, asking through a relay.
+    let script = daemon.dir.join("wait.sh");
+    std::fs::write(&script, "read line\n").unwrap();
+    let mut shell = Command::new("/bin/sh")
+        .arg(&script)
+        .current_dir(&daemon.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    settled(&shell);
+    let pidfd = pidfd_open(shell.id()).unwrap();
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let ticket = consent(relay.call_with_fd(access(&[item.id]), Some(pidfd.as_fd())));
+    assert_eq!(
+        outcome(&mut relay, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    let shell_exe = std::fs::read_link(format!("/proc/{}/exe", shell.id())).unwrap();
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let file_name = |path: &std::path::Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+    let request = stub.seen().requests[0].clone();
+    assert_eq!(request.subject.class, Class::Interpreter);
+    // The interpreter, by its file, and the script it was told to run.
+    assert_eq!(request.subject.name, file_name(&shell_exe));
+    assert_eq!(
+        request.subject.script.as_deref(),
+        Some(script.to_str().unwrap())
+    );
+    // The relay by the path of what it runs.
+    assert_eq!(request.relayer.as_deref(), own.to_str());
+    let PromptWhat::Access(access) = &request.what else {
+        panic!("not about items: {request:?}");
+    };
+    assert_eq!(access.creator, Some(file_name(&own)));
+
+    // The log names the relay the same way as every other record does.
+    let log = consent_log(&mut admin);
+    let relayed = format!("relayed by {}", own.display());
+    assert!(log[0].contains(&relayed), "{log:?}");
 }

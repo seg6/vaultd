@@ -13,6 +13,17 @@
 //! for. They inspect callers and do nothing else. Then every thread gives
 //! up every capability, for good, before the first request is read.
 //!
+//! For a process in a user namespace of its own, which is every Flatpak
+//! app and the D-Bus proxy in its sandbox, the file-system identity is not
+//! enough. Such a process is not in the reader's user namespace, so the
+//! kernel lets the reader look only if it is capable in the process's
+//! namespace, and a reader is that only by being the namespace's owner:
+//! by its effective user. So the readers take the owner's effective user
+//! as well. Their real and saved user stay the core's own: a process of
+//! the owner can still neither signal them nor trace them. What a process of the owner can do
+//! to a thread whose effective user is theirs is lower its priority and
+//! set where it runs, which slows the core down and nothing more.
+//!
 //! Those threads are not held to reading by Landlock, though they never
 //! write: a thread under Landlock may not look at a process outside its
 //! own domain at all, which is the one thing these are for. So a core
@@ -86,22 +97,37 @@ fn work(queue: &Mutex<Receiver<Job>>) {
     }
 }
 
-/// Gives the calling thread the file-system identity of `uid` and `gid`.
+/// Gives the calling thread the file-system identity of `uid` and `gid`,
+/// and the effective user `uid`.
 fn read_as(uid: u32, gid: u32) -> io::Result<()> {
     // The system calls and not the C library's functions of the same
     // names, which are free to apply a change to every thread.
-    // SAFETY: four system calls that take numbers.
-    let (fsuid, fsgid) = unsafe {
+    // SAFETY: system calls that take numbers and pointers to three ids
+    // on this stack.
+    let (fsuid, fsgid, euid) = unsafe {
         libc::syscall(libc::SYS_setfsgid, gid);
-        libc::syscall(libc::SYS_setfsuid, uid);
-        // Neither says whether it worked. Both return what was set before
-        // the call, and with an id nobody has they change nothing.
+        // Sets the file-system user along with the effective one. The real
+        // and the saved user are left as they are.
+        let keep = libc::uid_t::MAX;
+        libc::syscall(libc::SYS_setresuid, keep, uid, keep);
+        let (mut real, mut effective, mut saved): (libc::uid_t, libc::uid_t, libc::uid_t) =
+            (0, 0, 0);
+        libc::syscall(
+            libc::SYS_getresuid,
+            &raw mut real,
+            &raw mut effective,
+            &raw mut saved,
+        );
+        // Neither of the file-system calls says whether it worked. Both
+        // return what was set before the call, and with an id nobody has
+        // they change nothing.
         (
             libc::syscall(libc::SYS_setfsuid, u32::MAX),
             libc::syscall(libc::SYS_setfsgid, u32::MAX),
+            effective,
         )
     };
-    if fsuid == libc::c_long::from(uid) && fsgid == libc::c_long::from(gid) {
+    if fsuid == libc::c_long::from(uid) && fsgid == libc::c_long::from(gid) && euid == uid {
         Ok(())
     } else {
         Err(io::Error::new(

@@ -267,7 +267,7 @@ impl Cx<'_> {
             detail: None,
         };
         if let Some(relayer) = self.caller.relayer {
-            note(&mut record, format!("relayed by {}", relayer.exe));
+            note(&mut record, relayed_by(&relayer.exe));
         }
         record
     }
@@ -279,6 +279,12 @@ impl Cx<'_> {
             Err(Error::NeedsConsent(Level::Password))
         }
     }
+}
+
+/// How an audit record names the program that passed a request on: by
+/// the path of its executable, the same in every record.
+pub(crate) fn relayed_by(exe: &str) -> String {
+    format!("relayed by {exe}")
 }
 
 impl Core {
@@ -1197,7 +1203,15 @@ impl State {
         // No record, no secret.
         self.audit.append(&self.vault, &record)?;
         if let Some(grant) = &verdict.grant {
-            self.grants.used(&self.vault, grant, Op::Read);
+            // A grant for once covers the client's next few reads of the
+            // item, which are the same request (see `grants::ONCE_WINDOW`).
+            // Not where a rule asks every time: there each read is what an
+            // answer is for.
+            if verdict.decision.action == Action::AskAlways {
+                self.grants.used(&self.vault, grant, Op::Read);
+            } else {
+                self.grants.read_with(&self.vault, grant);
+            }
         }
         Ok(Reply::Secret(SecretReply {
             secret,

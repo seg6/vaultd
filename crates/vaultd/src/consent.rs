@@ -34,10 +34,10 @@ use vaultd_proto::prompt::{
 use vaultd_proto::{
     AnswerConsent, AuditRecord, Channel, Class, ConsentInfo, ConsentState, ConsentWhat, Credential,
     Event, Id, KeyUse, Level, Lifetime, ObjectMatch, Ops, Origin, Reply, RequestAccess, Secret,
-    StartConsent, StoreState,
+    StartConsent, StoreState, SubjectMatch,
 };
 
-use crate::core::{Caller, Cx, Inner, Session, State, Who, note};
+use crate::core::{Caller, Cx, Inner, Session, State, Who, note, relayed_by};
 use crate::error::{Error, Result};
 use crate::events::{self, Sink};
 use crate::grants::NewGrant;
@@ -135,6 +135,7 @@ pub(crate) struct Pending {
     subject: Subject,
     pidfd: OwnedFd,
     channel: Channel,
+    /// The executable of the program that passed the request on, if one did.
     relayer: Option<String>,
     /// The connection the request came in on, and where its outcome goes.
     sink: Sink,
@@ -183,6 +184,17 @@ pub(crate) enum Checked {
     /// The request ended some other way in the meantime.
     Gone,
     Done(ConsentInfo),
+}
+
+/// What a prompt calls a program: a sandboxed app by its application id,
+/// anything else by the file name of what it runs, which for a script is
+/// the interpreter. Never by its package: a package can hold many programs
+/// and is named for none of them.
+fn program_name(subject: &Subject) -> String {
+    match (subject.class, &subject.sandbox) {
+        (Class::Sandboxed, Some((_, app_id))) => shown(app_id, MAX_LABEL_CHARS),
+        _ => file_name(&subject.exe),
+    }
 }
 
 /// The last part of a path, fit to show.
@@ -640,12 +652,7 @@ impl State {
             subject: subject.clone(),
             pidfd: cx.caller.pidfd.try_clone_to_owned()?,
             channel: cx.session.channel,
-            relayer: cx.caller.relayer.map(|relayer| {
-                relayer
-                    .package
-                    .clone()
-                    .unwrap_or_else(|| file_name(&relayer.exe))
-            }),
+            relayer: cx.caller.relayer.map(|relayer| relayer.exe.clone()),
             sink: cx.session.sink.clone(),
             display,
             lifetimes,
@@ -679,8 +686,13 @@ impl State {
     /// Ends a request that was taken out of the queue: records the outcome,
     /// tells the requester and takes down its prompt.
     ///
-    /// `cool` makes the requester wait before it may ask again, if the user
-    /// was actually shown a prompt.
+    /// `declined` is for a person saying no, at the prompt or from a
+    /// terminal. It is recorded as a denial, and makes the requester wait
+    /// before it may ask again if the user was actually shown a prompt.
+    /// Nothing else does: the requester exiting, hanging up or withdrawing,
+    /// a prompt that went away or that nobody answered, and a request that
+    /// failed decide nothing, and a program that asks again after one of
+    /// those is asked about again.
     fn finish(
         &mut self,
         pending: Pending,
@@ -688,7 +700,7 @@ impl State {
         granted: Vec<Id>,
         lifetime: Option<Lifetime>,
         how: &str,
-        cool: bool,
+        declined: bool,
     ) -> ConsentInfo {
         let now = Instant::now();
         if let Some((showing, sock)) = &self.consents.showing
@@ -698,7 +710,7 @@ impl State {
         }
         if outcome == ConsentState::Granted {
             self.consents.cooldowns.remove(&pending.cooldown_key());
-        } else if cool && pending.shown {
+        } else if declined && pending.shown {
             self.consents
                 .cool(pending.cooldown_key(), self.consents_cooldown, now);
         }
@@ -708,6 +720,9 @@ impl State {
             outcome: match outcome {
                 ConsentState::Granted => "granted",
                 ConsentState::Denied => "denied",
+                // What people read in the log: a no is a denial, though
+                // the requester hears of it as a dismissal.
+                ConsentState::Dismissed if declined => "denied",
                 ConsentState::Dismissed | ConsentState::Pending => "dismissed",
             }
             .into(),
@@ -732,7 +747,7 @@ impl State {
             note(&mut record, format!("lifetime {lifetime:?}").to_lowercase());
         }
         if let Some(relayer) = &pending.relayer {
-            note(&mut record, format!("relayed by {relayer}"));
+            note(&mut record, relayed_by(relayer));
         }
         self.log(record);
 
@@ -780,7 +795,7 @@ impl State {
                 Vec::new(),
                 None,
                 "the requester disconnected",
-                true,
+                false,
             );
         }
     }
@@ -801,7 +816,7 @@ impl State {
             Vec::new(),
             None,
             "cancelled by the requester",
-            true,
+            false,
         );
         Ok(Reply::Consent(info))
     }
@@ -838,7 +853,7 @@ impl State {
                 Vec::new(),
                 None,
                 "the requester exited",
-                true,
+                false,
             );
         }
         for pending in self
@@ -850,7 +865,7 @@ impl State {
                 Vec::new(),
                 None,
                 "not answered in time",
-                true,
+                false,
             );
         }
     }
@@ -895,11 +910,7 @@ impl State {
     ) -> (PromptRequest, Option<Vec<Id>>) {
         let mut asked = None;
         let subject = &pending.subject;
-        let name = match (subject.class, &subject.package, &subject.sandbox) {
-            (Class::Package, Some(package), _) => shown(package, MAX_LABEL_CHARS),
-            (Class::Sandboxed, _, Some((_, app_id))) => shown(app_id, MAX_LABEL_CHARS),
-            _ => file_name(&subject.exe),
-        };
+        let name = program_name(subject);
         let what = match &pending.what {
             What::Unlock => PromptWhat::Unlock,
             What::Access(request) => {
@@ -945,6 +956,10 @@ impl State {
                     }
                 }
                 let count = items.len() as u32;
+                let creator = match items.as_slice() {
+                    [item] if !locked => self.creator(item),
+                    _ => None,
+                };
                 asked = Some(items);
                 PromptWhat::Access(PromptAccess {
                     collection,
@@ -953,6 +968,7 @@ impl State {
                     ops: request.ops,
                     locked,
                     key_use: pending.key_use.clone(),
+                    creator,
                 })
             }
         };
@@ -971,13 +987,36 @@ impl State {
                     .take(SHOWN_ANCESTORS)
                     .map(|exe| file_name(exe))
                     .collect(),
+                script: subject
+                    .script
+                    .as_deref()
+                    .map(|script| shown(script, MAX_PATH_CHARS)),
             },
-            relayer: pending.relayer.clone(),
+            relayer: pending
+                .relayer
+                .as_deref()
+                .map(|exe| shown(exe, MAX_PATH_CHARS)),
             lifetimes: pending.lifetimes.clone(),
             lifetime: pending.lifetime,
             timeout: timeout.as_secs().min(u64::from(u32::MAX)) as u32,
         };
         (request, asked)
+    }
+
+    /// The program that created `item`, by the grant it was given for
+    /// that, named as a prompt names a program. Not known once that grant
+    /// was revoked, or where it was for one process only.
+    fn creator(&self, item: &Id) -> Option<String> {
+        let grant = self.grants.list().iter().find(|grant| {
+            grant.origin == Origin::Creator && grant.object == ObjectMatch::Item(*item)
+        })?;
+        match &grant.subject {
+            SubjectMatch::Package { exe, .. } | SubjectMatch::Digest { exe, .. } => {
+                Some(file_name(exe))
+            }
+            SubjectMatch::Sandbox { app_id, .. } => Some(shown(app_id, MAX_LABEL_CHARS)),
+            SubjectMatch::Instance(_) => None,
+        }
     }
 
     /// A prompt could not be put on screen; the request waits for a terminal.
@@ -1013,7 +1052,7 @@ impl Inner {
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                &format!("declined from a terminal by {by}"),
+                &format!("denied from a terminal by {by}"),
                 true,
             );
             return Ok(Reply::Consent(info));
@@ -1370,7 +1409,7 @@ fn show(inner: &Inner, job: Job) {
                 Vec::new(),
                 None,
                 "the prompt exited without an answer",
-                true,
+                false,
             );
         }
     }
@@ -1384,7 +1423,9 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             let _ = frame::send(sock.as_fd(), &payload, None);
         }
     };
-    let dismiss = |how: &str| {
+    // `declined` is for the person saying no, the one ending that makes
+    // the requester wait.
+    let dismiss = |how: &str, declined: bool| {
         let mut state = inner.lock();
         if let Some(pending) = state.take_pending(&job.id) {
             state.finish(
@@ -1393,7 +1434,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                 Vec::new(),
                 None,
                 how,
-                true,
+                declined,
             );
         }
     };
@@ -1432,7 +1473,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
         let (password, lifetime) = match answer {
             Ok(PromptAnswer::Password { password, lifetime }) => (password, lifetime),
             Ok(PromptAnswer::Cancel) => {
-                dismiss("declined at the prompt");
+                dismiss("denied at the prompt", true);
                 return End::Settled;
             }
             Ok(PromptAnswer::NoDisplay) => return End::Unshown,
@@ -1459,7 +1500,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             Ok(Checked::Wrong) => {
                 wrong += 1;
                 if wrong >= MAX_WRONG {
-                    dismiss("too many wrong passwords at the prompt");
+                    dismiss("too many wrong passwords at the prompt", false);
                     tell(PromptVerdict::Closed);
                     return End::Settled;
                 }
@@ -1467,7 +1508,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             }
             Err(err) => {
                 eprintln!("vaultd: a consent request failed: {err}");
-                dismiss("the request failed");
+                dismiss("the request failed", false);
                 tell(PromptVerdict::Closed);
                 return End::Settled;
             }

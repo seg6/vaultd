@@ -60,13 +60,18 @@ pub struct PromptAccess {
     /// The items are keys and the request is to sign with them, for this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_use: Option<KeyUse>,
+    /// The program that created the item, named as [`PromptSubject::name`]
+    /// names one, when the request is about one item and that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSubject {
     pub class: Class,
-    /// Package name, sandbox application id or file name: the best short name
-    /// the core could establish.
+    /// The program's name: the sandbox's application id for a sandboxed
+    /// app, otherwise the file name of the executable (for a script, the
+    /// interpreter's). Never a package name.
     pub name: String,
     pub exe: String,
     pub pid: u32,
@@ -74,6 +79,11 @@ pub struct PromptSubject {
     /// says little.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ancestry: Vec<String>,
+    /// For an interpreter, the script it was started with, as a path. This
+    /// is what the process's arguments claim, which nothing verifies: it
+    /// names the script and does not identify it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -106,3 +116,74 @@ pub enum PromptVerdict {
 /// Exit status of a prompter that could not put a window on screen. The core
 /// then leaves the request to be answered from a terminal.
 pub const EXIT_NO_DISPLAY: u8 = 3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame;
+
+    /// [`PromptSubject`] as prompters before `script` knew it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OldSubject {
+        class: Class,
+        name: String,
+        exe: String,
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestry: Vec<String>,
+    }
+
+    fn subject(script: Option<&str>) -> PromptSubject {
+        PromptSubject {
+            class: Class::Interpreter,
+            name: "python3".into(),
+            exe: "/usr/bin/python3.13".into(),
+            pid: 42,
+            ancestry: Vec::new(),
+            script: script.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_new_facts_are_left_out_when_unknown_and_ignored_by_old_prompters() {
+        // Without a script the message is what it was.
+        let new = frame::encode(&subject(None)).unwrap();
+        let old = frame::encode(&OldSubject {
+            class: Class::Interpreter,
+            name: "python3".into(),
+            exe: "/usr/bin/python3.13".into(),
+            pid: 42,
+            ancestry: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(*new, *old);
+        assert_eq!(frame::decode::<PromptSubject>(&old).unwrap(), subject(None));
+
+        // With one, an old prompter reads the rest as before.
+        let new = frame::encode(&subject(Some("/home/u/sync.py"))).unwrap();
+        let read: OldSubject = frame::decode(&new).unwrap();
+        assert_eq!(read.name, "python3");
+        assert_eq!(
+            frame::decode::<PromptSubject>(&new).unwrap(),
+            subject(Some("/home/u/sync.py"))
+        );
+
+        let access = PromptAccess {
+            collection: None,
+            labels: vec!["mail".into()],
+            count: 1,
+            ops: Ops::READ,
+            locked: false,
+            key_use: None,
+            creator: Some("git-credential-vaultd".into()),
+        };
+        let back: PromptAccess = frame::decode(&frame::encode(&access).unwrap()).unwrap();
+        assert_eq!(back, access);
+        let none = PromptAccess {
+            creator: None,
+            ..access
+        };
+        let encoded = frame::encode(&none).unwrap();
+        assert!(!encoded.windows(7).any(|bytes| bytes == b"creator"));
+    }
+}
