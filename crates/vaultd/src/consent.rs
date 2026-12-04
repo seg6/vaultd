@@ -1030,7 +1030,18 @@ impl Inner {
             }
         }
         let how = format!("answered from a terminal by {by}");
-        let checked = self.settle(&answer.id, password, answer.lifetime, &how);
+        // Where the system keeps the store, an answer typed anywhere but
+        // at root's socket gives nothing that outlasts the open store.
+        // The password is what a look-alike of the prompt collects, and
+        // whoever has it can answer here in the user's place.
+        let lifetime = if self.inspector.apart() && !session.is_admin() {
+            answer
+                .lifetime
+                .map(|lifetime| lifetime.min(Lifetime::Session))
+        } else {
+            answer.lifetime
+        };
+        let checked = self.settle(&answer.id, password, lifetime, &how);
         self.wake.notify_all();
         match checked? {
             Checked::Throttled(wait) => Err(Error::RateLimited(format!(

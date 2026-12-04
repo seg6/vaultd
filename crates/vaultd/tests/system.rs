@@ -760,7 +760,7 @@ fn owner_works(dir: &Path) {
             what: ConsentWhat::Access(RequestAccess {
                 items: vec![item],
                 ops: Ops::READ,
-                lifetime: Lifetime::Process,
+                lifetime: Lifetime::Persistent,
             }),
             display: BTreeMap::new(),
         }))
@@ -776,7 +776,7 @@ fn owner_works(dir: &Path) {
         .call(Call::AnswerConsent(AnswerConsent {
             id: ticket.id,
             password: Some(Secret::from(PASSWORD)),
-            lifetime: Some(Lifetime::Process),
+            lifetime: Some(Lifetime::Persistent),
         }))
         .unwrap();
     let done = asker
@@ -784,6 +784,9 @@ fn owner_works(dir: &Path) {
         .unwrap()
         .expect("an answer");
     assert_eq!(done.state, ConsentState::Granted);
+    // Asked for good and answered for good, with the password alone:
+    // what is given ends when the store locks.
+    assert_eq!(done.lifetime, Some(Lifetime::Session));
     assert_eq!(read(&mut asker, item).unwrap(), SECRET);
 }
 
