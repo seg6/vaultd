@@ -65,6 +65,7 @@ from-opaque = Not identified
 started-by = started by { $parent }
 asked-through = asked through { $relayer }
 
+caution-sandboxed = This name is what the app’s sandbox says it is. A program outside a sandbox can make one that says the same.
 caution-user-binary = This program was not installed by the system, and anything running as you can replace it. Access ends if the file changes.
 caution-interpreter = A script runner’s name says nothing about the script behind it. Access is limited to this one running process.
 caution-opaque = This process could not be identified. Access can only be given for this one request.

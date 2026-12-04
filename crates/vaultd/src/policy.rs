@@ -139,10 +139,12 @@ fn matches(rule: &Rule, query: &Query<'_>) -> bool {
                     .as_ref()
                     .is_some_and(|name| packages.contains(name))
         })
-        && who
-            .exe
-            .as_ref()
-            .is_none_or(|pattern| glob(pattern, &subject.exe))
+        // A path is a fact about the file system the core sees. Inside a
+        // sandbox it is whatever the sandbox was set up to show, and a
+        // sandbox is something any program can set up around itself.
+        && who.exe.as_ref().is_none_or(|pattern| {
+            subject.class != Class::Sandboxed && glob(pattern, &subject.exe)
+        })
         && who.app_id.as_ref().is_none_or(|ids| {
             subject
                 .sandbox
@@ -297,6 +299,13 @@ mod tests {
         let staged = subject(Class::Opaque, 2);
         assert_eq!(
             evaluate(&policy, &query(&staged, &names, Op::Read)),
+            FALLBACK
+        );
+        // Same path again, as a sandbox shows it. Any program can build a
+        // sandbox with any file at that path.
+        let boxed = subject(Class::Sandboxed, 3);
+        assert_eq!(
+            evaluate(&policy, &query(&boxed, &names, Op::Read)),
             FALLBACK
         );
     }

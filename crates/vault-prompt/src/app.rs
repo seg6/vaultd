@@ -14,11 +14,10 @@ use eframe::egui::ColorImage;
 use vaultd_proto::Class;
 use vaultd_proto::prompt::PromptSubject;
 
-const DATA_DIRS: [&str; 3] = [
-    "/usr/share",
-    "/usr/local/share",
-    "/var/lib/flatpak/exports/share",
-];
+/// Where Flatpak puts the entries of what was installed for everyone.
+const FLATPAK_EXPORTS: &str = "/var/lib/flatpak/exports/share";
+
+const DATA_DIRS: [&str; 3] = ["/usr/share", "/usr/local/share", FLATPAK_EXPORTS];
 
 /// Where snapd writes the desktop entries of the snaps it installed.
 const SNAP_ENTRIES: &str = "/var/lib/snapd/desktop/applications";
@@ -50,8 +49,12 @@ pub fn lookup(subject: &PromptSubject) -> App {
     let entry = match subject.class {
         Class::Package => find_for_package(subject),
         // A Flatpak application's id is its desktop entry's name. A snap's
-        // entries are named after the snap and each of its apps.
-        Class::Sandboxed => named(&subject.name).or_else(|| of_snap(SNAP_ENTRIES, &subject.name)),
+        // entries are named after the snap and each of its apps. Only
+        // where Flatpak and snapd put their entries: a sandbox that calls
+        // itself `firefox` does not get the name and icon of the Firefox
+        // the system installed.
+        Class::Sandboxed => named_in(&[FLATPAK_EXPORTS], &subject.name)
+            .or_else(|| of_snap(SNAP_ENTRIES, &subject.name)),
         _ => None,
     };
     let Some(entry) = entry else {
@@ -102,10 +105,14 @@ fn find_for_package(subject: &PromptSubject) -> Option<Entry> {
 }
 
 fn named(id: &str) -> Option<Entry> {
+    named_in(&DATA_DIRS, id)
+}
+
+fn named_in(dirs: &[&str], id: &str) -> Option<Entry> {
     if id.is_empty() || id.contains('/') || id.starts_with('.') {
         return None;
     }
-    DATA_DIRS.iter().find_map(|dir| {
+    dirs.iter().find_map(|dir| {
         parse(
             &Path::new(dir)
                 .join("applications")

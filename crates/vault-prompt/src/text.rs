@@ -233,7 +233,8 @@ pub fn provenance(request: &PromptRequest) -> String {
 /// A caution for subjects whose name proves little; `None` when there is none.
 pub fn caution(subject: &PromptSubject) -> Option<String> {
     match subject.class {
-        Class::Package | Class::System | Class::Sandboxed => None,
+        Class::Package | Class::System => None,
+        Class::Sandboxed => Some(plain("caution-sandboxed")),
         Class::UserBinary => Some(plain("caution-user-binary")),
         Class::Interpreter => Some(plain("caution-interpreter")),
         Class::Opaque => Some(plain("caution-opaque")),
@@ -355,10 +356,16 @@ mod tests {
 
     #[test]
     fn only_weakly_named_subjects_carry_a_caution() {
-        for class in [Class::Package, Class::System, Class::Sandboxed] {
+        for class in [Class::Package, Class::System] {
             assert!(caution(&request(PromptWhat::Unlock, class).subject).is_none());
         }
-        for class in [Class::UserBinary, Class::Interpreter, Class::Opaque] {
+        // A sandbox's name is the sandbox's own word for itself.
+        for class in [
+            Class::Sandboxed,
+            Class::UserBinary,
+            Class::Interpreter,
+            Class::Opaque,
+        ] {
             assert!(caution(&request(PromptWhat::Unlock, class).subject).is_some());
         }
     }

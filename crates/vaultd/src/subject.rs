@@ -612,7 +612,24 @@ fn flatpak_app_id(dir: BorrowedFd<'_>) -> Option<String> {
         .take_while(|line| !line.starts_with('['))
         .find_map(|line| line.strip_prefix("name="))
         .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
+        .filter(|name| is_app_id(name))
+}
+
+/// Whether `id` has the form of a Flatpak application id: three or more
+/// parts of letters, digits, `_` and `-` joined by dots, none starting with
+/// a digit, 255 characters at most. The file the id is read from is the
+/// sandboxed side's to write, so anything else in it is not shown to
+/// anyone as a name.
+fn is_app_id(id: &str) -> bool {
+    let part = |part: &str| {
+        part.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && part
+                .chars()
+                .next()
+                .is_some_and(|first| !first.is_ascii_digit())
+    };
+    id.len() <= 255 && id.split('.').count() >= 3 && id.split('.').all(part)
 }
 
 /// Where snapd mounts the snaps it has installed, one directory each.
@@ -964,6 +981,32 @@ mod tests {
         }
         // SAFETY: on success the kernel installed a new descriptor we now own.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[test]
+    fn an_application_id_has_the_shape_flatpak_gives_one() {
+        for id in [
+            "org.mozilla.firefox",
+            "com.github.Some_App.Devel",
+            "io.github.a-b.c",
+        ] {
+            assert!(is_app_id(id), "{id}");
+        }
+        let long = format!("org.example.{}", "a".repeat(250));
+        for id in [
+            "",
+            "firefox",
+            "org.firefox",
+            "org..firefox",
+            "org.example.9lives",
+            "org.example.App/../../x",
+            "org.example.App\nName=Firefox",
+            "org.example.Ap\u{202e}p",
+            "org.example.App ",
+            long.as_str(),
+        ] {
+            assert!(!is_app_id(id), "{id:?}");
+        }
     }
 
     #[test]
