@@ -95,14 +95,24 @@ extern "C" fn converse(
     PAM_SUCCESS
 }
 
-/// Something cargo built: next to this test binary, or one directory up
-/// where finished programs go.
+/// A library cargo built for this test run. Older versions of cargo put
+/// it next to this test binary or one directory up. Newer ones give every
+/// package a directory of its own, `build/<package>/<hash>/out`, and this
+/// binary is in one of those.
 fn built(name: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let deps = exe.parent().unwrap();
-    let found = [deps.join(name), deps.parent().unwrap().join(name)]
-        .into_iter()
-        .find(|path| path.exists());
+    let near = exe.ancestors().skip(1).take(2).map(|dir| dir.join(name));
+    let apart = exe.ancestors().nth(4).into_iter().flat_map(|build| {
+        let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+        inside(build.to_owned())
+            .flat_map(move |package| inside(package.path()))
+            .map(|hash| hash.path().join("out").join(name))
+    });
+    // Of several builds of the same library, the one made last.
+    let found = near
+        .chain(apart)
+        .filter(|path| path.exists())
+        .max_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok());
     found.unwrap_or_else(|| panic!("{name} is missing; `cargo test --workspace` builds it"))
 }
 

@@ -360,15 +360,18 @@ impl Rig {
     /// A copy of the example client under another name: to the core, a
     /// different program.
     fn program(&self, name: &str) -> PathBuf {
-        let built = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .join("examples/secret");
-        let copy = self.dir.join(name);
-        std::fs::copy(&built, &copy)
+        // Examples are in a directory above this test binary; how many
+        // levels above has changed between versions of cargo.
+        let exe = std::env::current_exe().unwrap();
+        let built = exe
+            .ancestors()
+            .skip(1)
+            .take(6)
+            .map(|dir| dir.join("examples/secret"))
+            .find(|path| path.exists())
             .expect("the `secret` example is missing; `cargo test -p vault-session` builds it");
+        let copy = self.dir.join(name);
+        std::fs::copy(&built, &copy).unwrap();
         copy
     }
 
