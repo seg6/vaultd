@@ -68,6 +68,10 @@ impl Keypair {
     /// Finishes the exchange with the other side's public key. `None` for a
     /// key outside the group, which would make the shared value guessable.
     pub fn agree(self, peer: &[u8]) -> Option<Key> {
+        // Some clients write the number as a signed one, with a zero byte
+        // in front whenever its top bit is set: libsecret does when it is
+        // built with GnuTLS, as Fedora builds it.
+        let peer = &peer[peer.iter().take_while(|&&byte| byte == 0).count()..];
         if peer.is_empty() || peer.len() > GROUP_BYTES {
             return None;
         }
@@ -156,6 +160,35 @@ mod tests {
             assert!(Keypair::generate().agree(bad).is_none());
         }
         assert!(Keypair::generate().agree(&[2]).is_some());
+    }
+
+    #[test]
+    fn a_key_with_a_zero_byte_in_front_is_the_same_key() {
+        let ours = Keypair::generate();
+        let again = Keypair {
+            private: ours.private.clone(),
+            public: ours.public.clone(),
+        };
+        // A full-length key with its top bit set, which is when the byte
+        // gets put in front.
+        let theirs = loop {
+            let pair = Keypair::generate();
+            if pair.public().len() == GROUP_BYTES && pair.public()[0] >= 0x80 {
+                break pair.public().to_vec();
+            }
+        };
+        let mut signed = vec![0u8];
+        signed.extend_from_slice(&theirs);
+        assert_eq!(signed.len(), GROUP_BYTES + 1);
+        assert_eq!(
+            *ours.agree(&theirs).unwrap().0,
+            *again.agree(&signed).unwrap().0
+        );
+        // Zeros in front do not get a key from outside the group in.
+        assert!(Keypair::generate().agree(&[0, 0, 1]).is_none());
+        let mut prime = vec![0u8];
+        prime.extend_from_slice(&PRIME);
+        assert!(Keypair::generate().agree(&prime).is_none());
     }
 
     #[test]
