@@ -22,9 +22,10 @@
 //! directory exists. `password` runs after the module that changes the
 //! login password.
 //!
-//! Arguments: `helper=PATH` (default `/usr/bin/vaultctl`), `socket=PATH`
-//! (default `<runtime dir>/vaultd/core.sock`), `timeout=SECONDS` (default
-//! 5), `debug`.
+//! Arguments: `helper=PATH` (default `/usr/bin/vaultctl`), `socket=PATH`,
+//! `timeout=SECONDS` (default 5), `debug`. Without `socket=` the core is
+//! looked for at `/run/vaultd/<uid>.sock` when the system keeps the user's
+//! store, and at `<runtime dir>/vaultd/core.sock` when it does not.
 //!
 //! The release profile aborts on a panic, and an abort here would take the
 //! login manager with it. So this file is written not to panic: no
@@ -305,6 +306,35 @@ fn stashed(pamh: *mut PamHandle) -> Option<Password> {
     Some(password)
 }
 
+/// Where the system keeps a user's store and where its core for them
+/// listens, when root has set that up. Both are in directories only root
+/// writes to.
+fn system_places(uid: libc::uid_t) -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from(format!("/var/lib/vaultd/{uid}")),
+        PathBuf::from(format!("/run/vaultd/{uid}.sock")),
+    )
+}
+
+/// The socket to go by: the system's if the system keeps the store, and
+/// the one in the user's runtime directory if it does not.
+///
+/// The password goes to whatever answers there. A runtime directory is
+/// the user's own, and any program of theirs can listen in it. So once
+/// there is a store with the system, or a socket of the system's, the
+/// other place is not looked at: not when the system's core is stopped
+/// either, which is why the store's directory counts by itself.
+fn choose(store: &Path, system: PathBuf, runtime: &Path) -> PathBuf {
+    use std::os::unix::fs::FileTypeExt;
+    let kept = std::fs::symlink_metadata(store).is_ok_and(|meta| meta.is_dir())
+        || std::fs::symlink_metadata(&system).is_ok_and(|meta| meta.file_type().is_socket());
+    if kept {
+        system
+    } else {
+        runtime.join("vaultd").join("core.sock")
+    }
+}
+
 /// The core's socket for this user.
 fn socket(pamh: *mut PamHandle, options: &Options, user: &User) -> PathBuf {
     if let Some(path) = &options.socket {
@@ -320,7 +350,8 @@ fn socket(pamh: *mut PamHandle, options: &Options, user: &User) -> PathBuf {
         let bytes = unsafe { CStr::from_ptr(runtime) }.to_bytes();
         PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
     };
-    runtime.join("vaultd").join("core.sock")
+    let (store, system) = system_places(user.uid);
+    choose(&store, system, &runtime)
 }
 
 /// Runs the helper as the user with `input` on its standard input and
@@ -686,4 +717,42 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             },
         );
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn the_systems_socket_is_the_only_one_once_the_system_keeps_the_store() {
+        let dir = std::env::temp_dir().join(format!("pam-vaultd-choose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("runtime");
+        let own = runtime.join("vaultd").join("core.sock");
+        let store = dir.join("store");
+        let system = dir.join("system.sock");
+
+        // Nothing of the system's: the user's own core.
+        assert_eq!(choose(&store, system.clone(), &runtime), own);
+        // A file that is not a socket is not the system's core.
+        std::fs::write(&system, "").unwrap();
+        assert_eq!(choose(&store, system.clone(), &runtime), own);
+        std::fs::remove_file(&system).unwrap();
+
+        // The system's socket.
+        let listener = UnixListener::bind(&system).unwrap();
+        assert_eq!(choose(&store, system.clone(), &runtime), system);
+        drop(listener);
+        std::fs::remove_file(&system).unwrap();
+
+        // The store with nobody listening: still not the other place,
+        // where a program of the user's could be waiting.
+        std::fs::create_dir(&store).unwrap();
+        assert_eq!(choose(&store, system.clone(), &runtime), system);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

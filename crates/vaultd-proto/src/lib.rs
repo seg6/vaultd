@@ -80,19 +80,39 @@ pub fn system_socket_path(uid: u32) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/run/vaultd/{uid}.sock"))
 }
 
-/// Where the calling user's core is: the system's socket for them if
-/// there is one, and the one in their own runtime directory otherwise.
+/// Where the system keeps the store of user `uid`. Only root makes a
+/// directory there, and it does when it turns system mode on for a user.
+pub fn system_store_path(uid: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/var/lib/vaultd/{uid}"))
+}
+
+/// Whether the system keeps the store of user `uid`: there is a place for
+/// it, or a socket to reach it by. Either is root's to make.
+pub fn kept_by_system(uid: u32) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let is = |path: std::path::PathBuf, what: fn(&std::fs::FileType) -> bool| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| what(&meta.file_type()))
+    };
+    is(system_store_path(uid), std::fs::FileType::is_dir)
+        || is(system_socket_path(uid), std::fs::FileType::is_socket)
+}
+
+/// Where the calling user's core is: the system's socket for them if the
+/// system keeps their store, and the one in their own runtime directory
+/// otherwise.
 ///
 /// In that order, and by looking only at the first: once root has turned
 /// system mode on for a user, nothing that user runs can answer in the
-/// core's place by listening where a client would look.
+/// core's place by listening where a client would look. That holds while
+/// the system's core is stopped as well, which is why the store's place
+/// counts and not the socket alone.
 pub fn default_socket_path() -> std::path::PathBuf {
-    use std::os::unix::fs::FileTypeExt;
     // SAFETY: getuid cannot fail and has no preconditions.
-    let system = system_socket_path(unsafe { libc::getuid() });
-    match std::fs::symlink_metadata(&system) {
-        Ok(meta) if meta.file_type().is_socket() => system,
-        _ => user_socket_path(),
+    let uid = unsafe { libc::getuid() };
+    if kept_by_system(uid) {
+        system_socket_path(uid)
+    } else {
+        user_socket_path()
     }
 }
 
