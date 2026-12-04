@@ -332,7 +332,7 @@ fn clean_display(display: BTreeMap<String, String>) -> BTreeMap<String, String> 
 
 /// Variables the prompter gets from the core's own environment and from
 /// nowhere else.
-const OWN_ENV: [&str; 13] = [
+const OWN_ENV: [&str; 14] = [
     "HOME",
     "XDG_RUNTIME_DIR",
     "XDG_CONFIG_HOME",
@@ -346,6 +346,7 @@ const OWN_ENV: [&str; 13] = [
     "XCURSOR_THEME",
     "XCURSOR_SIZE",
     "VAULT_PROMPT_THEME",
+    "VAULT_PROMPT_WINDOW",
 ];
 const DISPLAY_ENV: [&str; 5] = [
     "WAYLAND_DISPLAY",
