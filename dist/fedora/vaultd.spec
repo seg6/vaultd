@@ -67,6 +67,7 @@ dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
 %{_bindir}/vaultctl
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt
+%{_bindir}/git-credential-vaultd
 %{_libdir}/security/pam_vaultd.so
 %{_userunitdir}/vaultd.socket
 %{_userunitdir}/vaultd.service
@@ -78,6 +79,7 @@ dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
 %{_mandir}/man1/vaultctl.1*
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
+%{_mandir}/man1/git-credential-vaultd.1*
 %{_mandir}/man8/pam_vaultd.8*
 %{_mandir}/man8/vaultd-system.8*
 %{_datadir}/bash-completion/completions/vaultctl
