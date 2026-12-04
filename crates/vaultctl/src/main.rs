@@ -1,6 +1,7 @@
 //! Command-line client for the vaultd secret store.
 
 mod backup;
+mod doctor;
 mod keyring;
 mod output;
 mod session;
@@ -85,6 +86,12 @@ enum Command {
     Audit(AuditCommand),
     /// Read everything back and say what does not hold up
     Check,
+    /// Look over this install and say what is wrong with it
+    Doctor {
+        /// Look at the bus at this address instead of the session's own
+        #[arg(long, value_name = "ADDRESS")]
+        bus: Option<String>,
+    },
     /// Write an encrypted backup, or everything in the clear with --plain
     Export {
         /// Where to write. With --plain, `-` is standard output
@@ -394,6 +401,11 @@ fn print_items(found: &[ItemRef]) {
 
 fn run(cli: Cli) -> Result<()> {
     let socket = cli.socket.unwrap_or_else(vaultd_proto::default_socket_path);
+    // The commands that have to work when the core does not.
+    match &cli.command {
+        Command::Doctor { bus } => return doctor::run(&socket, bus.as_deref()),
+        _ => {}
+    }
     let mut session = Session::connect(&socket, cli.password_fd)?;
 
     match cli.command {
@@ -483,6 +495,9 @@ fn run(cli: Cli) -> Result<()> {
             other => return Err(unexpected(&other).into()),
         },
         Command::Check => backup::check(&mut session)?,
+        Command::Doctor { .. } => {
+            unreachable!("handled before the core was reached")
+        }
         Command::Export {
             file,
             plain,

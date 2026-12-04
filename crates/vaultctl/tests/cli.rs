@@ -713,6 +713,33 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         );
     }
 
+    // While that keyring has the name, the look over the install says so
+    // and fails.
+    let looked = daemon.run(&["doctor", "--bus", &keyring.address], "");
+    assert!(!looked.ok, "{}", looked.stdout);
+    assert!(
+        looked.stdout.contains(&format!(
+            "problem  org.freedesktop.secrets belongs to {me} (process {}): \
+             programs keep their secrets there, not in vaultd",
+            std::process::id()
+        )),
+        "{}",
+        looked.stdout
+    );
+    assert!(
+        looked.stdout.contains("the core answers") && looked.stdout.contains("the store is open"),
+        "{}",
+        looked.stdout
+    );
+    // The core of this test is a thread of the test, which nothing closed.
+    assert!(
+        looked
+            .stdout
+            .contains("problem  the core is open to every program of yours"),
+        "{}",
+        looked.stdout
+    );
+
     // Once the browser is in, a later run has nothing left to offer.
     let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "pw\n");
     assert!(ran.ok, "{}", ran.stderr);

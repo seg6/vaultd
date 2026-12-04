@@ -1,0 +1,903 @@
+//! `doctor`: looks over an install and says what is wrong with it.
+//!
+//! Every check reads and nothing is changed. The one thing it starts is
+//! the core, if the socket is there and nobody is behind it yet, because
+//! that is what the first use would do as well.
+
+use std::ffi::CStr;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use vault_session::bus::NAME;
+use vaultd_proto::StoreState;
+use vaultd_proto::client::Client;
+
+use crate::output::count;
+use crate::session::{Failure, Result};
+
+const GUIDE: &str = "/usr/share/doc/vaultd/switching.md says how to move over from another keyring";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Ok,
+    Note,
+    Problem,
+}
+
+struct Finding {
+    level: Level,
+    text: String,
+    /// What to do about it.
+    hint: Option<String>,
+}
+
+#[derive(Default)]
+struct Report(Vec<Finding>);
+
+impl Report {
+    fn ok(&mut self, text: impl Into<String>) {
+        self.0.push(Finding {
+            level: Level::Ok,
+            text: text.into(),
+            hint: None,
+        });
+    }
+
+    fn note(&mut self, text: impl Into<String>, hint: &str) {
+        self.0.push(Finding {
+            level: Level::Note,
+            text: text.into(),
+            hint: Some(hint.to_owned()),
+        });
+    }
+
+    fn problem(&mut self, text: impl Into<String>, hint: &str) {
+        self.0.push(Finding {
+            level: Level::Problem,
+            text: text.into(),
+            hint: Some(hint.to_owned()),
+        });
+    }
+
+    fn print(&self) {
+        for finding in &self.0 {
+            let level = match finding.level {
+                Level::Ok => "ok",
+                Level::Note => "note",
+                Level::Problem => "problem",
+            };
+            println!("{level:<8} {}", finding.text);
+            if let Some(hint) = finding.hint.as_deref().filter(|hint| !hint.is_empty()) {
+                println!("{:<8} {hint}", "");
+            }
+        }
+    }
+
+    fn problems(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|finding| finding.level == Level::Problem)
+            .count()
+    }
+}
+
+/// `major.minor` of a kernel release such as `6.12.38+deb13-amd64`.
+fn version(release: &str) -> Option<(u32, u32)> {
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::parse::<u32>);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+}
+
+fn kernel(report: &mut Report) {
+    // SAFETY: a zeroed utsname is a valid one to have filled in.
+    let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: uname fills the structure it is given, which outlives the
+    // call. Zeroed, every field already ends in a zero byte if it fails.
+    unsafe { libc::uname(&mut name) };
+    // SAFETY: the kernel ends the field with a zero byte.
+    let release = unsafe { CStr::from_ptr(name.release.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+
+    // What the core itself goes by: whether a pidfd says which process it
+    // is. The version only explains a no.
+    // SAFETY: pidfd_open returns a new descriptor or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    let apart = pidfd >= 0 && {
+        // SAFETY: the descriptor was just returned to us and is owned here.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as i32) };
+        // SAFETY: a zeroed statfs is a valid one to have filled in.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatfs fills the structure it is given, for a
+        // descriptor that is open.
+        unsafe { libc::fstatfs(pidfd.as_raw_fd(), &mut fs) == 0 && fs.f_type == 0x5049_4446 }
+    };
+    if apart {
+        report.ok(format!(
+            "Linux {release} tells one process from the next by its descriptor"
+        ));
+    } else {
+        let old = version(&release).is_some_and(|version| version < (6, 9));
+        report.problem(
+            format!(
+                "Linux {release} does not tell one process from the next by its descriptor{}",
+                if old { "" } else { " (no pidfs)" }
+            ),
+            "the core needs Linux 6.9 or later and does not start without it",
+        );
+    }
+
+    // SAFETY: memfd_secret returns a new descriptor or -1.
+    let secret = unsafe { libc::syscall(libc::SYS_memfd_secret, 0) };
+    if secret >= 0 {
+        // SAFETY: the descriptor was just returned to us.
+        drop(unsafe { OwnedFd::from_raw_fd(secret as i32) });
+        report.ok("keys can be kept in memory the kernel itself cannot read (memfd_secret)");
+    } else {
+        report.note(
+            "memfd_secret is not available: keys are kept in locked ordinary memory",
+            "it is off by default before Linux 6.5 and with hibernation set up; \
+             secretmem.enable=1 on the kernel command line turns it on",
+        );
+    }
+}
+
+/// The process on the other end of a socket.
+fn peer(stream: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the pointer and length describe `cred`.
+    let got = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    (got == 0 && cred.pid > 0).then_some(cred.pid as u32)
+}
+
+/// Tries what a program of the same user would try on the core, and says
+/// what worked. Nothing is read: each attempt stops at being let in.
+fn reachable(pid: u32) -> Vec<&'static str> {
+    let mut ways = Vec::new();
+    // A process started with a file capability is not dumpable, and the
+    // kernel then hides this link from everyone but root. This is the one
+    // attempt a ptrace restriction such as Yama's does not also refuse.
+    if fs::read_link(format!("/proc/{pid}/exe")).is_ok() {
+        ways.push("its files in /proc can be read");
+    }
+    if fs::File::open(format!("/proc/{pid}/mem")).is_ok() {
+        ways.push("its memory can be opened");
+    }
+    let mut byte = 0u8;
+    let local = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    let remote = libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 1,
+    };
+    // SAFETY: one byte of ours to read into. Whether we may is decided
+    // before the address is looked at, and there is nothing at address 0.
+    let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    if read >= 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+        ways.push("its memory can be read with process_vm_readv");
+    }
+    // Attaching, from a child that exits at once: a tracer that goes away
+    // lets its tracee go, and the core is never stopped.
+    // SAFETY: the child calls ptrace and _exit and nothing else.
+    match unsafe { libc::fork() } {
+        // SAFETY: two system calls, in a child that has this thread alone.
+        // The last two arguments are an address and a word of options.
+        0 => unsafe {
+            let nothing = std::ptr::null_mut::<libc::c_void>();
+            let seized = libc::ptrace(libc::PTRACE_SEIZE, pid as libc::pid_t, nothing, nothing);
+            libc::_exit(if seized == 0 { 0 } else { 1 });
+        },
+        child if child > 0 => {
+            let mut status = 0;
+            // SAFETY: waits for the child made above, again when a signal
+            // cut the wait short.
+            let waited = unsafe {
+                loop {
+                    let waited = libc::waitpid(child, &mut status, 0);
+                    if waited >= 0 || *libc::__errno_location() != libc::EINTR {
+                        break waited;
+                    }
+                }
+            };
+            if waited == child && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                ways.push("a debugger can attach to it");
+            }
+        }
+        _ => {}
+    }
+    ways
+}
+
+/// Whether a file carries a capability, which is what makes the kernel
+/// start it closed to other programs of the same user.
+fn has_capability(file: &Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: a path ending in a zero byte, a constant name, and no buffer:
+    // the call only says how large the value is.
+    let size = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"security.capability".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    size > 0
+}
+
+/// The core's executable, which is installed next to this one. The core's
+/// own link in `/proc` is closed when things are as they should be.
+fn capability(report: &mut Report) {
+    let Some(vaultd) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("vaultd")))
+        .filter(|path| path.is_file())
+    else {
+        return;
+    };
+    if has_capability(&vaultd) {
+        report.ok(format!(
+            "{} has its file capability: the core is closed from the moment it starts",
+            vaultd.display()
+        ));
+    } else {
+        report.problem(
+            format!(
+                "{} has no file capability: until the core has closed itself, a moment \
+                 after it starts, a program of yours can attach to it",
+                vaultd.display()
+            ),
+            &format!("setcap cap_ipc_lock+ep {} (as root)", vaultd.display()),
+        );
+    }
+}
+
+fn core(report: &mut Report, socket: &Path) {
+    let start = "systemctl --user enable --now vaultd.socket";
+    let stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(err) => {
+            report.problem(
+                format!("the core does not answer at {}: {err}", socket.display()),
+                start,
+            );
+            return;
+        }
+    };
+    let pid = peer(&stream);
+    drop(stream);
+    let state = match Client::connect(socket, "vaultctl") {
+        Ok((_, hello)) => hello.state,
+        Err(err) => {
+            report.problem(format!("the core does not answer properly: {err}"), start);
+            return;
+        }
+    };
+    let who = pid.map_or(String::new(), |pid| format!(" (process {pid})"));
+    match state {
+        StoreState::Uninitialised => report.note(
+            format!("the core answers{who}; there is no store yet"),
+            "vaultctl init",
+        ),
+        StoreState::Locked => report.ok(format!("the core answers{who}; the store is locked")),
+        _ => report.ok(format!("the core answers{who}; the store is open")),
+    }
+    let Some(pid) = pid else { return };
+    let ways = reachable(pid);
+    if ways.is_empty() {
+        report.ok(
+            "the core is closed to other programs of yours: its memory cannot be \
+             opened or read, and nothing can attach to it",
+        );
+    } else {
+        report.problem(
+            format!(
+                "the core is open to every program of yours: {}",
+                ways.join(", ")
+            ),
+            "a core closes itself when it starts; this one is not the vaultd of this install",
+        );
+    }
+}
+
+/// One file that tells the bus whom to start for a name.
+#[derive(Debug, PartialEq)]
+struct Activation {
+    file: PathBuf,
+    exec: String,
+}
+
+/// The file the bus goes by for `name`: the first directory that has one
+/// wins, and within a directory the file named after the name.
+fn activation(dirs: &[PathBuf], name: &str) -> Option<Activation> {
+    let read = |file: &Path| -> Option<Activation> {
+        let text = fs::read_to_string(file).ok()?;
+        let key = |key: &str| {
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(found, _)| found.trim() == key)
+                .map(|(_, value)| value.trim().to_owned())
+        };
+        (key("Name")? == name).then(|| Activation {
+            file: file.to_owned(),
+            exec: key("Exec").unwrap_or_default(),
+        })
+    };
+    dirs.iter().find_map(|dir| {
+        read(&dir.join(format!("{name}.service"))).or_else(|| {
+            let mut files: Vec<PathBuf> = fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "service"))
+                .collect();
+            files.sort_unstable();
+            files.iter().find_map(|file| read(file))
+        })
+    })
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn env_paths(name: &str, default: &str) -> Vec<PathBuf> {
+    let value = std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_owned());
+    value.split(':').map(PathBuf::from).collect()
+}
+
+fn home() -> PathBuf {
+    env_path("HOME").unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// The directories the session bus reads its service files from, in the
+/// order it goes by.
+fn service_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    dirs.extend(env_path("XDG_RUNTIME_DIR"));
+    dirs.push(env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")));
+    dirs.extend(env_paths("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+    dirs.iter().map(|dir| dir.join("dbus-1/services")).collect()
+}
+
+fn bus(report: &mut Report, address: Option<&str>) {
+    let bus = match vault_session::bus::connect(address) {
+        Ok(bus) => bus,
+        Err(err) => {
+            report.problem(
+                format!("there is no session bus to reach: {err}"),
+                "programs find their keyring on the session bus; run this inside your session",
+            );
+            return;
+        }
+    };
+    match vault_session::bus::names_processes(&bus) {
+        Ok(()) => report.ok("the message bus says which process a caller is"),
+        Err(why) => report.problem(why, "vault-session does not take the name on such a bus"),
+    }
+    match vault_session::import::holder(&bus) {
+        Some(holder) if holder.ours() => {
+            report.ok(format!("{NAME} belongs to {}", holder.name()));
+        }
+        Some(holder) => report.problem(
+            format!(
+                "{NAME} belongs to {}: programs keep their secrets there, not in vaultd",
+                holder.name()
+            ),
+            GUIDE,
+        ),
+        None => report.problem(
+            format!("nothing has {NAME}: programs that keep secrets fail or start another keyring"),
+            "systemctl --user enable --now vault-session.service",
+        ),
+    }
+    // Only for the session's own bus: another bus has other files.
+    if address.is_some() {
+        return;
+    }
+    match activation(&service_dirs(), NAME) {
+        Some(found) if is_vault_session(&found.exec) => report.ok(format!(
+            "when nobody has the name the bus starts vault-session ({})",
+            found.file.display()
+        )),
+        Some(found) => report.problem(
+            format!(
+                "when nobody has the name the bus starts `{}` ({})",
+                found.exec,
+                found.file.display()
+            ),
+            "install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+             -t ~/.local/share/dbus-1/services, where the bus goes by it instead",
+        ),
+        None => report.ok("the bus starts nobody for the name when nobody has it"),
+    }
+}
+
+fn is_vault_session(exec: &str) -> bool {
+    exec.split_whitespace()
+        .next()
+        .and_then(|program| Path::new(program).file_name())
+        .is_some_and(|file| file == "vault-session")
+}
+
+/// What `systemctl --user is-enabled` says about each unit, or nothing
+/// where there is no systemctl or no user manager to ask.
+fn unit_states(units: &[&str]) -> Option<Vec<String>> {
+    let out = Command::new("systemctl")
+        .args(["--user", "is-enabled"])
+        .args(units)
+        .output()
+        .ok()?;
+    let states: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| line.trim().to_owned())
+        .collect();
+    (states.len() == units.len()).then_some(states)
+}
+
+const OURS: [&str; 2] = ["vaultd.socket", "vault-session.service"];
+const THEIRS: [&str; 3] = [
+    "gnome-keyring-daemon.socket",
+    "gnome-keyring-daemon.service",
+    "oo7-daemon.service",
+];
+
+fn units(report: &mut Report) {
+    let all: Vec<&str> = OURS.iter().chain(&THEIRS).copied().collect();
+    let Some(states) = unit_states(&all) else {
+        report.note(
+            "the user's service manager could not be asked about the units",
+            "",
+        );
+        return;
+    };
+    judge_units(report, &all, &states);
+}
+
+fn judge_units(report: &mut Report, units: &[&str], states: &[String]) {
+    for (unit, state) in units.iter().zip(states) {
+        let ours = OURS.contains(unit);
+        match (ours, state.as_str()) {
+            (true, "enabled" | "enabled-runtime" | "static" | "linked" | "alias") => {
+                report.ok(format!("{unit} is enabled"));
+            }
+            (true, "not-found" | "") => report.problem(
+                format!("{unit} is not installed"),
+                "the units go into /usr/lib/systemd/user; the README has the list",
+            ),
+            (true, state) => report.problem(
+                format!("{unit} is {state}"),
+                &format!("systemctl --user enable --now {unit}"),
+            ),
+            (false, "not-found" | "") => {}
+            (false, "masked" | "masked-runtime") => {
+                report.ok(format!("{unit} of another keyring is masked"));
+            }
+            (false, "enabled" | "enabled-runtime") => report.problem(
+                format!("{unit} is enabled: it starts another keyring, which takes the name when it is first"),
+                GUIDE,
+            ),
+            (false, state) => report.note(
+                format!("{unit} of another keyring is {state}: a desktop can still start it"),
+                GUIDE,
+            ),
+        }
+    }
+}
+
+/// The PAM services, by file name, whose configuration uses the module.
+fn pam_services(dirs: &[PathBuf]) -> Vec<String> {
+    let mut services = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let used = text
+                .lines()
+                .map(|line| line.split('#').next().unwrap_or(""))
+                .any(|line| line.contains("pam_vaultd.so"));
+            if let (true, Ok(name)) = (used, entry.file_name().into_string())
+                && !services.contains(&name)
+            {
+                services.push(name);
+            }
+        }
+    }
+    services.sort_unstable();
+    services
+}
+
+fn pam(report: &mut Report) {
+    let mut places = vec![
+        PathBuf::from("/usr/lib/security"),
+        PathBuf::from("/usr/lib64/security"),
+        PathBuf::from("/lib/security"),
+    ];
+    // Debian keeps modules under the name of the architecture.
+    if let Ok(entries) = fs::read_dir("/usr/lib") {
+        places.extend(entries.flatten().map(|entry| entry.path().join("security")));
+    }
+    let installed = places.iter().any(|dir| dir.join("pam_vaultd.so").is_file());
+    let services = pam_services(&[PathBuf::from("/etc/pam.d"), PathBuf::from("/usr/lib/pam.d")]);
+    let hint =
+        "/usr/share/vaultd/vaultd.example has the lines for the PAM file of your login manager";
+    match (installed, services.is_empty()) {
+        (true, false) => report.ok(format!(
+            "logging in through {} opens the store",
+            services.join(", ")
+        )),
+        (true, true) => report.note(
+            "pam_vaultd.so is installed and no PAM service uses it: logging in does not open the store",
+            hint,
+        ),
+        (false, false) => report.problem(
+            format!(
+                "{} use pam_vaultd.so, which is not installed",
+                services.join(", ")
+            ),
+            "the module goes where the other PAM modules are, as pam_vaultd.so",
+        ),
+        (false, true) => report.note(
+            "pam_vaultd.so is not installed: logging in does not open the store",
+            hint,
+        ),
+    }
+}
+
+fn prompter(report: &mut Report) {
+    let next_to = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("vault-prompt")));
+    match next_to {
+        Some(path) if path.is_file() => {
+            report.ok(format!("the prompt is installed ({})", path.display()));
+        }
+        Some(path) => report.note(
+            format!(
+                "there is no {}: programs can only be answered with `vaultctl consent`",
+                path.display()
+            ),
+            "vault-prompt is installed next to vaultd",
+        ),
+        None => {}
+    }
+    if env_path("WAYLAND_DISPLAY").is_none() && env_path("DISPLAY").is_none() {
+        report.note(
+            "nothing here says where windows are shown (no WAYLAND_DISPLAY or DISPLAY)",
+            "inside a graphical session the prompt finds its display through the service manager",
+        );
+    }
+}
+
+/// Which portal backends a configuration names for the Secret portal, and
+/// the file that says so: the first file found, as the portal reads one
+/// file and no other.
+fn secret_portal(dirs: &[PathBuf], desktops: &[String]) -> Option<(PathBuf, Vec<String>)> {
+    let file = dirs.iter().find_map(|dir| {
+        desktops
+            .iter()
+            .map(|desktop| format!("{}-portals.conf", desktop.to_lowercase()))
+            .chain(["portals.conf".to_owned()])
+            .map(|name| dir.join(name))
+            .find(|file| file.is_file())
+    })?;
+    let text = fs::read_to_string(&file).ok()?;
+    let mut preferred = false;
+    let mut default = None;
+    let mut secret = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            preferred = line == "[preferred]";
+        } else if preferred && let Some((key, value)) = line.split_once('=') {
+            let value = value
+                .split(';')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+            match key.trim() {
+                "org.freedesktop.impl.portal.Secret" => secret = Some(value),
+                "default" => default = Some(value),
+                _ => {}
+            }
+        }
+    }
+    Some((file, secret.or(default).unwrap_or_default()))
+}
+
+fn portal(report: &mut Report) {
+    let data = {
+        let mut dirs =
+            vec![env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"))];
+        dirs.extend(env_paths("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+        dirs
+    };
+    let hint = "the line to add is in /usr/share/vaultd/vaultd-portals.conf, with where it goes";
+    if !data.iter().any(|dir| {
+        dir.join("xdg-desktop-portal/portals/vaultd.portal")
+            .is_file()
+    }) {
+        report.note(
+            "vaultd.portal is not installed: sandboxed programs cannot get their keys from vaultd",
+            "it goes into /usr/share/xdg-desktop-portal/portals",
+        );
+        return;
+    }
+    let mut dirs = vec![env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))];
+    dirs.extend(env_paths("XDG_CONFIG_DIRS", "/etc/xdg"));
+    dirs.push(PathBuf::from("/etc"));
+    dirs.extend(data);
+    let dirs: Vec<PathBuf> = dirs
+        .iter()
+        .map(|dir| dir.join("xdg-desktop-portal"))
+        .collect();
+    let desktops: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    match secret_portal(&dirs, &desktops) {
+        Some((file, names)) if names.first().is_some_and(|name| name == "vaultd") => {
+            report.ok(format!(
+                "sandboxed programs get their keys from vaultd ({})",
+                file.display()
+            ));
+        }
+        Some((file, names)) => report.note(
+            format!(
+                "sandboxed programs get their keys from {} ({})",
+                match names.first() {
+                    Some(name) => format!("the portal backend `{name}`"),
+                    None => "whichever portal backend the desktop picks".to_owned(),
+                },
+                file.display()
+            ),
+            hint,
+        ),
+        None => report.note(
+            "no portals.conf says where sandboxed programs get their keys from",
+            hint,
+        ),
+    }
+}
+
+/// `doctor`.
+pub fn run(socket: &Path, address: Option<&str>) -> Result<()> {
+    let mut report = Report::default();
+    kernel(&mut report);
+    // Before anything that starts a thread: one check forks.
+    core(&mut report, socket);
+    capability(&mut report);
+    bus(&mut report, address);
+    units(&mut report);
+    pam(&mut report);
+    prompter(&mut report);
+    portal(&mut report);
+    report.print();
+    match report.problems() {
+        0 => Ok(()),
+        problems => Err(Failure::new(count(problems, "problem"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir =
+                std::env::temp_dir().join(format!("vaultctl-doctor-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+
+        fn file(&self, path: &str, text: &str) -> PathBuf {
+            let file = self.0.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, text).unwrap();
+            file
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_kernel_release_gives_its_version() {
+        assert_eq!(version("6.12.38+deb13-amd64"), Some((6, 12)));
+        assert_eq!(version("7.3.7-2-cachyos"), Some((7, 3)));
+        assert_eq!(version("6.8.0-45-generic"), Some((6, 8)));
+        assert!(version("6.8.0-45-generic").unwrap() < (6, 9));
+        assert_eq!(version("unknown"), None);
+    }
+
+    #[test]
+    fn the_bus_goes_by_the_first_directory_that_has_a_file_for_the_name() {
+        let dir = Dir::new("bus");
+        let ours = "[D-BUS Service]\nName=org.freedesktop.secrets\n\
+                    Exec=/usr/bin/vault-session\nSystemdService=vault-session.service\n";
+        let theirs = "[D-BUS Service]\nName=org.freedesktop.secrets\n\
+                      Exec=/usr/bin/gnome-keyring-daemon --start --foreground --components=secrets\n";
+        let system = dir.file("system/org.freedesktop.secrets.service", theirs);
+        dir.file(
+            "system/org.gnome.keyring.service",
+            &theirs.replace("freedesktop.secrets", "gnome.keyring"),
+        );
+        let dirs = [dir.0.join("user"), dir.0.join("system")];
+
+        // Only the system's: that is who would be started.
+        let found = activation(&dirs, NAME).unwrap();
+        assert_eq!(found.file, system);
+        assert!(found.exec.starts_with("/usr/bin/gnome-keyring-daemon "));
+        assert!(!is_vault_session(&found.exec));
+
+        // The user's is used instead, whatever its file is called.
+        let user = dir.file("user/vaultd.service", ours);
+        let found = activation(&dirs, NAME).unwrap();
+        assert_eq!(found.file, user);
+        assert!(is_vault_session(&found.exec));
+
+        // A file for another name is not one for this.
+        assert_eq!(activation(&dirs[1..], "org.kde.kwalletd6"), None);
+        assert_eq!(activation(&[dir.0.join("nowhere")], NAME), None);
+    }
+
+    #[test]
+    fn the_portal_reads_one_file_and_the_secret_line_goes_before_the_default() {
+        let dir = Dir::new("portal");
+        let dirs = [dir.0.join("home"), dir.0.join("system")];
+        let desktops = ["GNOME".to_owned()];
+        assert_eq!(secret_portal(&dirs, &desktops), None);
+
+        // The desktop's own file: its default is who answers.
+        let system = dir.file(
+            "system/gnome-portals.conf",
+            "[preferred]\ndefault=gnome;gtk;\n",
+        );
+        assert_eq!(
+            secret_portal(&dirs, &desktops),
+            Some((system, vec!["gnome".to_owned(), "gtk".to_owned()]))
+        );
+
+        // A file of the user's replaces it whole.
+        let user = dir.file(
+            "home/portals.conf",
+            "[other]\norg.freedesktop.impl.portal.Secret=nobody\n\
+             [preferred]\ndefault=gnome\norg.freedesktop.impl.portal.Secret = vaultd\n",
+        );
+        assert_eq!(
+            secret_portal(&dirs, &desktops),
+            Some((user, vec!["vaultd".to_owned()]))
+        );
+
+        // One named after the desktop goes before the general one.
+        let named = dir.file("home/gnome-portals.conf", "[preferred]\n");
+        assert_eq!(secret_portal(&dirs, &desktops), Some((named, Vec::new())));
+        assert!(
+            secret_portal(&dirs, &[])
+                .unwrap()
+                .0
+                .ends_with("home/portals.conf")
+        );
+    }
+
+    #[test]
+    fn a_pam_service_counts_when_a_line_that_is_not_a_comment_names_the_module() {
+        let dir = Dir::new("pam");
+        dir.file(
+            "etc/ly",
+            "auth optional pam_vaultd.so\nsession optional pam_vaultd.so\n",
+        );
+        dir.file(
+            "etc/sshd",
+            "# auth optional pam_vaultd.so\nauth include system-auth\n",
+        );
+        dir.file(
+            "etc/swaylock",
+            "auth include login\nauth optional pam_vaultd.so # opens the store\n",
+        );
+        dir.file("lib/ly", "auth optional pam_vaultd.so\n");
+        assert_eq!(
+            pam_services(&[dir.0.join("etc"), dir.0.join("lib"), dir.0.join("nowhere")]),
+            ["ly", "swaylock"]
+        );
+    }
+
+    #[test]
+    fn units_are_judged_by_whose_they_are() {
+        let units = [
+            "vaultd.socket",
+            "vault-session.service",
+            "gnome-keyring-daemon.socket",
+            "gnome-keyring-daemon.service",
+            "oo7-daemon.service",
+        ];
+        let judge = |states: [&str; 5]| {
+            let mut report = Report::default();
+            judge_units(&mut report, &units, &states.map(str::to_owned));
+            report
+                .0
+                .iter()
+                .map(|finding| (finding.level, finding.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        // As it should be, with no other keyring installed.
+        let fine = judge(["enabled", "enabled", "not-found", "not-found", "not-found"]);
+        assert_eq!(fine.len(), 2);
+        assert!(fine.iter().all(|(level, _)| *level == Level::Ok));
+
+        // Ours off and another keyring's on are problems; one that is
+        // merely not masked is worth a word.
+        let mixed = judge(["disabled", "not-found", "enabled", "masked", "disabled"]);
+        let levels: Vec<Level> = mixed.iter().map(|(level, _)| *level).collect();
+        assert_eq!(
+            levels,
+            [
+                Level::Problem,
+                Level::Problem,
+                Level::Problem,
+                Level::Ok,
+                Level::Note
+            ]
+        );
+        assert_eq!(mixed[0].1, "vaultd.socket is disabled");
+        assert_eq!(mixed[1].1, "vault-session.service is not installed");
+    }
+
+    #[test]
+    fn a_file_without_a_capability_is_seen_as_such() {
+        assert!(!has_capability(&std::env::current_exe().unwrap()));
+        assert!(!has_capability(Path::new("/nonexistent")));
+    }
+
+    #[test]
+    fn a_process_of_ones_own_that_was_started_plainly_is_open() {
+        // This test binary has no file capability, so everything works on
+        // it from a child of its own.
+        let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let ways = reachable(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ways.contains(&"its files in /proc can be read"), "{ways:?}");
+        assert!(ways.contains(&"its memory can be opened"), "{ways:?}");
+    }
+}
