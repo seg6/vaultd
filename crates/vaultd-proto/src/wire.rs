@@ -57,6 +57,7 @@ pub enum Call {
     DeleteItem(ById),
     RequestAccess(RequestAccess),
     GetSecret(ById),
+    GetSecretFor(GetSecretFor),
     ListGrants,
     RevokeGrant(ById),
     AddGrant(AddGrant),
@@ -106,7 +107,7 @@ impl Call {
             Call::UpdateItem(_) => "UpdateItem",
             Call::DeleteItem(_) => "DeleteItem",
             Call::RequestAccess(_) => "RequestAccess",
-            Call::GetSecret(_) => "GetSecret",
+            Call::GetSecret(_) | Call::GetSecretFor(_) => "GetSecret",
             Call::ListGrants => "ListGrants",
             Call::RevokeGrant(_) => "RevokeGrant",
             Call::AddGrant(_) => "AddGrant",
@@ -371,6 +372,15 @@ pub struct CheckReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ById {
     pub id: Id,
+}
+
+/// A secret that is read to be handed to a command the caller is about
+/// to start. The command is what the caller says it is: it goes into the
+/// log beside the caller's own name, which the kernel gave.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GetSecretFor {
+    pub id: Id,
+    pub command: String,
 }
 
 /// How much a caller without a grant may learn about a collection's items.

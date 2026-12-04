@@ -197,6 +197,27 @@ pub(crate) struct Plan {
     pub(crate) cap: Lifetime,
 }
 
+/// Words a program supplied, as they go into the log: one line, of a
+/// length, with nothing in it that moves or hides what stands around it.
+pub(crate) fn said(text: &str) -> String {
+    const LONGEST: usize = 200;
+    let mut shown: String = text
+        .chars()
+        .map(|c| {
+            let hidden = matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            );
+            if c.is_control() || hidden { '?' } else { c }
+        })
+        .take(LONGEST)
+        .collect();
+    if text.chars().count() > LONGEST {
+        shown.push('…');
+    }
+    format!("{shown:?}")
+}
+
 pub(crate) fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
     match &mut record.detail {
         Some(detail) => {
@@ -898,45 +919,8 @@ impl State {
                 Ok(Reply::Done)
             }
             Call::RequestAccess(request) => self.request_access(&cx, request).map(Reply::Access),
-            Call::GetSecret(by) => {
-                self.require_unlocked()?;
-                let collection = self.vault.item_collection(&by.id)?;
-                // Not for a grant either: whoever may read a key gets
-                // signatures made with it, and the key stays.
-                if self.is_ssh_key(&by.id)? {
-                    let mut record = cx.record("GetSecret", "denied");
-                    record.items.push(by.id);
-                    record.collection = Some(collection);
-                    record.op = Some(Op::Read);
-                    note(&mut record, "a key the core signs with");
-                    self.log(record);
-                    return Err(Error::Denied(
-                        "this is a key the core signs with; it is given to nobody".into(),
-                    ));
-                }
-                let verdict = self.authorize(&cx, "GetSecret", &by.id, &collection, Op::Read)?;
-                let (secret, content_type) = self.vault.read_secret(&by.id)?;
-                // No record, no secret.
-                self.audit.append(
-                    &self.vault,
-                    &self.allowed(
-                        &cx,
-                        "GetSecret",
-                        "released",
-                        &by.id,
-                        &collection,
-                        Op::Read,
-                        &verdict,
-                    ),
-                )?;
-                if let Some(grant) = &verdict.grant {
-                    self.grants.used(&self.vault, grant, Op::Read);
-                }
-                Ok(Reply::Secret(SecretReply {
-                    secret,
-                    content_type,
-                }))
-            }
+            Call::GetSecret(by) => self.get_secret(&cx, &by.id, None),
+            Call::GetSecretFor(get) => self.get_secret(&cx, &get.id, Some(&get.command)),
 
             Call::ListGrants => {
                 self.require_unlocked()?;
@@ -1125,6 +1109,49 @@ impl State {
     }
 
     /// The audit record for a decision about one item.
+    /// Hands out a secret. `command` is what the caller says it reads it
+    /// for, which the log repeats as the caller's word.
+    fn get_secret(&mut self, cx: &Cx<'_>, id: &Id, command: Option<&str>) -> Result<Reply> {
+        self.require_unlocked()?;
+        let collection = self.vault.item_collection(id)?;
+        // Not for a grant either: whoever may read a key gets
+        // signatures made with it, and the key stays.
+        if self.is_ssh_key(id)? {
+            let mut record = cx.record("GetSecret", "denied");
+            record.items.push(*id);
+            record.collection = Some(collection);
+            record.op = Some(Op::Read);
+            note(&mut record, "a key the core signs with");
+            self.log(record);
+            return Err(Error::Denied(
+                "this is a key the core signs with; it is given to nobody".into(),
+            ));
+        }
+        let verdict = self.authorize(cx, "GetSecret", id, &collection, Op::Read)?;
+        let (secret, content_type) = self.vault.read_secret(id)?;
+        let mut record = self.allowed(
+            cx,
+            "GetSecret",
+            "released",
+            id,
+            &collection,
+            Op::Read,
+            &verdict,
+        );
+        if let Some(command) = command {
+            note(&mut record, format!("to run {}", said(command)));
+        }
+        // No record, no secret.
+        self.audit.append(&self.vault, &record)?;
+        if let Some(grant) = &verdict.grant {
+            self.grants.used(&self.vault, grant, Op::Read);
+        }
+        Ok(Reply::Secret(SecretReply {
+            secret,
+            content_type,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn allowed(
         &self,
