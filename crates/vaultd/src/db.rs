@@ -769,6 +769,35 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// When the oldest record was written.
+    pub fn audit_oldest(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT ts FROM audit ORDER BY seq LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// The newest record written before `ts`.
+    pub fn audit_last_before(&self, ts: i64) -> Result<Option<AuditRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq, ts, record, mac FROM audit WHERE ts < ?1 ORDER BY seq DESC LIMIT 1",
+                [ts],
+                Self::audit_from,
+            )
+            .optional()?)
+    }
+
+    /// Removes every record up to and including `seq`.
+    pub fn audit_delete_through(&self, seq: u64) -> Result<u64> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM audit WHERE seq <= ?1", [seq as i64])? as u64)
+    }
+
     /// Calls `visit` for every record in order, stopping when it returns false.
     pub fn audit_walk(&self, mut visit: impl FnMut(AuditRow) -> bool) -> Result<()> {
         let mut stmt = self

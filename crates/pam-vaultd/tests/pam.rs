@@ -154,6 +154,7 @@ impl Rig {
                 Config {
                     kdf: Some(KdfParams::TESTING),
                     journal: false,
+                    audit_keep: None,
                     consent: Settings {
                         prompter: Prompter::None,
                         ..Settings::default()

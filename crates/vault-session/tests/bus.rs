@@ -225,6 +225,7 @@ impl Rig {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                audit_keep: None,
                 consent: Settings {
                     prompter: Prompter::Custom(Arc::new(stub.clone())),
                     // No waiting between a refusal and the next request.

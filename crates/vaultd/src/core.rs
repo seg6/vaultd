@@ -32,12 +32,16 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 /// Time one password check should take on this machine.
 const KDF_TARGET_MS: u64 = 500;
 const MAX_BATCH: usize = 256;
+/// How often old audit records are looked for.
+const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Config {
     /// Fixed password-hashing cost. `None` measures the machine on first use.
     pub kdf: Option<KdfParams>,
     /// Copy audit records to the journal.
     pub journal: bool,
+    /// How long audit records are kept. `None` keeps them for ever.
+    pub audit_keep: Option<Duration>,
     /// How the user is asked for consent.
     pub consent: Settings,
 }
@@ -117,6 +121,9 @@ pub(crate) struct State {
     pub(crate) consents_cooldown: Duration,
     /// Connections that asked to hear about changes to the store.
     subscribers: Vec<Sink>,
+    audit_keep: Option<Duration>,
+    /// When old audit records were last looked for.
+    pruned: Option<Instant>,
 }
 
 /// One request as the handlers see it.
@@ -218,18 +225,23 @@ impl Core {
         if let Some(params) = config.kdf {
             let _ = kdf.set(params);
         }
+        let mut state = State {
+            vault: Vault::open(dir)?,
+            grants: Grants::default(),
+            policy: policy::default_policy(),
+            audit: Audit::new(config.journal),
+            failures: VecDeque::new(),
+            epoch: 0,
+            consents: Consents::default(),
+            consents_cooldown: config.consent.cooldown,
+            subscribers: Vec::new(),
+            audit_keep: config.audit_keep,
+            pruned: None,
+        };
+        // Once now, and then about daily while requests come in.
+        state.prune_audit();
         let inner = Arc::new(Inner {
-            state: Mutex::new(State {
-                vault: Vault::open(dir)?,
-                grants: Grants::default(),
-                policy: policy::default_policy(),
-                audit: Audit::new(config.journal),
-                failures: VecDeque::new(),
-                epoch: 0,
-                consents: Consents::default(),
-                consents_cooldown: config.consent.cooldown,
-                subscribers: Vec::new(),
-            }),
+            state: Mutex::new(state),
             kdf,
             inspector: Inspector::default(),
             wake: Condvar::new(),
@@ -583,8 +595,25 @@ impl State {
         Ok(Reply::Done)
     }
 
+    /// Drops audit records that are older than they are kept for. Looked
+    /// at when the core starts and about once a day after that.
+    fn prune_audit(&mut self) {
+        let Some(keep) = self.audit_keep else {
+            return;
+        };
+        if self.pruned.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+            return;
+        }
+        self.pruned = Some(Instant::now());
+        let keep = i64::try_from(keep.as_secs()).unwrap_or(i64::MAX);
+        if let Err(err) = self.audit.prune(&self.vault, keep) {
+            eprintln!("vaultd: cannot remove old audit records: {err}");
+        }
+    }
+
     fn handle(&mut self, session: &mut Session, caller: &Caller<'_>, call: Call) -> Result<Reply> {
         self.grants.sweep();
+        self.prune_audit();
         let cx = self.cx(session, caller);
         match call {
             Call::Status => {

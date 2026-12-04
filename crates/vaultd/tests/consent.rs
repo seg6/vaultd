@@ -216,6 +216,7 @@ impl Daemon {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                audit_keep: None,
                 consent,
             },
         )

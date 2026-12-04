@@ -12,7 +12,7 @@ use vaultd_proto::{AuditEntry, AuditRecord, AuditVerifyReply};
 
 use crate::crypto;
 use crate::db::AuditRow;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::secmem::Key;
 use crate::vault::{Vault, now};
 
@@ -29,6 +29,22 @@ fn chain(key: &Key, previous: &[u8], seq: u64, ts: i64, record: &[u8]) -> [u8; 3
     )
 }
 
+/// Where in `meta` the start of the chain is kept once old records have
+/// been removed: the number of the last one removed and its chain value.
+const BASE: &str = "audit_base";
+
+/// The record the chain continues from: its number and chain value. Zero
+/// and zeros for a log nothing was ever removed from.
+fn base(vault: &Vault) -> Result<(u64, Vec<u8>)> {
+    match vault.db().meta_get(BASE)? {
+        None => Ok((0, vec![0u8; 32])),
+        Some(bytes) => match bytes.split_first_chunk::<8>() {
+            Some((seq, mac)) if mac.len() == 32 => Ok((u64::from_le_bytes(*seq), mac.to_vec())),
+            _ => Err(Error::Corrupt("audit log")),
+        },
+    }
+}
+
 impl Audit {
     pub fn new(journal: bool) -> Audit {
         Audit {
@@ -39,17 +55,21 @@ impl Audit {
     /// Appends a record. Before the store exists there is no chain key, and
     /// the record only reaches the journal.
     pub fn append(&self, vault: &Vault, record: &AuditRecord) -> Result<()> {
+        self.append_at(vault, record, now())
+    }
+
+    fn append_at(&self, vault: &Vault, record: &AuditRecord, ts: i64) -> Result<()> {
         self.to_journal(record);
         let Some(key) = vault.audit_key() else {
             return Ok(());
         };
         let bytes = encode(record)?;
-        let last = vault.db().audit_last()?;
-        let (seq, previous) = match &last {
-            Some(row) => (row.seq + 1, row.mac.as_slice()),
-            None => (1, [0u8; 32].as_slice()),
+        let (last, previous) = match vault.db().audit_last()? {
+            Some(row) => (row.seq, row.mac),
+            None => base(vault)?,
         };
-        let ts = now();
+        let seq = last + 1;
+        let previous = previous.as_slice();
         vault.db().audit_append(&AuditRow {
             seq,
             ts,
@@ -83,10 +103,10 @@ impl Audit {
         let Some(key) = vault.audit_key() else {
             return Ok(reply);
         };
-        let mut previous = [0u8; 32].to_vec();
+        let (pruned, mut previous) = base(vault)?;
         vault.db().audit_walk(|row| {
             let expected = chain(key, &previous, row.seq, row.ts, &row.record);
-            if row.seq != reply.records + 1 || !crypto::mac_eq(&expected, &row.mac) {
+            if row.seq != pruned + reply.records + 1 || !crypto::mac_eq(&expected, &row.mac) {
                 reply.ok = false;
                 reply.first_bad = Some(row.seq);
                 return false;
@@ -96,6 +116,46 @@ impl Audit {
             true
         })?;
         Ok(reply)
+    }
+
+    /// Removes records older than `keep_secs` and notes where the chain
+    /// starts now, so what is left still verifies. Returns how many went.
+    pub fn prune(&self, vault: &Vault, keep_secs: i64) -> Result<u64> {
+        if vault.audit_key().is_none() {
+            return Ok(0);
+        }
+        let before = now().saturating_sub(keep_secs);
+        // The usual case, answered from the first row: nothing is that old.
+        if vault.db().audit_oldest()?.is_none_or(|ts| ts >= before) {
+            return Ok(0);
+        }
+        let Some(last_old) = vault.db().audit_last_before(before)? else {
+            return Ok(0);
+        };
+        let mut start = last_old.seq.to_le_bytes().to_vec();
+        start.extend_from_slice(&last_old.mac);
+        let removed = vault.db().transaction(|db| {
+            db.meta_set(BASE, &start)?;
+            db.audit_delete_through(last_old.seq)
+        })?;
+        let mut record = AuditRecord {
+            event: "AuditPrune".into(),
+            outcome: "ok".into(),
+            subject: None,
+            channel: None,
+            items: Vec::new(),
+            collection: None,
+            op: None,
+            level: None,
+            grant: None,
+            detail: None,
+        };
+        record.detail = Some(format!(
+            "{removed} records up to number {} removed",
+            last_old.seq
+        ));
+        self.append(vault, &record)?;
+        Ok(removed)
     }
 
     fn to_journal(&self, record: &AuditRecord) {
@@ -212,5 +272,56 @@ mod tests {
         assert!(audit.verify(&vault).unwrap().ok);
         raw.execute("DELETE FROM audit WHERE seq = 3", []).unwrap();
         assert_eq!(audit.verify(&vault).unwrap().first_bad, Some(4));
+    }
+
+    #[test]
+    fn old_records_go_and_the_rest_still_verifies() {
+        let (dir, vault, _code, _default) = new_vault("audit-prune");
+        let audit = Audit::new(false);
+        let day = 24 * 60 * 60;
+        let today = now();
+        for age in [400, 399, 30, 1] {
+            audit
+                .append_at(&vault, &record("GetSecret"), today - age * day)
+                .unwrap();
+        }
+
+        // Nothing is as old as that.
+        assert_eq!(audit.prune(&vault, 500 * day).unwrap(), 0);
+        assert_eq!(audit.verify(&vault).unwrap().records, 4);
+
+        assert_eq!(audit.prune(&vault, 365 * day).unwrap(), 2);
+        let verdict = audit.verify(&vault).unwrap();
+        assert!(verdict.ok, "{verdict:?}");
+        // The two that were kept, and the note that the others went.
+        assert_eq!(verdict.records, 3);
+        let tail = audit.tail(&vault, 10).unwrap();
+        assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5]);
+        assert_eq!(tail[2].record.event, "AuditPrune");
+
+        // Records keep their numbers, and what is left is still a chain:
+        // an edit or a gap shows as before.
+        let raw = Connection::open(dir.0.join("store.db")).unwrap();
+        raw.execute("DELETE FROM audit WHERE seq = 3", []).unwrap();
+        assert_eq!(audit.verify(&vault).unwrap().first_bad, Some(4));
+    }
+
+    #[test]
+    fn a_log_that_was_emptied_goes_on_where_it_stopped() {
+        let (_dir, vault, _code, _default) = new_vault("audit-empty");
+        let audit = Audit::new(false);
+        let long_ago = now() - 1000;
+        for _ in 0..3 {
+            audit
+                .append_at(&vault, &record("GetSecret"), long_ago)
+                .unwrap();
+        }
+        assert_eq!(audit.prune(&vault, 10).unwrap(), 3);
+        audit.append(&vault, &record("GetSecret")).unwrap();
+
+        let verdict = audit.verify(&vault).unwrap();
+        assert!(verdict.ok, "{verdict:?}");
+        let tail = audit.tail(&vault, 10).unwrap();
+        assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [4, 5]);
     }
 }

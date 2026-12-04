@@ -34,6 +34,7 @@ impl Daemon {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                audit_keep: None,
                 consent: Settings::default(),
             },
         )
@@ -734,4 +735,66 @@ fn the_first_request_must_be_hello() {
     let response: Response = frame::decode(&reply.payload).unwrap();
     assert!(matches!(response.outcome, Outcome::Err(_)));
     assert!(frame::recv(sock.as_fd()).unwrap().is_none());
+}
+
+#[test]
+fn audit_records_older_than_they_are_kept_for_are_dropped() {
+    let (daemon, mut client, _init) = Daemon::initialised("prune");
+    add(&mut client, "Mail", &[("service", "mail")], "hunter2");
+    add(&mut client, "Chat", &[("service", "chat")], "hunter3");
+    let written = audit(&mut client).len();
+    assert!(written >= 3);
+
+    // Once the clock has moved on a second, all of that is in the past.
+    let second = || {
+        let now = std::time::SystemTime::now();
+        now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    let then = second();
+    while second() == then {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    // Another core on the same store, told to keep nothing that is past.
+    let socket = daemon.dir.join("s2");
+    let core = Core::open(
+        &daemon.dir.join("data"),
+        Config {
+            kdf: Some(KdfParams::TESTING),
+            journal: false,
+            audit_keep: Some(Duration::ZERO),
+            consent: Settings::default(),
+        },
+    )
+    .unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    thread::spawn(move || server::serve(listener, Arc::new(core)));
+    let mut tidy = Client::connect(&socket, "test").unwrap().0;
+    unlock(&mut tidy, Credential::Password(Secret::from("pw"))).unwrap();
+
+    let left = audit(&mut tidy);
+    let first = &left[0];
+    assert_eq!(first.record.event, "AuditPrune");
+    assert_eq!(first.seq, written as u64 + 1);
+    assert_eq!(
+        first.record.detail.as_deref(),
+        Some(format!("{written} records up to number {written} removed").as_str())
+    );
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert_eq!(left[1].record.event, "Unlock");
+
+    // What is left still verifies, and new records join it.
+    match tidy.call(Call::AuditVerify).unwrap() {
+        Reply::AuditVerify(verdict) => {
+            assert!(verdict.ok);
+            assert_eq!(verdict.records, 2);
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+    // The first core, which keeps everything, goes on from there.
+    add(&mut client, "Later", &[("service", "later")], "hunter4");
+    match client.call(Call::AuditVerify).unwrap() {
+        Reply::AuditVerify(verdict) => assert!(verdict.ok, "{verdict:?}"),
+        other => panic!("unexpected reply: {other:?}"),
+    }
 }

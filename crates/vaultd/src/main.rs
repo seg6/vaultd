@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
@@ -23,6 +24,8 @@ usage: vaultd [options]
                            vault-prompt installed next to vaultd)
   --no-prompter            never open a prompt; requests for consent wait to
                            be answered with `vaultctl consent`
+  --audit-keep-days N      remove audit records older than N days; 0 keeps
+                           them for ever (default: 365)
   --require-secure-exec    exit unless started in secure-execution mode
   -h, --help               show this text
   -V, --version            show the version
@@ -33,6 +36,7 @@ struct Options {
     data_dir: Option<PathBuf>,
     /// `None` looks for the prompter next to this program.
     prompter: Option<Prompter>,
+    audit_keep_days: u64,
     require_secure_exec: bool,
 }
 
@@ -41,6 +45,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         socket: vaultd_proto::default_socket_path(),
         data_dir: None,
         prompter: None,
+        audit_keep_days: 365,
         require_secure_exec: false,
     };
     let mut args = std::env::args_os().skip(1);
@@ -57,6 +62,13 @@ fn parse_args() -> Result<Option<Options>, String> {
                 options.prompter = Some(Prompter::Program(value("--prompter")?));
             }
             Some("--no-prompter") => options.prompter = Some(Prompter::None),
+            Some("--audit-keep-days") => {
+                let days = value("--audit-keep-days")?;
+                options.audit_keep_days = days
+                    .to_str()
+                    .and_then(|days| days.parse().ok())
+                    .ok_or("--audit-keep-days needs a number of days")?;
+            }
             Some("--require-secure-exec") => options.require_secure_exec = true,
             Some("-h" | "--help") => {
                 print!("{USAGE}");
@@ -198,6 +210,10 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Config {
             kdf: None,
             journal: true,
+            audit_keep: match options.audit_keep_days {
+                0 => None,
+                days => Some(Duration::from_secs(days.saturating_mul(24 * 60 * 60))),
+            },
             consent: Settings {
                 prompter,
                 ..Settings::default()
