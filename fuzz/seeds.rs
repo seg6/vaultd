@@ -1,5 +1,5 @@
-//! Writes a starting corpus for the `wire` and `server` targets: one of
-//! each kind of request, encoded the way a client encodes it. Run from
+//! Writes a starting corpus for the `wire`, `server` and `agent` targets:
+//! one of each kind of request, encoded the way a client encodes it. Run from
 //! this directory: `cargo run --bin seeds`.
 
 use std::collections::BTreeMap;
@@ -105,6 +105,64 @@ fn calls() -> Vec<Call> {
         Call::ListConsents,
         Call::Check,
         Call::Export(Export { passphrase: None }),
+        Call::SshGenerate(SshGenerate {
+            label: "laptop".into(),
+        }),
+        Call::SshList,
+    ]
+}
+
+fn put_string(out: &mut Vec<u8>, string: &[u8]) {
+    out.extend_from_slice(&(string.len() as u32).to_be_bytes());
+    out.extend_from_slice(string);
+}
+
+/// The messages the agent socket serves, as OpenSSH writes them. The key
+/// is the one RFC 8032 gives as its first example.
+fn agent_messages() -> Vec<(&'static str, Vec<u8>)> {
+    let seed = [
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ];
+    let public = [
+        0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07,
+        0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07,
+        0x51, 0x1a,
+    ];
+    let mut blob = Vec::new();
+    put_string(&mut blob, b"ssh-ed25519");
+    put_string(&mut blob, &public);
+
+    let mut add = vec![17];
+    put_string(&mut add, b"ssh-ed25519");
+    put_string(&mut add, &public);
+    put_string(&mut add, &[seed, public].concat());
+    put_string(&mut add, b"laptop");
+
+    let mut login = Vec::new();
+    put_string(&mut login, &[9; 32]);
+    login.push(50);
+    put_string(&mut login, b"git");
+    put_string(&mut login, b"ssh-connection");
+    put_string(&mut login, b"publickey");
+    let mut signed = b"SSHSIG".to_vec();
+    put_string(&mut signed, b"git");
+    put_string(&mut signed, b"");
+    put_string(&mut signed, b"sha512");
+    put_string(&mut signed, &[1; 64]);
+    let sign = |data: &[u8]| {
+        let mut out = vec![13];
+        put_string(&mut out, &blob);
+        put_string(&mut out, data);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    };
+    vec![
+        ("identities", vec![11]),
+        ("add", add),
+        ("login", sign(&login)),
+        ("signature", sign(&signed)),
     ]
 }
 
@@ -129,4 +187,10 @@ fn main() {
         session.extend_from_slice(&one);
     }
     fs::write(server.join("all"), &session).unwrap();
+
+    let agent = Path::new("corpus/agent");
+    fs::create_dir_all(agent).unwrap();
+    for (name, message) in agent_messages() {
+        fs::write(agent.join(name), message).unwrap();
+    }
 }
