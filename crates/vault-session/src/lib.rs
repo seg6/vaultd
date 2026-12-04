@@ -97,7 +97,8 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
         .map_err(|err| format!("cannot connect to the message bus: {err}"))?;
     // Reading starts before the name is asked for, so no call is missed.
     let messages = MessageIterator::from(&bus);
-    bus::watch_departures(&bus).map_err(|err| format!("cannot watch the bus: {err}"))?;
+    bus::watch_departures(&bus)
+        .map_err(|err| format!("cannot subscribe to NameOwnerChanged signals: {err}"))?;
 
     let (tx, rx) = mpsc::channel();
     let (notices_tx, notices_rx) = mpsc::channel();
@@ -124,7 +125,9 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
     bus::names_processes(&bus)?;
     bus::own_name(&bus, options.replace)?;
     if let Err(err) = bus::own_portal_name(&bus, options.replace) {
-        eprintln!("vault-session: {err}; sandboxed programs will not get their keys from here");
+        eprintln!(
+            "vault-session: {err}. Sandboxed programs will not get their keyring keys from vaultd."
+        );
     }
     // The objects answer whether or not a name was to be had: a program
     // that finds this service by a name it does have may still ask them.

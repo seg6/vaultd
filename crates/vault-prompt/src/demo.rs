@@ -27,7 +27,12 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
         "user-binary" => Class::UserBinary,
         "interpreter" => Class::Interpreter,
         "opaque" => Class::Opaque,
-        other => return Err(format!("unknown class {other:?}")),
+        other => {
+            return Err(format!(
+                "unknown class {other:?} (expected package, system, sandboxed, user-binary, \
+                 interpreter or opaque)"
+            ));
+        }
     };
     let (name, exe, ancestry) = match class {
         Class::Package => ("chromium", "/usr/lib/chromium/chromium", vec![]),
@@ -88,7 +93,12 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             locked: true,
             key_use: None,
         }),
-        other => return Err(format!("unknown kind {other:?}")),
+        other => {
+            return Err(format!(
+                "unknown prompt kind {other:?} (expected unlock or access, or KIND:CLASS with \
+                 CLASS one of package, system, sandboxed, user-binary, interpreter, opaque)"
+            ));
+        }
     };
     let unlock = matches!(what, PromptWhat::Unlock);
     Ok(PromptRequest {

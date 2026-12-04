@@ -45,10 +45,10 @@ pub fn own_name(bus: &Connection, replace: bool) -> Result<(), String> {
     match bus.request_name_with_flags(NAME, flags) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
         Ok(_) | Err(zbus::Error::NameTaken) => Err(format!(
-            "another service owns {NAME}{}; stop it first",
+            "another program provides {NAME}{}. Stop it and run this again.",
             owner(bus, NAME).map_or(String::new(), |who| format!(" ({who})")),
         )),
-        Err(err) => Err(format!("cannot take the name {NAME}: {err}")),
+        Err(err) => Err(format!("cannot acquire the D-Bus name {NAME}: {err}")),
     }
 }
 
@@ -61,8 +61,12 @@ pub fn own_portal_name(bus: &Connection, replace: bool) -> Result<(), String> {
     }
     match bus.request_name_with_flags(PORTAL_NAME, flags) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
-        Ok(_) | Err(zbus::Error::NameTaken) => Err(format!("another service owns {PORTAL_NAME}")),
-        Err(err) => Err(format!("cannot take the name {PORTAL_NAME}: {err}")),
+        Ok(_) | Err(zbus::Error::NameTaken) => {
+            Err(format!("another program provides {PORTAL_NAME}"))
+        }
+        Err(err) => Err(format!(
+            "cannot acquire the D-Bus name {PORTAL_NAME}: {err}"
+        )),
     }
 }
 
@@ -76,11 +80,11 @@ pub fn own_kwallet_names(bus: &Connection) -> Vec<&'static str> {
         match bus.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => owned.push(name),
             Ok(_) | Err(zbus::Error::NameTaken) => eprintln!(
-                "vault-session: another service owns {name}{}; programs that ask for \
-                 KWallet by that name are not served from here",
+                "vault-session: another program provides {name}{}. Programs that use \
+                 KWallet under that name will not be served by vaultd.",
                 owner(bus, name).map_or(String::new(), |who| format!(" ({who})")),
             ),
-            Err(err) => eprintln!("vault-session: cannot take the name {name}: {err}"),
+            Err(err) => eprintln!("vault-session: cannot acquire the D-Bus name {name}: {err}"),
         }
     }
     owned
@@ -105,7 +109,7 @@ fn owner(bus: &Connection, name: &str) -> Option<String> {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "an unknown program".into());
-    Some(format!("{exe}, process {pid}"))
+    Some(format!("{exe}, pid {pid}"))
 }
 
 /// Asks to hear when clients leave the bus.
@@ -123,7 +127,7 @@ pub fn watch_departures(bus: &Connection) -> zbus::Result<()> {
 /// client's socket. A bus that cannot say is not guessed around: a PID
 /// could have been reused by the time anyone looks at it.
 pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
-    let refuse = |why: &str| Fault::AccessDenied(format!("cannot tell who is calling: {why}"));
+    let refuse = |why: &str| Fault::AccessDenied(format!("cannot identify the caller: {why}"));
     let reply = bus
         .call_method(
             Some(BUS),
@@ -139,7 +143,7 @@ pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
         .map_err(|err| refuse(&err.to_string()))?;
     let fd = credentials
         .process_fd()
-        .ok_or_else(|| refuse("the message bus is too old to identify processes"))?;
+        .ok_or_else(|| refuse("the message bus does not report a pidfd for its clients"))?;
     fd.as_fd()
         .try_clone_to_owned()
         .map_err(|err| refuse(&err.to_string()))
@@ -151,15 +155,15 @@ pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
 pub fn names_processes(bus: &Connection) -> Result<(), String> {
     let me = bus
         .unique_name()
-        .ok_or("the message bus gave this service no name of its own")?;
+        .ok_or("the message bus assigned no unique name to this connection")?;
     process_of(bus, me.as_str()).map(drop).map_err(|fault| {
         let why = match fault {
             Fault::AccessDenied(why) => why,
-            _ => "cannot tell who is calling".to_owned(),
+            _ => "cannot identify the caller".to_owned(),
         };
         format!(
-            "{why}; it takes dbus 1.15.8 or dbus-broker 34, or later. \
-             Not serving {NAME} on this bus"
+            "{why}. This requires dbus 1.15.8 or dbus-broker 34, or later. \
+             Not providing {NAME} on this bus."
         )
     })
 }
@@ -207,7 +211,7 @@ pub fn read(messages: MessageIterator, bus: Connection, out: Sender<Input>, back
                     let _ = bus.reply_error(
                         &msg.header(),
                         "org.freedesktop.DBus.Error.LimitsExceeded",
-                        &("too many calls are waiting",),
+                        &("too many calls are pending",),
                     );
                     continue;
                 }

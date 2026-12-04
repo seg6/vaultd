@@ -930,8 +930,8 @@ impl Gl {
     ) -> Result<Gl, String> {
         let display = NonNull::new(conn.backend().display_ptr().cast::<c_void>())
             .ok_or("the connection has no display")?;
-        let window =
-            NonNull::new(surface.id().as_ptr().cast::<c_void>()).ok_or("the surface is gone")?;
+        let window = NonNull::new(surface.id().as_ptr().cast::<c_void>())
+            .ok_or("the surface no longer exists")?;
         let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display));
         let window = RawWindowHandle::Wayland(WaylandWindowHandle::new(window));
         let err = |what: &str| {
@@ -942,7 +942,7 @@ impl Gl {
         // SAFETY: the display belongs to `conn`, which the caller keeps for
         // as long as it keeps what is returned here.
         let display = unsafe { Display::new(display, DisplayApiPreference::Egl) }
-            .map_err(err("no EGL display"))?;
+            .map_err(err("cannot get an EGL display"))?;
         let template = ConfigTemplateBuilder::new()
             .with_alpha_size(8)
             .with_depth_size(0)
@@ -952,7 +952,7 @@ impl Gl {
             .build();
         // SAFETY: the window handle in the template is a live surface.
         let config = unsafe { display.find_configs(template) }
-            .map_err(err("no EGL configuration"))?
+            .map_err(err("cannot list EGL configurations"))?
             // The prompt is flat shapes and text: nothing gains from
             // multisampling.
             .min_by_key(|config| config.num_samples())
@@ -970,21 +970,21 @@ impl Gl {
         for attributes in &attempts {
             // SAFETY: the window handle in the attributes is a live surface.
             context = unsafe { display.create_context(&config, attributes) }
-                .map_err(err("no OpenGL context"));
+                .map_err(err("cannot create an OpenGL context"));
             if context.is_ok() {
                 break;
             }
         }
         let context = context?;
 
-        let width = NonZeroU32::new(pixels.0).ok_or("a surface without width")?;
-        let height = NonZeroU32::new(pixels.1).ok_or("a surface without height")?;
+        let width = NonZeroU32::new(pixels.0).ok_or("the surface has no width")?;
+        let height = NonZeroU32::new(pixels.1).ok_or("the surface has no height")?;
         let attributes =
             SurfaceAttributesBuilder::<WindowSurface>::new().build(window, width, height);
         // SAFETY: the window handle is a live surface, which the caller
         // keeps for as long as it keeps what is returned here.
         let surface = unsafe { display.create_window_surface(&config, &attributes) }
-            .map_err(err("no EGL surface"))?;
+            .map_err(err("cannot create an EGL surface"))?;
         let context = context
             .make_current(&surface)
             .map_err(err("cannot use the OpenGL context"))?;
@@ -1037,16 +1037,16 @@ pub struct Overlay {
 /// Sets the overlay up, as far as it goes without showing anything.
 pub fn open(height: f32) -> Result<Overlay, Unavailable> {
     let conn = Connection::connect_to_env().map_err(|_| Unavailable::Absent)?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&conn).map_err(|err| failed("no globals", err))?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)
+        .map_err(|err| failed("cannot list the compositor's globals", err))?;
     let qh = queue.handle();
     let shell = LayerShell::bind(&globals, &qh).map_err(|_| Unavailable::Absent)?;
-    let compositor =
-        CompositorState::bind(&globals, &qh).map_err(|err| failed("no compositor", err))?;
-    let shm = Shm::bind(&globals, &qh).map_err(|err| failed("no shared memory", err))?;
+    let compositor = CompositorState::bind(&globals, &qh)
+        .map_err(|err| failed("cannot bind wl_compositor", err))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|err| failed("cannot bind wl_shm", err))?;
     let event_loop: EventLoop<'static, State> =
-        EventLoop::try_new().map_err(|err| failed("no event loop", err))?;
-    let (wake, woken) = make_ping().map_err(|err| failed("no event loop", err))?;
+        EventLoop::try_new().map_err(|err| failed("cannot set up the event loop", err))?;
+    let (wake, woken) = make_ping().map_err(|err| failed("cannot set up the event loop", err))?;
 
     let size = (WIDTH.round() as u32, height.ceil() as u32);
     let surface = compositor.create_surface(&qh);
@@ -1108,14 +1108,16 @@ pub fn open(height: f32) -> Result<Overlay, Unavailable> {
     while !state.configured {
         queue
             .roundtrip(&mut state)
-            .map_err(|err| failed("the compositor went away", err))?;
+            .map_err(|err| failed("lost the connection to the compositor", err))?;
         if state.closed {
             return Err(Unavailable::Failed(
                 "the compositor closed the surface".into(),
             ));
         }
         if Instant::now() >= deadline {
-            return Err(Unavailable::Failed("the compositor did not answer".into()));
+            return Err(Unavailable::Failed(
+                "the compositor did not respond in time".into(),
+            ));
         }
     }
 
@@ -1131,7 +1133,9 @@ pub fn open(height: f32) -> Result<Overlay, Unavailable> {
         height.is_some_and(|(_, height)| height > 0 && height.unsigned_abs() < tall)
     });
     if short {
-        return Err(Unavailable::Failed("an output is too small for it".into()));
+        return Err(Unavailable::Failed(
+            "an output is too small for the prompt".into(),
+        ));
     }
 
     let gl =
@@ -1140,10 +1144,10 @@ pub fn open(height: f32) -> Result<Overlay, Unavailable> {
     event_loop
         .handle()
         .insert_source(woken, |_, _, state: &mut State| state.dirty = true)
-        .map_err(|err| failed("no event loop", err))?;
+        .map_err(|err| failed("cannot set up the event loop", err))?;
     WaylandSource::new(conn.clone(), queue)
         .insert(event_loop.handle())
-        .map_err(|err| failed("no event loop", err))?;
+        .map_err(|err| failed("cannot set up the event loop", err))?;
 
     Ok(Overlay {
         gl,
@@ -1188,7 +1192,7 @@ impl Overlay {
             }
             self.event_loop
                 .dispatch(wait, &mut self.state)
-                .map_err(|err| format!("the compositor went away: {err}"))?;
+                .map_err(|err| format!("lost the connection to the compositor: {err}"))?;
             if self.state.closed {
                 dialog.cancel();
                 break;

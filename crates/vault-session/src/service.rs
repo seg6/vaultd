@@ -191,14 +191,14 @@ fn args<T>(msg: &Message) -> Result<T, Fault>
 where
     T: for<'d> serde::Deserialize<'d> + Type,
 {
-    msg.body()
-        .deserialize()
-        .map_err(|_| Fault::InvalidArgs("the arguments do not fit this method".into()))
+    msg.body().deserialize().map_err(|_| {
+        Fault::InvalidArgs("the arguments do not match this method's signature".into())
+    })
 }
 
 fn unexpected(reply: Reply) -> Fault {
-    eprintln!("vault-session: unexpected reply from the core: {reply:?}");
-    Fault::Failed("the vault gave an answer that makes no sense here".into())
+    eprintln!("vault-session: unexpected reply from vaultd: {reply:?}");
+    Fault::Failed("unexpected reply from vaultd".into())
 }
 
 fn item_path(item: &ItemRef) -> ObjectPath<'static> {
@@ -276,7 +276,8 @@ impl Service {
     fn show_prompt(&self) {
         let Some(program) = &self.prompt else {
             eprintln!(
-                "vault-session: the core wants a prompt shown and none is installed                  beside this service; `vaultctl consent` answers from a terminal"
+                "vault-session: vaultd needs a prompt shown, but vault-prompt is not installed \
+                 next to vault-session. Run `vaultctl consent` to answer from a terminal."
             );
             return;
         };
@@ -375,7 +376,7 @@ impl Service {
         B: serde::Serialize + DynamicType,
     {
         if let Err(err) = self.bus.emit_signal(to, path, interface, name, body) {
-            eprintln!("vault-session: cannot send {name}: {err}");
+            eprintln!("vault-session: cannot send the {name} signal: {err}");
         }
     }
 
@@ -512,7 +513,7 @@ impl Service {
         let secret = self
             .session(sender, &session)?
             .open(&parameters, value)
-            .ok_or_else(|| Fault::InvalidArgs("the secret does not decrypt".into()))?;
+            .ok_or_else(|| Fault::InvalidArgs("cannot decrypt the secret".into()))?;
         Ok((secret, content_type))
     }
 
@@ -555,7 +556,7 @@ impl Service {
             }
             (Some(PEER), "GetMachineId") => {
                 let id = std::fs::read_to_string("/etc/machine-id")
-                    .map_err(|_| Fault::Failed("this machine has no id".into()))?;
+                    .map_err(|_| Fault::Failed("cannot read /etc/machine-id".into()))?;
                 self.reply(rq.msg, &(id.trim(),));
                 return Ok(());
             }
@@ -737,7 +738,7 @@ impl Service {
                     return Ok(());
                 }
                 Err(Fault::NotSupported(format!(
-                    "aliases are changed with `vaultctl collection alias {name}`"
+                    "not supported over D-Bus. Use `vaultctl collection alias {name}` to change an alias."
                 )))
             }
             _ => Err(Fault::UnknownMethod),
@@ -754,7 +755,7 @@ impl Service {
             sessions::DH_AES => {
                 let bad = || {
                     Fault::InvalidArgs(
-                        "the input is the client's public key, as an array of bytes".into(),
+                        "the input must be the client's public key as an array of bytes".into(),
                     )
                 };
                 let theirs = Vec::<u8>::try_from(input).map_err(|_| bad())?;
@@ -765,7 +766,7 @@ impl Service {
             }
             _ => {
                 return Err(Fault::NotSupported(format!(
-                    "sessions are `{}` or `{}`",
+                    "unsupported algorithm (expected `{}` or `{}`)",
                     sessions::PLAIN,
                     sessions::DH_AES
                 )));
@@ -790,7 +791,7 @@ impl Service {
             "default" => Some(alias),
             _ => {
                 return Err(Fault::NotSupported(
-                    "`default` is the only alias a client can ask for".into(),
+                    "the only alias a client can set is `default`".into(),
                 ));
             }
         };
@@ -962,7 +963,7 @@ impl Service {
         let info = self.collection(named)?;
         match member {
             "Delete" => Err(Fault::NotSupported(
-                "a collection is removed with `vaultctl collection delete`".into(),
+                "not supported over D-Bus. Use `vaultctl collection delete` to delete a collection.".into(),
             )),
             "SearchItems" => {
                 let attrs: Attrs = args(rq.msg)?;
@@ -1147,7 +1148,7 @@ impl Service {
         let own = self.asking.values().filter(|a| a.owner == owner).count();
         if own >= MAX_ASKING {
             return Err(Fault::LimitsExceeded(
-                "too many requests are waiting for an answer".into(),
+                "too many requests are pending".into(),
             ));
         }
         let name = self.fresh(prefix);
@@ -1341,7 +1342,7 @@ impl Service {
         if !named {
             // A program outside a sandbox has the Secret Service itself.
             return Err(Fault::InvalidArgs(
-                "the portal keeps keys for sandboxed programs, which have a name".into(),
+                "the portal only provides keys to sandboxed programs with an app ID".into(),
             ));
         }
         let retrieval = Retrieval {
@@ -1366,7 +1367,7 @@ impl Service {
             });
         match queue {
             Some(waiting) if waiting.len() >= MAX_WAITING_APPS => Err(Fault::LimitsExceeded(
-                "too many programs are waiting for the vault to open".into(),
+                "too many programs are waiting for the store to be unlocked".into(),
             )),
             Some(waiting) => {
                 waiting.push(retrieval);
@@ -1388,7 +1389,7 @@ impl Service {
             Err(err) => {
                 let fault = Fault::from(err);
                 eprintln!(
-                    "vault-session: no key for the sandboxed program {}: {}",
+                    "vault-session: cannot get a key for the sandboxed program {}: {}",
                     retrieval.app,
                     fault.message()
                 );
@@ -1399,7 +1400,7 @@ impl Service {
             Ok(()) => PORTAL_DONE,
             Err(err) => {
                 eprintln!(
-                    "vault-session: cannot hand the key to {}: {err}",
+                    "vault-session: cannot pass the key to {}: {err}",
                     retrieval.app
                 );
                 PORTAL_FAILED

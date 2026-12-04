@@ -32,6 +32,19 @@ const MOST_INPUT: usize = 64 * 1024;
 /// password itself.
 const PATIENCE: Duration = Duration::from_secs(120);
 
+const USAGE: &str = "\
+Usage: git-credential-vaultd [OPTIONS] <get|store|erase>
+
+Git credential helper that keeps passwords in the vaultd store.
+
+Git runs this program. To enable it:
+    git config --global credential.helper vaultd
+
+Options:
+      --socket PATH  Connect to vaultd at PATH
+  -h, --help         Print help
+  -V, --version      Print version";
+
 /// What git said about a remote.
 #[derive(Default)]
 struct Asked {
@@ -57,7 +70,10 @@ impl Asked {
             }
         }
         let asked = if len > MOST_INPUT {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "too much input"))
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "input is larger than 64 KiB",
+            ))
         } else {
             Asked::parse(&text[..len])
         };
@@ -75,15 +91,15 @@ impl Asked {
             let at = line
                 .iter()
                 .position(|byte| *byte == b'=')
-                .ok_or_else(|| bad("a line that is not key=value"))?;
+                .ok_or_else(|| bad("invalid input line (expected key=value)"))?;
             let (key, value) = (&line[..at], &line[at + 1..]);
             if value.contains(&0) {
-                return Err(bad("a value with a NUL in it"));
+                return Err(bad("value contains a NUL byte"));
             }
             // A key with nothing after it is a thing git does not know.
             let words = || match String::from_utf8(value.to_vec()) {
                 Ok(value) => Ok(Some(value).filter(|value| !value.is_empty())),
-                Err(_) => Err(bad("a value that is not text")),
+                Err(_) => Err(bad("value is not valid UTF-8")),
             };
             match key {
                 b"protocol" => asked.protocol = words()?,
@@ -266,29 +282,45 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let mut socket = None;
     let mut action = None;
+    let mut unexpected = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--socket") => socket = args.next().map(PathBuf::from),
-            Some("--version") => {
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            Some("-V" | "--version") => {
                 println!("git-credential-vaultd {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
-            Some(word) if action.is_none() => action = Some(word.to_owned()),
-            _ => action = Some(String::new()),
+            Some(word) if action.is_none() && !word.is_empty() && !word.starts_with('-') => {
+                action = Some(word.to_owned());
+            }
+            _ => {
+                unexpected = Some(arg);
+                break;
+            }
         }
     }
-    let work = match action.as_deref() {
-        Some("get") => get,
-        Some("store") => store,
-        Some("erase") => erase,
+    let work = match (action.as_deref(), unexpected) {
+        (_, Some(arg)) => {
+            eprintln!(
+                "git-credential-vaultd: unexpected argument {arg:?}\n\
+                 Try 'git-credential-vaultd --help'."
+            );
+            return ExitCode::from(2);
+        }
+        (Some("get"), None) => get,
+        (Some("store"), None) => store,
+        (Some("erase"), None) => erase,
         // git may come to know actions this helper does not, and says
         // that one it does not know is to be left alone.
-        Some(word) if !word.is_empty() && !word.starts_with('-') => return ExitCode::SUCCESS,
-        _ => {
+        (Some(_), None) => return ExitCode::SUCCESS,
+        (None, None) => {
             eprintln!(
-                "usage: git-credential-vaultd [--socket PATH] get|store|erase\n\
-                 \n\
-                 Run by git: git config --global credential.helper vaultd"
+                "git-credential-vaultd: expected get, store or erase\n\
+                 Try 'git-credential-vaultd --help'."
             );
             return ExitCode::from(2);
         }

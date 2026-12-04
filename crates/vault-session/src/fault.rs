@@ -44,19 +44,19 @@ impl Fault {
 
     pub fn message(&self) -> String {
         match self {
-            Fault::IsLocked => "the object is locked and has to be unlocked first".into(),
+            Fault::IsLocked => "the object is locked and must be unlocked first".into(),
             Fault::NoSession => "the session does not exist".into(),
             Fault::NoSuchObject => "no such object".into(),
             Fault::UnknownMethod => "no such method".into(),
             Fault::UnknownInterface => "no such interface on this object".into(),
             Fault::UnknownProperty => "no such property".into(),
-            Fault::ReadOnly => "the property cannot be set".into(),
+            Fault::ReadOnly => "the property is read-only".into(),
             Fault::InvalidArgs(msg)
             | Fault::NotSupported(msg)
             | Fault::AccessDenied(msg)
             | Fault::LimitsExceeded(msg)
             | Fault::Failed(msg) => msg.clone(),
-            Fault::Unavailable(msg) => format!("the vault cannot be reached: {msg}"),
+            Fault::Unavailable(msg) => format!("vaultd is not available: {msg}"),
         }
     }
 }

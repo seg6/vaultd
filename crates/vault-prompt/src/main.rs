@@ -34,27 +34,34 @@ use widgets::Face;
 use window::Window;
 
 const USAGE: &str = "\
-Usage: vault-prompt [--window] --fd N
-       vault-prompt [--window] --attach SOCKET
-       vault-prompt [--window] --demo KIND[:CLASS] [LABEL...]
+Usage: vault-prompt [OPTIONS] --fd N
+       vault-prompt [OPTIONS] --attach SOCKET
+       vault-prompt [OPTIONS] --demo KIND[:CLASS] [LABEL...]
 
-Shows one consent prompt for the vaultd core.
+Show one consent prompt for vaultd.
 
-  --fd N       Socket inherited from the core.
-  --attach SOCKET
-               Connect to the core listening there and show the request
-               that is waiting for a prompt, if one is. For a core that
-               cannot reach the display (system mode); the session's front
-               end starts the prompt this way.
-  --window     Show an ordinary window even where the compositor would let
-               the prompt be an overlay that keeps the keyboard. Setting
-               VAULT_PROMPT_WINDOW in the core's environment does the same.
-  --demo SPEC  Show a made-up request without a core. KIND is unlock or
-               access; CLASS is package, system, sandboxed, user-binary,
-               interpreter or opaque. The password is \"demo\".
-  -h, --help
-  -V, --version
+Options:
+      --fd N               Read the request from file descriptor N, a socket
+                           inherited from vaultd
+      --attach SOCKET      Connect to vaultd at SOCKET and show the pending
+                           request, if there is one. Used when vaultd cannot
+                           reach the display itself (system mode)
+      --window             Show a normal window instead of an overlay that
+                           grabs the keyboard. Must come first. Setting
+                           VAULT_PROMPT_WINDOW in vaultd's environment has the
+                           same effect
+      --demo KIND[:CLASS]  Show a sample request without vaultd. KIND is unlock
+                           or access. CLASS is package, system, sandboxed,
+                           user-binary, interpreter or opaque. The password is
+                           \"demo\"
+  -h, --help               Print help
+  -V, --version            Print version
 ";
+
+/// A mistake on the command line: what was wrong, and where the help is.
+fn usage(message: impl std::fmt::Display) -> String {
+    format!("{message}\nTry 'vault-prompt --help'.")
+}
 
 fn main() -> ExitCode {
     // A prompt that connects to the core by itself is closed off only
@@ -74,6 +81,13 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "-h" || arg == "--help")
+    {
+        print!("{USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut args = std::env::args().skip(1).peekable();
     let window = args.next_if(|arg| arg == "--window").is_some()
         || std::env::var_os("VAULT_PROMPT_WINDOW").is_some_and(|value| !value.is_empty());
@@ -83,7 +97,9 @@ fn run() -> Result<ExitCode, String> {
     let mut attached = None;
     let (sock, core) = match args.next().as_deref() {
         Some("--attach") => {
-            let socket = args.next().ok_or("--attach needs the core's socket")?;
+            let socket = args
+                .next()
+                .ok_or_else(|| usage("--attach requires a socket path"))?;
             let sock = attach(Path::new(&socket));
             harden();
             let Some(sock) = sock? else {
@@ -98,10 +114,10 @@ fn run() -> Result<ExitCode, String> {
                 .next()
                 .and_then(|n| n.parse().ok())
                 .filter(|fd| *fd > 2)
-                .ok_or("--fd needs a descriptor number above 2")?;
+                .ok_or_else(|| usage("--fd requires a file descriptor number above 2"))?;
             // SAFETY: F_GETFD only reports whether the descriptor is open.
             if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-                return Err(format!("descriptor {fd} is not open"));
+                return Err(format!("file descriptor {fd} is not open"));
             }
             // SAFETY: the core passed this descriptor for the prompter to
             // own, and nothing else in this process uses it. It came
@@ -112,25 +128,24 @@ fn run() -> Result<ExitCode, String> {
             }
         }
         Some("--demo") => {
-            let spec = args.next().ok_or("--demo needs a kind")?;
-            let request = demo::request(&spec, args.collect())?;
+            let spec = args
+                .next()
+                .ok_or_else(|| usage("--demo requires a prompt kind (unlock or access)"))?;
+            let request = demo::request(&spec, args.collect()).map_err(usage)?;
             let (sock, core) = demo::start(request).map_err(|e| e.to_string())?;
             (sock, Some(core))
-        }
-        Some("-h" | "--help") => {
-            print!("{USAGE}");
-            return Ok(ExitCode::SUCCESS);
         }
         Some("-V" | "--version") => {
             println!("vault-prompt {}", env!("CARGO_PKG_VERSION"));
             return Ok(ExitCode::SUCCESS);
         }
-        _ => return Err(format!("bad arguments\n{USAGE}")),
+        Some(other) => return Err(usage(format!("unexpected argument {other:?}"))),
+        None => return Err(usage("expected --fd, --attach or --demo")),
     };
 
     let request: PromptRequest = match frame::recv(sock.as_fd()) {
         Ok(Some(frame)) => frame::decode(&frame.payload).map_err(|e| e.to_string())?,
-        Ok(None) => return Err("the core closed the socket before sending a request".into()),
+        Ok(None) => return Err("vaultd closed the socket before sending a request".into()),
         Err(err) => return Err(format!("cannot read the request: {err}")),
     };
 
@@ -154,7 +169,7 @@ fn run() -> Result<ExitCode, String> {
         Ok(overlay) => overlay,
         Err(why) => {
             if let Unavailable::Failed(why) = why {
-                eprintln!("vault-prompt: no overlay, showing a window: {why}");
+                eprintln!("vault-prompt: cannot show an overlay, using a window instead: {why}");
             }
             let code = show_window(request, fonts, known.icon, &name, height, sock);
             // The window owned the socket; it is closed by now, which ends
@@ -188,7 +203,7 @@ fn run() -> Result<ExitCode, String> {
     }
     match (shown, ending) {
         (Err(err), _) => {
-            eprintln!("vault-prompt: the prompt went away: {err}");
+            eprintln!("vault-prompt: the prompt closed unexpectedly: {err}");
             Ok(ExitCode::from(EXIT_NO_DISPLAY))
         }
         (Ok(()), _) => Ok(ExitCode::SUCCESS),
@@ -220,11 +235,11 @@ fn without_source(message: &str) -> String {
 
 fn attach(socket: &Path) -> Result<Option<OwnedFd>, String> {
     let (mut client, _) = Client::connect(socket, "vault-prompt")
-        .map_err(|err| format!("cannot reach the core at {}: {err}", socket.display()))?;
+        .map_err(|err| format!("cannot connect to vaultd at {}: {err}", socket.display()))?;
     match client.call(Call::ShowConsent) {
         Ok(_) => Ok(Some(OwnedFd::from(client.into_socket()))),
         Err(ClientError::Server(body)) if body.code == ErrorCode::NotFound => Ok(None),
-        Err(err) => Err(format!("the core does not take this prompt: {err}")),
+        Err(err) => Err(format!("vaultd rejected this prompt: {err}")),
     }
 }
 

@@ -107,7 +107,7 @@ fn logged_out(system: &Connection, user: &str) -> bool {
 
 fn lock_or_say(socket: &Path, when: &str) {
     if !lock(socket) {
-        eprintln!("vault-session: could not lock the store {when}");
+        eprintln!("vault-session: cannot lock the store {when}");
     }
 }
 
@@ -125,7 +125,10 @@ fn watch(system: &Connection, socket: &Path, what: &Watch) -> zbus::Result<()> {
     if what.sleep && held.is_none() {
         // Without the delay the lock below still happens, but may lose
         // the race against the machine going down.
-        eprintln!("vault-session: logind gave no delay lock; locking on suspend is best effort");
+        eprintln!(
+            "vault-session: cannot take a sleep delay lock from logind. The store may not be \
+             locked before suspend."
+        );
     }
     for announcement in announcements {
         let announcement = announcement?;
@@ -168,11 +171,17 @@ pub fn spawn(socket: PathBuf, what: Watch) {
             };
             let outcome = system.and_then(|system| watch(&system, &socket, &what));
             if let Err(err) = outcome {
-                eprintln!("vault-session: not locking on suspend or logout: {err}");
+                eprintln!(
+                    "vault-session: cannot watch logind, the store will not be locked on suspend \
+                     or logout: {err}"
+                );
             }
         });
     if let Err(err) = spawned {
-        eprintln!("vault-session: not locking on suspend or logout: {err}");
+        eprintln!(
+            "vault-session: cannot watch logind, the store will not be locked on suspend \
+                     or logout: {err}"
+        );
     }
 }
 

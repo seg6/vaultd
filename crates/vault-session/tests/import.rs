@@ -617,7 +617,7 @@ fn a_keyring_that_is_locked_or_refuses_is_read_as_far_as_it_goes() {
                 "Refused",
                 "org.freedesktop.Secret.Error.IsLocked: this one is not given out"
             ),
-            ("vault", "all of it", "it was not unlocked"),
+            ("vault", "all items", "the unlock prompt was dismissed"),
         ]
     );
 
@@ -653,7 +653,7 @@ fn there_has_to_be_another_keyring_to_read() {
     };
     assert_eq!(
         why,
-        "no keyring is running: nothing on this bus owns org.freedesktop.secrets"
+        "no keyring is running: no program on this bus provides org.freedesktop.secrets"
     );
 
     // And one on which vaultd's own service does: the store is not read
@@ -678,8 +678,8 @@ fn there_has_to_be_another_keyring_to_read() {
     assert_eq!(
         why,
         format!(
-            "the keyring on this bus is vaultd's own (vault-session (process {})); \
-             there is nothing to bring over from it",
+            "the keyring on this bus is vaultd itself (vault-session (pid {})), \
+             there is nothing to import",
             child.id()
         )
     );

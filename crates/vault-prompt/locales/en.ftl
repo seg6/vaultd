@@ -15,7 +15,7 @@ deny = Deny
 allow = Allow
 unlock = Unlock
 checking = Checking…
-wrong-password = That password is not right.
+wrong-password = Incorrect password.
 # Heading above the choice of how long access lasts.
 how-long = Allow
 
@@ -71,9 +71,9 @@ from-opaque = Not identified
 started-by = started by { $parent }
 asked-through = asked through { $relayer }
 
-caution-sandboxed = This name is what the app’s sandbox says it is. A program outside a sandbox can make one that says the same.
+caution-sandboxed = This name comes from the app’s sandbox and is not verified. A program outside a sandbox can create one with the same name.
 caution-user-binary = This program was not installed by the system, and anything running as you can replace it. Access ends if the file changes.
-caution-interpreter = A script runner’s name says nothing about the script behind it. Access is limited to this one running process.
+caution-interpreter = This name identifies the script runner, not the script it is running. Access is limited to this one running process.
 caution-opaque = This process could not be identified. Access can only be given for this one request.
 
 # How long access lasts: in full, for screen readers, and short, for buttons.

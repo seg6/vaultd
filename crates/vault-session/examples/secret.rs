@@ -132,13 +132,13 @@ fn lookup(attrs: &[String]) -> Result<ExitCode, Failure> {
             )?;
             let (_, path): (Vec<OwnedObjectPath>, OwnedObjectPath) = reply.body().deserialize()?;
             if path.as_str() != "/" && !prompt(&session.bus, &path)? {
-                eprintln!("secret: the request was turned down");
+                eprintln!("secret: the request was dismissed");
                 return Ok(ExitCode::from(2));
             }
             item.clone()
         }
         (None, None) => {
-            eprintln!("secret: nothing matches");
+            eprintln!("secret: no item matches");
             return Ok(ExitCode::from(3));
         }
     };
@@ -153,7 +153,7 @@ fn lookup(attrs: &[String]) -> Result<ExitCode, Failure> {
     let secret = session
         .key
         .open(&iv, &sealed)
-        .ok_or("the secret does not decrypt")?;
+        .ok_or("cannot decrypt the secret")?;
     std::io::stdout().write_all(&secret)?;
     Ok(ExitCode::SUCCESS)
 }

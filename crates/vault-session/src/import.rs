@@ -61,7 +61,7 @@ impl Provider {
             .and_then(|path| path.rsplit('/').next())
             .unwrap_or("a keyring");
         match self.pid {
-            Some(pid) => format!("{program} (process {pid})"),
+            Some(pid) => format!("{program} (pid {pid})"),
             None => program.to_owned(),
         }
     }
@@ -195,8 +195,9 @@ pub fn provider(bus: &Connection) -> Result<Provider, String> {
                 "StartServiceByName",
                 &(NAME, 0u32),
             );
-            owner(bus)
-                .ok_or_else(|| format!("no keyring is running: nothing on this bus owns {NAME}"))?
+            owner(bus).ok_or_else(|| {
+                format!("no keyring is running: no program on this bus provides {NAME}")
+            })?
         }
     };
     Ok(described(bus, &owner))
@@ -253,7 +254,7 @@ impl<'a> Reader<'a> {
             open(DH, Value::from(pair.public().to_vec())).and_then(|(theirs, session)| {
                 let theirs = Vec::<u8>::try_from(theirs).map_err(zbus::Error::from)?;
                 let key = pair.agree(&theirs).ok_or_else(|| {
-                    zbus::Error::Failure("the keyring sent a key that cannot be used".into())
+                    zbus::Error::Failure("the keyring sent an invalid public key".into())
                 })?;
                 Ok((session, key))
             });
@@ -270,7 +271,7 @@ impl<'a> Reader<'a> {
                     key: None,
                 }),
                 Err(_) => Err(format!(
-                    "the keyring opened no session: {}",
+                    "cannot open a session with the keyring: {}",
                     explain(&first)
                 )),
             },
@@ -288,7 +289,7 @@ impl<'a> Reader<'a> {
             .body()
             .deserialize()
             .map_err(|err| format!("{name}: {err}"))?;
-        T::try_from(value).map_err(|_| format!("{name} is not of the type it should be"))
+        T::try_from(value).map_err(|_| format!("{name} has the wrong type"))
     }
 
     fn properties(
@@ -329,12 +330,12 @@ impl<'a> Reader<'a> {
             .map_err(|err| explain(&err))?;
         let signal = completed
             .next()
-            .ok_or("the message bus went away")?
+            .ok_or("the message bus connection closed")?
             .map_err(|err| err.to_string())?;
         let (dismissed, _): (bool, OwnedValue) =
             signal.body().deserialize().map_err(|err| err.to_string())?;
         if dismissed {
-            return Err("it was not unlocked".into());
+            return Err("the unlock prompt was dismissed".into());
         }
         Ok(())
     }
@@ -346,12 +347,12 @@ impl<'a> Reader<'a> {
         let ((_, parameters, value, content_type),): (Wire,) = reply
             .body()
             .deserialize()
-            .map_err(|err| format!("the keyring's answer makes no sense: {err}"))?;
+            .map_err(|err| format!("cannot parse the keyring's reply: {err}"))?;
         let secret = match &self.key {
             Some(key) => {
                 let plain = key
                     .open(&parameters, &value)
-                    .ok_or("the secret did not decrypt")?;
+                    .ok_or("cannot decrypt the secret")?;
                 Secret::new(plain.to_vec())
             }
             None => Secret::new(value),
@@ -374,7 +375,7 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| {
                 (
                     Some(label.clone()),
-                    "its attributes could not be read".to_owned(),
+                    "cannot read the item's attributes".to_owned(),
                 )
             })?;
         let (secret, content_type) = self
@@ -459,14 +460,14 @@ pub fn read(bus: &Connection, progress: &mut dyn FnMut(Progress<'_>)) -> Result<
     let provider = provider(bus)?;
     if provider.ours() {
         return Err(format!(
-            "the keyring on this bus is vaultd's own ({}); there is nothing to bring over from it",
+            "the keyring on this bus is vaultd itself ({}), there is nothing to import",
             provider.name()
         ));
     }
     let reader = Reader::open(bus)?;
     let paths: Vec<OwnedObjectPath> = reader
         .property(ROOT, SERVICE, "Collections")
-        .map_err(|why| format!("the keyring does not list its collections: {why}"))?;
+        .map_err(|why| format!("cannot list the keyring's collections: {why}"))?;
     let default = reader
         .call(ROOT, SERVICE, "ReadAlias", &("default",))
         .ok()
@@ -483,7 +484,7 @@ pub fn read(bus: &Connection, progress: &mut dyn FnMut(Progress<'_>)) -> Result<
         match reader.collection(path.as_str(), is_default, &mut unread, progress) {
             Ok(collection) => collections.push(collection),
             Err(why) => unread.push(Unread {
-                what: "all of it".into(),
+                what: "all items".into(),
                 collection: last(path.as_str()).to_owned(),
                 why,
             }),

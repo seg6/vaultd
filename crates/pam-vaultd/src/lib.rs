@@ -563,9 +563,9 @@ fn unlock(
         pamh,
         options,
         if done {
-            "the store is open"
+            "store unlocked"
         } else {
-            "the store was not opened; it will ask on first use"
+            "could not unlock the store, vaultd will prompt on first use"
         },
     );
 }
@@ -590,7 +590,11 @@ pub unsafe extern "C" fn pam_sm_authenticate(
         let options = unsafe { Options::parse(argc, argv) };
         let (Some(user), Some(password)) = (user(pamh), password_item(pamh, PAM_AUTHTOK)) else {
             // No password was typed: autologin, a fingerprint, a key.
-            log(pamh, &options, "no password to open the store with");
+            log(
+                pamh,
+                &options,
+                "no password available, not unlocking the store",
+            );
             return;
         };
         let socket = socket(pamh, &options, &user);
@@ -648,7 +652,11 @@ pub unsafe extern "C" fn pam_sm_open_session(
             std::thread::sleep(Duration::from_millis(20));
         }
         if !socket.exists() {
-            log(pamh, &options, "the core's socket is not there");
+            log(
+                pamh,
+                &options,
+                &format!("vaultd socket {} does not exist", socket.display()),
+            );
             return;
         }
         unlock(pamh, &options, &user, &socket, &password, deadline);
@@ -693,7 +701,7 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             log(
                 pamh,
                 &options,
-                "not both passwords; the store keeps its own",
+                "old or new password not available, the store password is unchanged",
             );
             return;
         };
@@ -702,7 +710,11 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             return;
         };
         if !socket.exists() {
-            log(pamh, &options, "the core's socket is not there");
+            log(
+                pamh,
+                &options,
+                &format!("vaultd socket {} does not exist", socket.display()),
+            );
             return;
         }
         let input = lines(&[&old, &new]);
@@ -711,9 +723,9 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             pamh,
             &options,
             if done {
-                "the store's password follows the new one"
+                "store password changed to the new login password"
             } else {
-                "the store keeps its old password; `vaultctl passwd` changes it"
+                "could not change the store password. Run `vaultctl passwd` to change it."
             },
         );
     })
