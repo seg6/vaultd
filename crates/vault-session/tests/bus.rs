@@ -225,6 +225,10 @@ impl Rig {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                relayers: vec![
+                    std::env::current_exe().unwrap(),
+                    env!("CARGO_BIN_EXE_vault-session").into(),
+                ],
                 audit_keep: None,
                 consent: Settings {
                     prompter: Prompter::Custom(Arc::new(stub.clone())),

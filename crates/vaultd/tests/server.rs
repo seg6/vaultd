@@ -35,6 +35,7 @@ impl Daemon {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                relayers: vec![std::env::current_exe().unwrap()],
                 audit_keep: None,
                 consent: Settings::default(),
             },
@@ -903,6 +904,7 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
         Config {
             kdf: Some(KdfParams::TESTING),
             journal: false,
+            relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: Some(Duration::ZERO),
             consent: Settings::default(),
         },

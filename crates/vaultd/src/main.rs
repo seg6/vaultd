@@ -24,6 +24,9 @@ usage: vaultd [options]
                            vault-prompt installed next to vaultd)
   --no-prompter            never open a prompt; requests for consent wait to
                            be answered with `vaultctl consent`
+  --front-end PROGRAM      take the requests of other programs from this
+                           program only (default: the vault-session
+                           installed next to vaultd)
   --audit-keep-days N      remove audit records older than N days; 0 keeps
                            them for ever (default: 365)
   --require-secure-exec    exit unless started in secure-execution mode
@@ -36,6 +39,8 @@ struct Options {
     data_dir: Option<PathBuf>,
     /// `None` looks for the prompter next to this program.
     prompter: Option<Prompter>,
+    /// `None` looks for the front end next to this program.
+    front_end: Option<PathBuf>,
     audit_keep_days: u64,
     require_secure_exec: bool,
 }
@@ -45,6 +50,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         socket: vaultd_proto::default_socket_path(),
         data_dir: None,
         prompter: None,
+        front_end: None,
         audit_keep_days: 365,
         require_secure_exec: false,
     };
@@ -62,6 +68,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 options.prompter = Some(Prompter::Program(value("--prompter")?));
             }
             Some("--no-prompter") => options.prompter = Some(Prompter::None),
+            Some("--front-end") => options.front_end = Some(value("--front-end")?),
             Some("--audit-keep-days") => {
                 let days = value("--audit-keep-days")?;
                 options.audit_keep_days = days
@@ -151,11 +158,15 @@ fn home_dir() -> io::Result<PathBuf> {
 /// A prompter found any other way, such as through `PATH`, could be one
 /// somebody else put there.
 fn installed_prompter() -> Prompter {
+    installed("vault-prompt").map_or(Prompter::None, Prompter::Program)
+}
+
+/// A program installed next to this one.
+fn installed(name: &str) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .map(|exe| exe.with_file_name("vault-prompt"))
+        .map(|exe| exe.with_file_name(name))
         .filter(|program| program.is_file())
-        .map_or(Prompter::None, Prompter::Program)
 }
 
 /// The socket systemd passed in, if this process was socket-activated.
@@ -247,6 +258,11 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 prompter,
                 ..Settings::default()
             },
+            relayers: options
+                .front_end
+                .or_else(|| installed("vault-session"))
+                .into_iter()
+                .collect(),
         },
     )
     .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;

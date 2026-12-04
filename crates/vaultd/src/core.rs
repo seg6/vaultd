@@ -2,13 +2,13 @@
 
 use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Access, AccessReply, Action, AddGrant, AuditRecord, ById, Call, Channel, CreateItem,
+    Access, AccessReply, Action, AddGrant, AuditRecord, ById, Call, Channel, Class, CreateItem,
     Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime,
     MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply,
     RequestAccess, Secret, SecretReply, StatusReply, StoreState, SubjectMatch, UpdateItem,
@@ -44,6 +44,10 @@ pub struct Config {
     pub audit_keep: Option<Duration>,
     /// How the user is asked for consent.
     pub consent: Settings,
+    /// The programs that may pass on requests of others: the session front
+    /// end, by the path of its executable. Whoever relays says which
+    /// process a request is from, and is believed.
+    pub relayers: Vec<PathBuf>,
 }
 
 /// Per-connection state.
@@ -109,6 +113,7 @@ pub(crate) struct Inner {
     /// Signalled when the queue of consent requests changes.
     pub(crate) wake: Condvar,
     pub(crate) consent: Settings,
+    relayers: Vec<PathBuf>,
 }
 
 pub(crate) struct State {
@@ -249,6 +254,7 @@ impl Core {
             inspector: Inspector::default(),
             wake: Condvar::new(),
             consent: config.consent,
+            relayers: config.relayers,
         });
         consent::spawn(Arc::clone(&inner))?;
         Ok(Core { inner })
@@ -298,9 +304,35 @@ impl Inner {
         *self.kdf.get_or_init(|| crypto::calibrate(KDF_TARGET_MS))
     }
 
+    /// Whether `subject` is a front end this core takes relayed requests
+    /// from. It has to be the program at one of the configured paths, and
+    /// it has to be known to be: a process whose executable cannot be
+    /// established, or that lives in a file system of its own making, is
+    /// not, whatever its path says.
+    fn may_relay(&self, subject: &Subject) -> bool {
+        matches!(
+            subject.class,
+            Class::Package | Class::System | Class::UserBinary
+        ) && self
+            .relayers
+            .iter()
+            .any(|relayer| relayer == Path::new(&subject.exe))
+    }
+
     fn dispatch(&self, session: &mut Session, caller: &Caller<'_>, call: Call) -> Result<Reply> {
         if !session.hello && !matches!(call, Call::Hello(_)) {
             return Err(Error::invalid("the first request must be Hello"));
+        }
+        // Asked again with every request: the front end may have become
+        // another program since it said hello.
+        let relays = session.channel == Channel::Relayed
+            || matches!(&call, Call::Hello(hello) if hello.channel == Channel::Relayed);
+        if relays && !self.may_relay(caller.relayer.unwrap_or(caller.subject)) {
+            return Err(Error::Denied(
+                "only the session front end installed with this core may pass on \
+                 the requests of other programs"
+                    .into(),
+            ));
         }
         match call {
             Call::Hello(hello) => {

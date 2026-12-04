@@ -54,6 +54,7 @@ fn the_core_that_gets_killed() {
         Config {
             kdf: Some(KdfParams::TESTING),
             journal: false,
+            relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: None,
             consent: Settings::default(),
         },

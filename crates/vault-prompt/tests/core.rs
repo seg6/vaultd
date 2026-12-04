@@ -39,6 +39,7 @@ fn without_a_display_the_prompter_bows_out_and_a_terminal_answers() {
         Config {
             kdf: Some(KdfParams::TESTING),
             journal: false,
+            relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: None,
             consent: Settings {
                 prompter: Prompter::Program(PathBuf::from(env!("CARGO_BIN_EXE_vault-prompt"))),
