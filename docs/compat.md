@@ -382,9 +382,8 @@ written.
 of a focused terminal, has the keyboard without a click, takes the
 password as typed, and Escape dismisses it. GNOME's compositor draws no
 title bars, and the toolkit's stand-in for one was a grey strip with
-three boxes: the prompt now asks the compositor whether it frames
-windows and, where it does not, is a window without a frame that rounds
-its own corners. One case does not get the keyboard: a prompt that opens
+three boxes: the prompt is now a window without a frame on every
+desktop, with its own edge and round corners. One case does not get the keyboard: a prompt that opens
 while the overview is showing, as it is right after logging in, stays
 without it when the overview is left, until it is clicked.
 
