@@ -1,10 +1,15 @@
 # vaultd
 
 A secret store for the Linux desktop. It replaces GNOME Keyring, oo7 or
-KWallet as the keyring your programs already use, and adds per-program
-access control. vaultd identifies the program behind every request, asks
-you the first time a program wants a secret it did not store, and logs
-every secret it hands out.
+KWallet as the keyring your programs already use.
+
+- It signs with your SSH keys and gives the keys to no program.
+- It logs every secret it hands out, and to which program.
+- It asks you before a program reads a secret it did not store.
+
+The last point slows malware down. Malware written with vaultd in mind
+can get around it. [Security model](#security-model) says what holds and
+what does not.
 
 ```sh
 vaultctl init                        # create the store
@@ -18,13 +23,15 @@ vaultctl audit tail                  # which program read what, and why it was a
   Secret Service API and the secret portal. Browsers, git, `gh`, mail
   clients and Flatpak apps use it unmodified. It can also answer programs
   that talk to KWallet directly.
-- **Per-program permissions.** A program reads what it stored without
-  being asked. For anything else you get a prompt that names the program,
-  and you choose how long the permission lasts.
-- **Audit log.** Every decision is recorded. A record that was changed or
-  removed from the middle shows up in `vaultctl audit verify`.
 - **SSH agent.** The core holds Ed25519 keys and signs with them. No
   program is ever given the key.
+- **Audit log.** Every decision is recorded. A record that was changed or
+  removed from the middle shows up in `vaultctl audit verify`.
+- **Per-program permissions.** A program reads what it stored without
+  being asked. For anything else you get a prompt that names the program,
+  and you choose how long the permission lasts. This stops programs that
+  ask the keyring for everything. A program that sets out to borrow
+  another program's permission can do so.
 - **git credential helper**, and `vaultctl run` to start a command with
   secrets in its environment.
 - **Unlock at login** through a PAM module. The store locks before sleep
@@ -32,7 +39,9 @@ vaultctl audit tail                  # which program read what, and why it was a
 - **Backups**, a consistency check and a plain-text export.
 - **Import** from any keyring that speaks the Secret Service.
 - **System mode.** Root can run the core for your store as a separate
-  system user, out of reach of your own programs.
+  system user. Your own programs can then no longer copy the store, stop
+  the core, or erase the log. This is the setup with the strongest
+  guarantees.
 
 ## Status
 
