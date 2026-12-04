@@ -11,8 +11,11 @@ description = "Command-line client for the vaultd secret store"
 clap.workspace = true
 libc.workspace = true
 rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 vaultd-proto = { path = "../vaultd-proto" }
 
 [dev-dependencies]
+rusqlite.workspace = true
 vaultd = { path = "../vaultd" }

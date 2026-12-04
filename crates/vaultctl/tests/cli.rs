@@ -52,6 +52,16 @@ impl Daemon {
 
     /// Runs vaultctl with `stdin` on its standard input.
     fn run(&self, args: &[&str], stdin: &str) -> Ran {
+        let (ok, stdout, stderr) = self.run_bytes(args, stdin.as_bytes());
+        Ran {
+            ok,
+            stdout: String::from_utf8(stdout).unwrap(),
+            stderr,
+        }
+    }
+
+    /// The same for input and output that need not be text.
+    fn run_bytes(&self, args: &[&str], stdin: &[u8]) -> (bool, Vec<u8>, String) {
         let mut child = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
             .arg("--socket")
             .arg(&self.socket)
@@ -61,22 +71,13 @@ impl Daemon {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
         let Output {
             status,
             stdout,
             stderr,
         } = child.wait_with_output().unwrap();
-        Ran {
-            ok: status.success(),
-            stdout: String::from_utf8(stdout).unwrap(),
-            stderr: String::from_utf8(stderr).unwrap(),
-        }
+        (status.success(), stdout, String::from_utf8(stderr).unwrap())
     }
 
     /// Runs a command that must succeed, with the password lines on
@@ -91,7 +92,11 @@ impl Daemon {
 
     /// A store with password "pw"; returns its recovery code.
     fn init(&self) -> String {
-        let out = self.with_password(&["init"], "pw\n");
+        self.init_as("pw")
+    }
+
+    fn init_as(&self, password: &str) -> String {
+        let out = self.with_password(&["init"], &format!("{password}\n"));
         let code = out
             .lines()
             .find_map(|line| line.strip_prefix("Recovery code: "))
@@ -416,5 +421,146 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
     assert!(
         log.contains("answered from a terminal by vaultctl"),
         "{log}"
+    );
+}
+
+#[test]
+fn a_store_is_checked_backed_up_and_restored() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = Daemon::start("backup");
+    source.init();
+    let mail = source.add("Mail", &["service=mail", "user=ada"], "hunter2\n");
+    let (ok, key, stderr) = source.run_bytes(
+        &["item", "add", "--label", "Key", "-a", "kind=key"],
+        &[0, 159, 146, 150, 255],
+    );
+    assert!(ok, "{stderr}");
+    let key = String::from_utf8(key).unwrap().trim().to_owned();
+
+    let checked = source.with_password(&["check"], "pw\n");
+    assert!(
+        checked.contains("store format 1: 1 collection, 2 items"),
+        "{checked}"
+    );
+    assert!(checked.contains("everything reads back"), "{checked}");
+
+    // The backup: encrypted under the store password, readable by its
+    // owner only, and nothing else left lying around.
+    let dir = source.dir.join("out");
+    std::fs::create_dir(&dir).unwrap();
+    let backup = dir.join("backup.vaultd");
+    let path = |file: &std::path::Path| file.to_str().unwrap().to_owned();
+    let wrote = source.with_password(&["export", &path(&backup)], "pw\n");
+    assert!(
+        wrote.starts_with("Wrote 1 collection, 2 items and 0 standing permissions to "),
+        "{wrote}"
+    );
+    let bytes = std::fs::read(&backup).unwrap();
+    assert!(bytes.starts_with(b"VAULTD-BACKUP\n"));
+    assert!(!bytes.windows(7).any(|window| window == b"hunter2"));
+    let mode =
+        |file: &std::path::Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&backup), 0o600);
+    let own = dir.join("own.vaultd");
+    source.with_password(&["export", "--passphrase", &path(&own)], "pw\nphrase\n");
+
+    // Everything in the clear, as a file and on standard output.
+    let plain = dir.join("everything.json");
+    let wrote = source.with_password(&["export", "--plain", &path(&plain)], "pw\n");
+    assert!(wrote.contains("in the clear"), "{wrote}");
+    assert_eq!(mode(&plain), 0o600);
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["format"], "vaultd-export");
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["policy"], serde_json::Value::Null);
+    let collection = &json["collections"][0];
+    assert_eq!(collection["label"], "Default");
+    assert_eq!(collection["aliases"][0], "default");
+    let items = collection["items"].as_array().unwrap();
+    let item = |id: &str| items.iter().find(|item| item["id"] == id).unwrap();
+    assert_eq!(item(&mail)["secret"], "hunter2");
+    assert_eq!(item(&mail)["label"], "Mail");
+    assert_eq!(item(&mail)["attributes"]["user"], "ada");
+    assert_eq!(item(&key)["secret_base64"], "AJ+Slv8=");
+    assert!(item(&key).get("secret").is_none());
+    assert!(item(&mail).get("secret_base64").is_none());
+    let printed = source.with_password(&["export", "--plain", "-"], "pw\n");
+    let printed: serde_json::Value = serde_json::from_str(&printed).unwrap();
+    assert_eq!(printed["collections"], json["collections"]);
+
+    let refused = source.run(&["--password-fd", "0", "export", "-"], "pw\n");
+    assert!(!refused.ok && refused.stdout.is_empty());
+    assert!(refused.stderr.contains("--plain"), "{}", refused.stderr);
+    let refused = source.run(&["--password-fd", "0", "export", &path(&plain)], "nope\n");
+    assert!(!refused.ok);
+    assert_eq!(std::fs::read_to_string(&plain).unwrap(), text);
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".part"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // Into a new store with another password. The backup does not open
+    // with that, so its own passphrase is asked for.
+    let target = Daemon::start("restore");
+    target.init_as("other");
+    let done = target.with_password(&["import", &path(&backup)], "other\npw\n");
+    assert!(
+        done.contains("Added 1 collection, 2 items and 0 standing permissions."),
+        "{done}"
+    );
+    assert!(done.contains("Removed 1 collection"), "{done}");
+    assert_eq!(
+        target.with_password(&["item", "get", &mail], "other\n"),
+        "hunter2"
+    );
+    let listed = target.with_password(&["item", "list"], "other\n");
+    assert!(
+        listed.contains("Mail") && listed.contains("Key"),
+        "{listed}"
+    );
+    let again = target.with_password(&["import", "--passphrase", &path(&own)], "other\nphrase\n");
+    assert!(again.contains("Nothing to add"), "{again}");
+
+    let wrong = target.run(
+        &["--password-fd", "0", "import", &path(&backup)],
+        "other\nnot it\n",
+    );
+    assert!(!wrong.ok);
+    assert!(
+        wrong.stderr.contains("passphrase is wrong"),
+        "{}",
+        wrong.stderr
+    );
+    let missing = target.run(&["--password-fd", "0", "import", "/nonexistent"], "other\n");
+    assert!(missing.stderr.contains("cannot read /nonexistent"));
+    let other = target.run(&["--password-fd", "0", "import", &path(&plain)], "other\n");
+    assert!(
+        other.stderr.contains("not a vaultd backup"),
+        "{}",
+        other.stderr
+    );
+
+    // What is wrong is said, and the exit status says so too.
+    let db = rusqlite::Connection::open(target.dir.join("data/store.db")).unwrap();
+    db.execute(
+        "UPDATE items SET secret_ct = zeroblob(length(secret_ct))",
+        [],
+    )
+    .unwrap();
+    let checked = target.run(&["--password-fd", "0", "check"], "other\n");
+    assert!(!checked.ok);
+    assert!(
+        checked.stdout.contains("its secret does not decrypt"),
+        "{}",
+        checked.stdout
+    );
+    assert!(
+        checked.stderr.contains("2 problems found"),
+        "{}",
+        checked.stderr
     );
 }

@@ -1,5 +1,6 @@
 //! Command-line client for the vaultd secret store.
 
+mod backup;
 mod output;
 mod session;
 
@@ -81,6 +82,32 @@ enum Command {
     /// Read the decision log
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Read everything back and say what does not hold up
+    Check,
+    /// Write an encrypted backup, or everything in the clear with --plain
+    Export {
+        /// Where to write. With --plain, `-` is standard output
+        file: PathBuf,
+        /// Write readable JSON with every secret in the clear, for leaving
+        /// vaultd or looking at what the store holds
+        #[arg(long)]
+        plain: bool,
+        /// Encrypt the backup under a passphrase of its own instead of the
+        /// store password
+        #[arg(long, conflicts_with = "plain")]
+        passphrase: bool,
+    },
+    /// Add what a backup holds and the store does not
+    Import {
+        file: PathBuf,
+        /// Ask for the passphrase of the backup without trying the store
+        /// password first
+        #[arg(long)]
+        passphrase: bool,
+        /// Leave out the standing permissions, so every program asks again
+        #[arg(long)]
+        no_permissions: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -411,6 +438,17 @@ fn run(cli: Cli) -> Result<()> {
             }
             other => return Err(unexpected(&other).into()),
         },
+        Command::Check => backup::check(&mut session)?,
+        Command::Export {
+            file,
+            plain,
+            passphrase,
+        } => backup::export(&mut session, &file, plain, passphrase)?,
+        Command::Import {
+            file,
+            passphrase,
+            no_permissions,
+        } => backup::import(&mut session, &file, passphrase, !no_permissions)?,
     }
     Ok(())
 }

@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
+use std::os::fd::{BorrowedFd, FromRawFd};
 use std::path::Path;
 
 use vaultd_proto::{
@@ -41,6 +41,9 @@ pub struct Session {
     password_fd: Option<i32>,
     /// Whether the password was already presented on this connection.
     elevated: bool,
+    /// The password that was presented, for the commands that need it
+    /// twice: a backup is encrypted under it unless told otherwise.
+    presented: Option<Secret>,
 }
 
 fn copy(secret: &Secret) -> Secret {
@@ -76,6 +79,7 @@ impl Session {
             hello,
             password_fd,
             elevated: false,
+            presented: None,
         })
     }
 
@@ -151,14 +155,44 @@ impl Session {
         match self.client.call(Call::Authenticate(Authenticate {
             password: copy(&password),
         })) {
-            Ok(_) => {
-                self.elevated = true;
-                Ok(())
-            }
+            Ok(_) => self.elevated = true,
             Err(ClientError::Server(body)) if body.code == ErrorCode::Locked => {
-                self.unlock(Credential::Password(password))
+                self.unlock(Credential::Password(copy(&password)))?;
             }
-            Err(err) => Err(err.into()),
+            Err(err) => return Err(err.into()),
+        }
+        self.presented = Some(password);
+        Ok(())
+    }
+
+    /// The store password, asking for it if it was not presented yet.
+    pub fn store_password(&mut self) -> Result<Secret> {
+        self.elevate()?;
+        match &self.presented {
+            Some(password) => Ok(copy(password)),
+            None => self.password("Password"),
+        }
+    }
+
+    /// A call that takes a file and needs the password presented a moment
+    /// ago, which [`Session::elevate`] did. A moment may have passed while
+    /// the user typed something else, so the password is presented again
+    /// when the core asks for it.
+    pub fn call_with_file(
+        &mut self,
+        make: impl Fn() -> Call,
+        file: BorrowedFd<'_>,
+    ) -> std::result::Result<Reply, ClientError> {
+        match self.client.call_with_fd(make(), Some(file)) {
+            Err(ClientError::Server(body))
+                if body.code == ErrorCode::NeedsConsent && self.presented.is_some() =>
+            {
+                let password = self.presented.as_ref().map(copy).expect("checked above");
+                self.client
+                    .call(Call::Authenticate(Authenticate { password }))?;
+                self.client.call_with_fd(make(), Some(file))
+            }
+            other => other,
         }
     }
 
