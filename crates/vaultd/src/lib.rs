@@ -1,6 +1,7 @@
 //! The vaultd core.
 
 pub mod audit;
+pub mod core;
 pub mod crypto;
 pub mod db;
 pub mod error;
