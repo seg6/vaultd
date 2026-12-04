@@ -1,0 +1,17 @@
+[package]
+name = "pam-asker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Test fixture: a PAM module that asks for passwords and checks nothing"
+publish = false
+
+[lib]
+name = "pam_asker"
+# The rlib is what makes cargo build this for the tests that load it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc.workspace = true

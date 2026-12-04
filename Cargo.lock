@@ -2487,6 +2487,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pam-asker"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "pam-vaultd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pam-asker",
+ "vaultd",
+ "vaultd-proto",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

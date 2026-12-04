@@ -5,6 +5,18 @@ members = [
     "crates/vaultctl",
     "crates/vault-prompt",
     "crates/vault-session",
+    "crates/pam-vaultd",
+    "crates/pam-vaultd/fixtures/asker",
+]
+# Everything but the fixture: a module that takes any password must not end
+# up next to the ones a release build makes. The tests that need it build it.
+default-members = [
+    "crates/vaultd-proto",
+    "crates/vaultd",
+    "crates/vaultctl",
+    "crates/vault-prompt",
+    "crates/vault-session",
+    "crates/pam-vaultd",
 ]
 resolver = "3"
 

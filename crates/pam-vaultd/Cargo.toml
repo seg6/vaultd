@@ -1,0 +1,22 @@
+[package]
+name = "pam-vaultd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PAM module that unlocks the vaultd secret store with the login password"
+
+[lib]
+name = "pam_vaultd"
+# The module is the cdylib. The rlib is there so `cargo test` builds the
+# library at all: the tests load the module the way PAM does.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+pam-asker = { path = "fixtures/asker" }
+vaultd = { path = "../vaultd" }
+vaultd-proto = { path = "../vaultd-proto" }
