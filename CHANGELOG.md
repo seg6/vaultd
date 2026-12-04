@@ -1,0 +1,22 @@
+# Changelog
+
+What changed for someone who uses vaultd, newest first. The format on disk
+and what is promised about it are in the README under "What stays the same".
+
+## Unreleased
+
+Nothing has been released yet. What will be the first release has:
+
+- The core, `vaultd`: the store, who may read what, consent with the store
+  password, standing permissions, policy and an audit log in which a
+  record that was changed or taken out of the middle shows.
+- `vault-session`: the freedesktop.org Secret Service and the portal for
+  the keys of sandboxed programs, so existing programs use the store
+  unmodified.
+- `vault-prompt`: the consent prompt.
+- `vaultctl`: the command line, with backups (`export`, `import`), a check
+  of the store (`check`), bringing over what another keyring holds
+  (`import --from-secret-service`) and a look over the install (`doctor`).
+- `pam_vaultd.so`: opening the store with the password someone logs in
+  with.
+- Store format 1 and backup format 1.

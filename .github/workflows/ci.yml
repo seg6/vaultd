@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    # The runner's own userland is too old: the tests want a message bus
+    # that says which process a caller is (dbus 1.15.8).
+    container: debian:trixie
+    steps:
+      - name: Install what the build and the tests use
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git gcc libc6-dev libpam0g-dev \
+            dbus-daemon libsecret-tools python3-keyring
+      - uses: actions/checkout@v4
+      # The tests tell programs apart by who owns their files, and expect
+      # not to be root.
+      - name: Become an ordinary user
+        run: |
+          useradd --create-home ci
+          chown -R ci: .
+      - name: Install Rust
+        run: |
+          runuser -u ci -- sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --component rustfmt,clippy'
+      - name: Format
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo fmt --all --check'
+      - name: Lint
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo clippy --workspace --all-targets --locked -- -D warnings'
+      - name: Test
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo test --workspace --locked'
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
