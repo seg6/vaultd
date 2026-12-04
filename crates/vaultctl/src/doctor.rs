@@ -380,8 +380,8 @@ fn core(report: &mut Report, socket: &Path) -> bool {
                 ways.join(", ")
             ),
             &format!(
-                "the system's core runs as the user vaultd; systemctl status \
-                 vaultd@{}.service says what this one is",
+                "the system's core runs as the user vaultd-{0}; systemctl status \
+                 vaultd@{0}.service says what this one is",
                 uid()
             ),
         ),
@@ -406,8 +406,8 @@ fn files(report: &mut Report) {
                 "the store's files in {} can be read by you",
                 store.display()
             ),
-            "the directory belongs to the user vaultd with mode 0700; \
-             vaultd-system on sets it up (as root)",
+            "the directory belongs to the user the core runs as, with mode \
+             0700; vaultd-system on sets it up (as root)",
         ),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => report.ok(format!(
             "the store's files are out of your programs' reach ({})",

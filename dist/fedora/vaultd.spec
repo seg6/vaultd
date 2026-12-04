@@ -19,9 +19,9 @@ BuildRequires:  pam-devel
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 Requires:       dbus
-Requires(pre):  shadow-utils
 # For vaultd-system.
 Requires:       procps-ng
+Requires:       shadow-utils
 Requires:       util-linux
 Requires:       pam
 Recommends:     xdg-desktop-portal
@@ -45,14 +45,6 @@ DESTDIR=%{buildroot} PAMDIR=%{_libdir}/security CARGO_TARGET_DIR=target dist/ins
 # %%doc and %%license put these where Fedora has them.
 rm -r %{buildroot}%{_datadir}/doc/vaultd
 
-# The user the core runs as when the system keeps a user's store, as
-# dist/sysusers/vaultd.conf has it. Made here so that it is there before
-# the files are.
-%pre
-getent group vaultd > /dev/null || groupadd -r vaultd
-getent passwd vaultd > /dev/null || useradd -r -g vaultd -d /var/lib/vaultd \
-    -s /sbin/nologin -c "vaultd secret store" vaultd
-
 %check
 export CARGO_TARGET_DIR=target
 # The tests of the core and the protocol. The others want a message bus,
@@ -70,7 +62,6 @@ cargo test --locked --release -p vaultd-proto -p vaultd --lib
 %{_bindir}/vaultd-system
 %{_unitdir}/vaultd@.socket
 %{_unitdir}/vaultd@.service
-%{_sysusersdir}/vaultd.conf
 %{_bindir}/vaultctl
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt

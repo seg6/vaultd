@@ -83,7 +83,7 @@ Non-goals:
 
 | Component | Runs as | Holds keys | Persistent state | State |
 |---|---|---|---|---|
-| `vaultd` | user, or the system user `vaultd` (section 12) | yes | `store.db`, `service.key` | implemented |
+| `vaultd` | user, or a system user of the store's own (section 12) | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
@@ -996,9 +996,9 @@ as the files it is.
 
 | Aspect | User mode | System mode |
 |---|---|---|
-| Core runs as | the user | the system user `vaultd`, one core for each store owner (`vaultd@<uid>.service`), started by its socket |
+| Core runs as | the user | a system user that is this store's alone (`vaultd-<uid>`), one core for each store owner (`vaultd@<uid>.service`), started by its socket |
 | Socket | `/run/user/<uid>/vaultd/core.sock`, in a directory of the user's | `/run/vaultd/<uid>.sock`, in a directory of root's; the socket itself is the owner's, mode 0600 |
-| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, `vaultd`'s |
+| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, that system user's |
 | Who is answered | the user | the store's owner and nobody else, root included |
 | Native clients | `direct` channel | the same |
 | Front end | the user's, `relayed` channel | the same |
@@ -1086,15 +1086,13 @@ core has:
   for. So such a core can do to the owner's files what a program of the
   owner's can, and to the owner's processes what one could through
   `/proc`. That is what the user-mode core has, and no more.
-- **The files of other users' stores on the machine.** Every core runs as
-  the one user `vaultd`. It can remove or put back another store's files.
-  It cannot read what is in them, which is encrypted under that owner's
-  password, and it cannot get at another core's memory: the cores are not
-  dumpable, and it has no capability. It can stop another core.
 - No capability, no way to one, no network.
-
-A user for each core would take the third point away. It needs a range of
-user ids set aside or a way to hand them out, and is not done.
+- **Nothing of another user's store.** Each store's core runs as a system
+  user made for that store (`vaultd-<uid>`, which `vaultd-system on` makes
+  and `off` removes). The files of another store are not its to read,
+  remove or put back, and the core that keeps them is not its to signal
+  or look into. `tests/system-mode.sh` turns the mode on for two users and
+  tries each of these as the one core's user against the other's.
 
 ### 12.5 Limits
 

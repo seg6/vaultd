@@ -10,8 +10,10 @@ PartOf=user@%i.service
 Before=user@%i.service
 
 [Service]
-User=vaultd
-Group=vaultd
+# A user for this store alone, which `vaultd-system on` makes: a core has
+# nothing of another user's store and no say over the core that keeps it.
+User=vaultd-%i
+Group=vaultd-%i
 ExecStart=/usr/bin/vaultd --owner %i --data-dir /var/lib/vaultd/%i
 StateDirectory=vaultd/%i
 StateDirectoryMode=0700

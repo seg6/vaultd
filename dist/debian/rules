@@ -4,7 +4,7 @@ export CARGO_TARGET_DIR = target
 
 # Nothing here is built with autotools.
 %:
-	dh $@ --without autoreconf --with installsysusers
+	dh $@ --without autoreconf
 
 override_dh_auto_build:
 	cargo build --locked --release

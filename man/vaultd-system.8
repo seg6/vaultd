@@ -23,8 +23,8 @@ moves the store of
 .I USER
 out of their reach. The files go to
 .IR /var/lib/vaultd/UID ,
-which belongs to the system user
-.BR vaultd ,
+which belongs to a system user made for this store and nothing else,
+.BI vaultd\- UID \fR,\fP
 and from then on a core that runs as that user keeps them, started when
 needed by
 .BI vaultd@ UID .socket \fR.\fP
@@ -35,7 +35,8 @@ start any more. Nothing else changes for them: the same password, the
 same items, grants and log, the same commands.
 .PP
 .B vaultd\-system off
-moves the store back into the user's home and disables the socket.
+moves the store back into the user's home, disables the socket and
+removes the system user.
 .PP
 The store is locked while it moves. The user unlocks it as before, by
 logging in or with
@@ -55,11 +56,9 @@ tell them apart, and a program that holds a grant can still be made to
 use it by another program of the same user. The design document has the
 list.
 .PP
-All cores run as the one user
-.BR vaultd .
-One that was made to do what it was not written to could remove or put
-back the files of another user's store. It could not read them: each is
-encrypted under its owner's password.
+Each store has a core and a system user of its own. A core that was made
+to do what it was not written to has the files of the user whose store it
+keeps, as a program of theirs has, and nothing of anybody else's.
 .SH FILES
 .TP
 .I /var/lib/vaultd/UID
@@ -68,6 +67,9 @@ is what tells the user's programs, and the PAM module, where to look.
 .TP
 .I /run/vaultd/UID.sock
 The socket of that user's core.
+.TP
+.I /etc/sysusers.d/vaultd\-UID.conf
+The declaration of the system user that core runs as.
 .TP
 .IR /usr/lib/systemd/system/vaultd@.socket ", " vaultd@.service
 The units, with the user's number as the instance.

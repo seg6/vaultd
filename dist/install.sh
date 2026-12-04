@@ -34,7 +34,6 @@ install -Dm644 -t "$dest$prefix/lib/systemd/user" \
 # For root to enable for a user, with `vaultd-system on`.
 install -Dm644 -t "$dest$prefix/lib/systemd/system" \
     dist/systemd/vaultd@.socket dist/systemd/vaultd@.service
-install -Dm644 -t "$dest$prefix/lib/sysusers.d" dist/sysusers/vaultd.conf
 install -Dm644 -t "$share/dbus-1/services" \
     dist/dbus/org.freedesktop.impl.portal.desktop.vaultd.service
 install -Dm644 -t "$share/xdg-desktop-portal/portals" dist/portal/vaultd.portal

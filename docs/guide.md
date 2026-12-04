@@ -269,8 +269,9 @@ something of its own where the core should be.
 sudo vaultd-system on "$USER"
 ```
 
-moves the store to `/var/lib/vaultd/<uid>` and has a core that runs as the
-system user `vaultd` keep it from then on, for you alone. Nothing you run
+moves the store to `/var/lib/vaultd/<uid>` and has a core that runs as a
+system user made for it (`vaultd-<uid>`) keep it from then on, for you
+alone. Nothing you run
 can then read or change the files, stop or trace the core, or listen where
 your programs and the login look for it. You notice nothing else: the
 same password, items, permissions and log, the same commands. The store

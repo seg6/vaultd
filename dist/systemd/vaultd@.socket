@@ -3,7 +3,8 @@ Description=vaultd secret store socket for user %i
 Documentation=https://github.com/seg6/vaultd
 
 # System mode: the store of the user with this number is kept by a core
-# that runs as a user of its own. `vaultd-system on USER` enables this.
+# that runs as a system user of its own. `vaultd-system on USER` makes
+# that user and enables this.
 [Socket]
 # In a directory that is root's, so that nothing the user runs can put a
 # socket of its own where their programs and the PAM module look.

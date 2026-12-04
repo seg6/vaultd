@@ -126,8 +126,8 @@ As one of the user's own programs the core is closed to the others by the
 kernel, but its files are the user's, and so is the unit that starts it.
 Root can have the system keep a user's store instead, with
 .BR vaultd\-system (8).
-The core for that user then runs as the system user
-.BR vaultd :
+The core for that user then runs as a system user of its own,
+.BI vaultd\- UID \fR:\fP
 no program of the store's owner can read or change the store's files,
 signal or trace the core, or put a socket of its own where clients look.
 Everything else stays as it is, the store's format and password included.

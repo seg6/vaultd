@@ -5,9 +5,9 @@
 #     tests/system-mode.sh OWNER STRANGER
 #
 # For root, on a machine that can be thrown away afterwards: vaultd has to
-# be installed (dist/install.sh), OWNER loses any store they have, and
-# their password for it is set to a word that is written down below. CI
-# runs this; nothing else should without reading it first.
+# be installed (dist/install.sh), OWNER and STRANGER lose any store they
+# have, and the password of the new ones is a word that is written down
+# below. CI runs this; nothing else should without reading it first.
 set -u
 
 [ "$(id -u)" -eq 0 ] && [ $# -eq 2 ] || {
@@ -18,6 +18,9 @@ set -u
 owner=$1
 stranger=$2
 uid=$(id -u "$owner") || exit 2
+other_uid=$(id -u "$stranger") || exit 2
+# Each store's core runs as a user that is that store's alone.
+core_user=vaultd-$uid
 home=$(getent passwd "$owner" | cut -d: -f6)
 own=$home/.local/share/vaultd
 kept=/var/lib/vaultd/$uid
@@ -101,6 +104,7 @@ stop_own_core() {
 
 say "$owner keeps a store of their own"
 vaultd-system off "$owner" > /dev/null 2>&1
+vaultd-system off "$stranger" > /dev/null 2>&1
 stop_own_core
 as "$owner" rm -rf "$own"
 own_core
@@ -112,7 +116,7 @@ stop_own_core
 
 say "vaultd-system on $owner"
 check "it is turned on" vaultd-system on "$owner"
-has "the store is the core's user's alone" "700 vaultd vaultd" stat -c '%a %U %G' "$kept"
+has "the store is the core's user's alone" "700 $core_user $core_user" stat -c '%a %U %G' "$kept"
 check "it holds the store" test -f "$kept/store.db"
 refused "nothing is left in the owner's home" test -e "$own"
 has "the socket is the owner's to use" "600 $owner" stat -c '%a %U' "$socket"
@@ -127,7 +131,8 @@ has "what was in it is still there" "s3cret" with_password item get -a app=syste
 
 say "the core"
 core=$(systemctl show -p MainPID --value "vaultd@$uid.service")
-has "it runs as a user of its own" "$(id -u vaultd) $(id -u vaultd) $(id -u vaultd) $(id -u vaultd)" \
+core_uid=$(id -u "$core_user")
+has "it runs as a user of its own" "$core_uid $core_uid $core_uid $core_uid" \
     sh -c "grep '^Uid:' /proc/$core/status | tr '\t' ' '"
 for set in CapInh CapPrm CapEff CapAmb; do
     has "it holds no capability ($set)" "0000000000000000" grep "^$set:" "/proc/$core/status"
@@ -139,7 +144,7 @@ for task in /proc/"$core"/task/*; do
     case "$(cat "$task/comm"):$fsuid" in
         "reader:$uid") readers=$((readers + 1)) ;;
         "reader:"*) readers=-100 ;;
-        *":$(id -u vaultd)") ;;
+        *":$core_uid") ;;
         *) readers=-100 ;;
     esac
 done
@@ -158,6 +163,26 @@ systemctl start "vaultd@$uid.socket"
 
 say "$stranger is not answered"
 refused "another user gets no word out of it" as "$stranger" vaultctl --socket "$socket" status
+
+say "$stranger has a store with the system too, and the two are apart"
+stranger_init() {
+    echo pw | as "$stranger" vaultctl --password-fd 0 init
+}
+check "it is turned on for them" vaultd-system on "$stranger"
+check "a store is made" stranger_init
+other_core=$(systemctl show -p MainPID --value "vaultd@$other_uid.service")
+has "their core is another user again" "$(id -u "vaultd-$other_uid")" \
+    sh -c "grep '^Uid:' /proc/$other_core/status"
+refused "the two cores are not the same user" test "$core_uid" -eq "$(id -u "vaultd-$other_uid")"
+refused "the one core's user cannot list the other's store" as "$core_user" ls "/var/lib/vaultd/$other_uid"
+refused "or read it" as "$core_user" cat "/var/lib/vaultd/$other_uid/store.db"
+refused "or remove it" as "$core_user" rm -f "/var/lib/vaultd/$other_uid/store.db"
+refused "or signal the other core" as "$core_user" kill -0 "$other_core"
+refused "or see its files in /proc" as "$core_user" readlink "/proc/$other_core/exe"
+refused "and $owner is not answered by it" as "$owner" vaultctl --socket "/run/vaultd/$other_uid.sock" status
+check "it is turned off for them" vaultd-system off "$stranger"
+refused "and their core's user is gone" getent passwd "vaultd-$other_uid"
+as "$stranger" rm -rf "$(getent passwd "$stranger" | cut -d: -f6)/.local/share/vaultd"
 
 say "doctor, as $owner"
 report=$(as "$owner" vaultctl doctor 2>&1)
@@ -180,6 +205,7 @@ refused "the system keeps nothing of theirs" test -e "$kept"
 refused "and listens for nobody" test -e "$socket"
 has "the store is the owner's again" "700 $owner" stat -c '%a %U' "$own"
 has "root is told so" "keeps their own store" vaultd-system status "$owner"
+refused "the core's user is gone" getent passwd "$core_user"
 own_core
 has "what was in it is still there" "s3cret" \
     with_password --socket "$by_hand" item get -a app=system-mode

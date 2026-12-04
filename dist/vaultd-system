@@ -2,8 +2,8 @@
 # vaultd-system: has the system keep a user's store, or gives it back.
 #
 #     vaultd-system on USER       the store moves to /var/lib/vaultd/<uid>
-#                                 and a core that runs as the user `vaultd`
-#                                 keeps it from then on
+#                                 and a core that runs as a system user of
+#                                 its own keeps it from then on
 #     vaultd-system off USER      the store moves back into USER's home
 #     vaultd-system status [USER]
 #
@@ -14,7 +14,6 @@ set -eu
 me=vaultd-system
 state=/var/lib/vaultd
 run=/run/vaultd
-service_user=vaultd
 bindir=$(dirname "$(readlink -f "$0")")
 
 die() {
@@ -41,7 +40,13 @@ account() {
         '' | *[!0-9]*) die "the user database has no number for $1" ;;
         0) die "root's programs can reach any core; there is nothing to keep apart" ;;
     esac
-    [ "$user" != "$service_user" ] || die "$service_user is the user the core itself runs as"
+    case $user in
+        vaultd-*) die "$user is a user that a core runs as" ;;
+    esac
+    # The core for this store runs as a user that is this store's alone:
+    # a core then has nothing of another user's store, and no say over the
+    # core that keeps it.
+    service_user=vaultd-$uid
     own=$home/.local/share/vaultd
     kept=$state/$uid
     unit=vaultd@$uid
@@ -99,14 +104,32 @@ need_root() {
     [ "$(id -u)" -eq 0 ] || die "this is for root to run"
 }
 
+# Makes the user the core runs as, if there is none yet. Written down
+# where the system's users are declared, so it is made again on a machine
+# whose user database is rebuilt; the unit hands the store to it.
+make_core_user() {
+    getent passwd "$service_user" > /dev/null && return
+    install -d -m 0755 /etc/sysusers.d
+    printf 'u %s - "vaultd store of user %s" %s\n' "$service_user" "$uid" "$kept" \
+        > "/etc/sysusers.d/$service_user.conf"
+    systemd-sysusers "$service_user.conf" || true
+    getent passwd "$service_user" > /dev/null ||
+        die "systemd-sysusers did not make the user $service_user"
+}
+
+# Takes it away again, once nothing is left that belongs to it.
+remove_core_user() {
+    rm -f -- "/etc/sysusers.d/$service_user.conf"
+    getent passwd "$service_user" > /dev/null || return 0
+    userdel -- "$service_user" 2> /dev/null ||
+        echo "$me: the user $service_user is still there; userdel removes it" >&2
+}
+
 on() {
     need_root
     account "$1"
     note_front_end
-    if ! getent passwd "$service_user" > /dev/null; then
-        systemd-sysusers vaultd.conf ||
-            die "there is no user $service_user, and systemd-sysusers did not make one"
-    fi
+    make_core_user
 
     if [ -d "$kept" ]; then
         if holds_store as_owner "$own"; then
@@ -165,6 +188,7 @@ off() {
     rm -rf -- "$kept.off"
     mv -T -- "$kept" "$kept.off"
     rm -rf -- "$kept.off"
+    remove_core_user
 
     owner_manager start vaultd.socket
     restart_front_end

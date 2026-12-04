@@ -13,7 +13,7 @@ Rules-Requires-Root: no
 Package: vaultd
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}, libcap2-bin, dbus-user-session,
- procps, util-linux
+ passwd, procps, util-linux
 Recommends: xdg-desktop-portal
 Description: secret store for the desktop that knows which program is asking
  vaultd keeps passwords and tokens for the programs of a desktop session.

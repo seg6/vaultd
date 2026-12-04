@@ -10,7 +10,7 @@ grants and the audit log, and speaks a private protocol on a unix socket. A
 session front end (`vault-session`) translates the Secret Service D-Bus API
 to that protocol and tells the core which process sent each call. By
 default both run as the logged-in user. Root can have the core for a user
-run as a system user of its own instead (`vaultd-system`), which puts the
+run as a system user of that store's own instead (`vaultd-system`), which puts the
 store and the core out of reach of that user's programs; nothing else
 changes, the store's format and password included.
 
