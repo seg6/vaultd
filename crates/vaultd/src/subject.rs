@@ -840,7 +840,9 @@ mod tests {
         let pidfd = pidfd_open(child.id()).unwrap();
 
         let sleep = inspector.inspect(pidfd.as_fd());
-        assert_eq!(sleep.exe, "/usr/bin/sleep");
+        // A link on Ubuntu, to its own build of the Rust coreutils.
+        let file = std::fs::canonicalize("/usr/bin/sleep").unwrap();
+        assert_eq!(Path::new(&sleep.exe), file);
         assert!(
             matches!(sleep.class, Class::Package | Class::System),
             "class {:?}, flags {:?}",

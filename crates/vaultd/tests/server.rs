@@ -197,6 +197,16 @@ impl Drop for Sleeper {
     }
 }
 
+/// The file a process started as `/usr/bin/sleep` runs. That path is a
+/// link on Ubuntu, to its build of the Rust coreutils.
+fn sleep_file() -> String {
+    std::fs::canonicalize("/usr/bin/sleep")
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
 #[test]
 fn a_program_reads_back_what_it_stored_and_every_read_is_logged() {
     let daemon = Daemon::start("lifecycle");
@@ -719,7 +729,7 @@ fn a_relay_is_answered_for_the_process_it_names() {
         .find(|entry| entry.record.outcome == "released")
         .unwrap();
     let subject = release.record.subject.as_ref().unwrap();
-    assert_eq!(subject.exe, "/usr/bin/sleep");
+    assert_eq!(subject.exe, sleep_file());
     assert_eq!(release.record.channel, Some(Channel::Relayed));
     assert!(
         release

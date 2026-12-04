@@ -354,6 +354,16 @@ fn state(client: &mut Client) -> StoreState {
     }
 }
 
+/// The file a process started as `/usr/bin/sleep` runs. That path is a
+/// link on Ubuntu, to its build of the Rust coreutils.
+fn sleep_file() -> String {
+    std::fs::canonicalize("/usr/bin/sleep")
+        .unwrap()
+        .into_os_string()
+        .into_string()
+        .unwrap()
+}
+
 #[test]
 fn a_prompt_turns_a_request_into_a_grant_of_the_chosen_lifetime() {
     let stub = Stub::playing(&[&[Step::Password("pw", Lifetime::Session)]]);
@@ -845,7 +855,7 @@ fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
     let pidfd = pidfd_open(sleeper.id()).unwrap();
     let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
     stub.await_prompts(2);
-    assert_eq!(stub.seen().requests[1].subject.exe, "/usr/bin/sleep");
+    assert_eq!(stub.seen().requests[1].subject.exe, sleep_file());
     assert!(stub.seen().requests[1].relayer.is_some());
     sleeper.kill().unwrap();
     sleeper.wait().unwrap();
