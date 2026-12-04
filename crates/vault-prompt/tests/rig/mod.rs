@@ -74,13 +74,29 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Where the overlay of a prompt is, once it is shown and has the
-/// keyboard: left, top, width and height. A layer surface that asks for
+/// keyboard: left, top, width and height. Shown means that the compositor
+/// has said a frame of it reached the screen. Before its first frame the
+/// prompt has nothing a key or a click could land on, and what is typed
+/// at it then is lost. A layer surface that asks for
 /// no edge is put in the middle of the screen at the size it was told.
 fn overlay_of(trace: &str) -> Option<[i64; 4]> {
     let mut asked = false;
     let mut size = None;
     let mut keyboard = false;
+    // The callbacks asked for with a frame, and whether one of them came
+    // back while the overlay had its size and the keyboard.
+    let mut frames: Vec<&str> = Vec::new();
+    let mut drawn = false;
     for line in trace.lines().filter(|line| spoken(line)) {
+        if let Some((_, callback)) = line.split_once(".frame(new id ") {
+            frames.push(callback.trim_end_matches(')'));
+        } else if let Some((callback, _)) = line.split_once(".done(") {
+            let callback = callback.rsplit(' ').next().unwrap_or_default();
+            if let Some(known) = frames.iter().position(|frame| *frame == callback) {
+                frames.swap_remove(known);
+                drawn |= size.is_some() && keyboard;
+            }
+        }
         if line.contains("get_layer_surface(") {
             // The layer is a number: 3 is the one above everything.
             asked = line.contains(", 3, \"vault-prompt\")");
@@ -99,9 +115,10 @@ fn overlay_of(trace: &str) -> Option<[i64; 4]> {
             keyboard = true;
         } else if line.contains("wl_keyboard") && line.contains(".leave(") {
             keyboard = false;
+            drawn = false;
         }
     }
-    let (width, height) = size.filter(|_| asked && keyboard)?;
+    let (width, height) = size.filter(|_| asked && keyboard && drawn)?;
     let (screen_width, screen_height) = (i64::from(SCREEN.0), i64::from(SCREEN.1));
     Some([
         (screen_width - width) / 2,
