@@ -265,7 +265,7 @@ fn pidfd_pid(pidfd: BorrowedFd<'_>) -> io::Result<u32> {
         // process cannot see into.
         .filter(|pid| *pid > 0)
         .and_then(|pid| u32::try_from(pid).ok())
-        .ok_or_else(|| io::Error::other("the descriptor names no process this one can see"))
+        .ok_or_else(|| io::Error::other("the pidfd refers to no process visible to vaultd"))
 }
 
 /// `statfs` magic of pidfs, where every process instance has an inode
@@ -409,7 +409,7 @@ fn read_small(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "not a plain file",
+            "not a regular file",
         ));
     }
     let mut text = String::new();
@@ -897,24 +897,24 @@ impl View {
         let path = path.canonicalize()?;
         let exe = path
             .to_str()
-            .ok_or_else(|| refuse("its path is not valid UTF-8"))?
+            .ok_or_else(|| refuse("the path is not valid UTF-8"))?
             .to_owned();
         let mut file = File::open(&path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.mode() & 0o111 == 0 {
-            return Err(refuse("it is not an executable file"));
+            return Err(refuse("not an executable file"));
         }
         let mut start = [0u8; 2];
         if file.read(&mut start)? == 2 && &start == b"#!" {
             return Err(refuse(
-                "it is a script, and the process that runs it is its interpreter; \
-                 name the program the script starts",
+                "it is a script. A script runs as its interpreter, so name the \
+                 program that the script starts instead.",
             ));
         }
         if served_by_a_program(&file) {
             return Err(refuse(
-                "it is on a file system that a program serves (FUSE), where a file can \
-                 be one thing when it is run and another when it is looked at",
+                "it is on a FUSE file system, where the file that runs can differ \
+                 from the file that vaultd reads",
             ));
         }
         if is_generic_tool(&exe) {
@@ -927,7 +927,7 @@ impl View {
         }
         let digest = self
             .digest(File::open(&path)?, &meta)
-            .ok_or_else(|| refuse("it is too large to be told apart by its contents"))?;
+            .ok_or_else(|| refuse("it is too large to identify by its SHA-256 digest"))?;
         Ok(Some(SubjectMatch::Digest {
             sha256: hex::encode(&digest),
             exe,

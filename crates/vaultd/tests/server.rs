@@ -962,7 +962,7 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
     assert_eq!(first.seq, written as u64 + 1);
     assert_eq!(
         first.record.detail.as_deref(),
-        Some(format!("{written} records up to number {written} removed").as_str())
+        Some(format!("removed {written} records up to record {written}").as_str())
     );
     assert_eq!(left.len(), 2, "{left:?}");
     assert_eq!(left[1].record.event, "Unlock");

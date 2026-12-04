@@ -583,7 +583,7 @@ fn everything_in_the_clear_is_written_only_when_asked_for_by_name() {
         record
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("in the clear")),
+            .is_some_and(|detail| detail.contains("unencrypted backup")),
         "{:?}",
         record.detail
     );
@@ -857,14 +857,14 @@ fn contents_in_the_clear_are_taken_whole_or_not_at_all() {
         (refused.code, refused.msg.as_str()),
         (
             ErrorCode::Invalid,
-            "the file is an encrypted backup and no passphrase came with it"
+            "the file is an encrypted backup, and no passphrase was given"
         )
     );
     let refused =
         import_plain(&mut client, &daemon, b"{\"format\": \"vaultd-export\"}").unwrap_err();
     assert_eq!(
         (refused.code, refused.msg.as_str()),
-        (ErrorCode::Invalid, "this is not a vaultd backup")
+        (ErrorCode::Invalid, "the file is not a vaultd backup")
     );
 
     // The same rules as for a backup: the password, typed a moment ago.
@@ -935,7 +935,7 @@ fn the_check_finds_what_was_damaged() {
     expect(
         &mut client,
         1,
-        &format!("item {first}: its secret does not decrypt"),
+        &format!("item {first}: its secret cannot be decrypted"),
     );
 
     // An item the search no longer finds.
@@ -944,21 +944,21 @@ fn the_check_finds_what_was_damaged() {
 
     // A name that points nowhere it should.
     damage("DELETE FROM aliases WHERE name = 'work'", None);
-    expect(&mut client, 3, "the table of aliases");
+    expect(&mut client, 3, "the alias table");
 
     // A permission nobody gave.
     damage(
         "INSERT INTO grants (id, version, ct) VALUES (randomblob(16), 0, randomblob(80))",
         None,
     );
-    expect(&mut client, 4, "1 standing permissions do not decrypt");
+    expect(&mut client, 4, "1 persistent grants cannot be decrypted");
 
     // A record that was taken out of the log.
     damage("DELETE FROM audit WHERE seq = 3", None);
     expect(
         &mut client,
         5,
-        "the audit log does not verify from record 4 on",
+        "the audit log fails verification from record 4 onwards",
     );
 
     // An item removed behind the core's back leaves its permission behind.
@@ -968,7 +968,7 @@ fn the_check_finds_what_was_damaged() {
     assert!(
         found
             .iter()
-            .any(|problem| problem.contains("what it is for no longer exists")),
+            .any(|problem| problem.contains("its item or collection no longer exists")),
         "{found:?}"
     );
     assert!(

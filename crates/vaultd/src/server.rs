@@ -157,11 +157,11 @@ pub(crate) fn admit(subject: &Subject, owner: u32) -> Result<()> {
         .iter()
         .any(|flag| matches!(*flag, "exited" | "no-pidfd-info"))
     {
-        return Err(Error::Denied("the calling process is gone".into()));
+        return Err(Error::Denied("the calling process has exited".into()));
     }
     if subject.uid != owner {
         return Err(Error::Denied(
-            "the caller does not run as the user this socket answers".into(),
+            "the caller is not running as the user this socket serves".into(),
         ));
     }
     Ok(())
@@ -252,7 +252,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             return turn_away(
                 sock,
                 ErrorCode::Denied,
-                "the kernel did not say who sent this",
+                "the kernel did not identify the sender of this request",
             );
         };
         match &owner {
@@ -262,7 +262,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 return turn_away(
                     sock,
                     ErrorCode::Denied,
-                    "this connection belongs to another process",
+                    "this connection was opened by another process",
                 );
             }
         }
@@ -285,7 +285,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 return turn_away(
                     sock,
                     ErrorCode::Denied,
-                    "the greeting was not confirmed by the program that was greeted",
+                    "the Hello token was not confirmed by the program that sent Hello",
                 );
             }
             let reply = frame::encode(&Response {
@@ -327,7 +327,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             return turn_away(
                 sock,
                 ErrorCode::Denied,
-                "this connection belongs to the program that opened it",
+                "the process on this connection now runs a different program than the one that opened it",
             );
         }
 
@@ -366,7 +366,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 id,
                 outcome: Outcome::Err(ErrorBody::new(
                     ErrorCode::Invalid,
-                    "the answer is too long to send; ask about less at a time",
+                    "the reply is too long to send. Request fewer items at a time.",
                 )),
             })?,
             Err(err) => return Err(err),

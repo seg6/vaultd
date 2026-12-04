@@ -57,7 +57,7 @@ impl Readers {
         for _ in 0..count {
             started
                 .recv()
-                .map_err(|_| io::Error::other("a reading thread ended early"))??;
+                .map_err(|_| io::Error::other("a reader thread exited early"))??;
         }
         Ok(Readers { jobs })
     }
@@ -106,8 +106,8 @@ fn read_as(uid: u32, gid: u32) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "cannot read as the store's owner: the core was not given \
-             CAP_SETUID and CAP_SETGID to start with",
+            "cannot read files as the store's owner: vaultd was started without \
+             CAP_SETUID and CAP_SETGID",
         ))
     }
 }
@@ -173,7 +173,7 @@ pub fn give_up() -> io::Result<()> {
     }
     // Everything after this assumes it took.
     if capabilities()? != none {
-        return Err(io::Error::other("a capability could not be given up"));
+        return Err(io::Error::other("a capability could not be dropped"));
     }
     Ok(())
 }

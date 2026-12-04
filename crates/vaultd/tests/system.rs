@@ -523,7 +523,7 @@ fn root_strangers(dir: &Path) {
     refused(CORE, false, OWNER, "CAP_SETUID");
     refused(CORE, true, 0, "root");
     refused(CORE, true, CORE, "user mode");
-    refused(0, true, OWNER, "runs as root");
+    refused(0, true, OWNER, "running as root");
 }
 
 // --- the users -----------------------------------------------------------------

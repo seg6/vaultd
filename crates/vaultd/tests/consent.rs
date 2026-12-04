@@ -586,7 +586,7 @@ fn a_prompter_that_crashes_dismisses_the_request() {
     );
     assert_eq!(
         consent_log(&mut admin),
-        ["dismissed: the prompt ended without an answer"]
+        ["dismissed: the prompt exited without an answer"]
     );
 }
 
@@ -827,7 +827,7 @@ fn a_request_can_be_withdrawn_only_by_whoever_made_it() {
     assert_eq!(code(client.call(withdraw())), ErrorCode::NotFound);
     assert_eq!(
         consent_log(&mut admin),
-        ["dismissed: withdrawn by the requester"]
+        ["dismissed: cancelled by the requester"]
     );
 }
 

@@ -43,7 +43,7 @@ impl FromStr for Id {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let bytes = hex::decode(s).ok_or("not hexadecimal")?;
-        Id::from_slice(&bytes).ok_or("an id is 32 hex digits")
+        Id::from_slice(&bytes).ok_or("an ID must be 32 hex digits")
     }
 }
 

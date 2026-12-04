@@ -534,14 +534,14 @@ impl Vault {
     ) -> Result<CollectionInfo> {
         let store_id = *self.store_id()?;
         if label.len() > 1024 {
-            return Err(Error::invalid("label too long"));
+            return Err(Error::invalid("the label is too long"));
         }
         if self.db.collection(&id)?.is_some() {
             return Err(Error::Exists("collection"));
         }
         if self.db.collection_count()? >= MAX_COLLECTIONS as u64 {
             return Err(Error::invalid(format!(
-                "a store holds {MAX_COLLECTIONS} collections at most"
+                "a store can hold at most {MAX_COLLECTIONS} collections"
             )));
         }
         let key = Key::random();
@@ -597,7 +597,7 @@ impl Vault {
     /// Points `name` at `target`, or removes it.
     pub fn set_alias(&mut self, name: &str, target: Option<Id>) -> Result<()> {
         if name.is_empty() || name.len() > 64 {
-            return Err(Error::invalid("an alias is 1 to 64 characters"));
+            return Err(Error::invalid("an alias must be 1 to 64 characters long"));
         }
         if let Some(target) = &target
             && self.db.collection(target)?.is_none()
@@ -1053,18 +1053,18 @@ impl Vault {
         for collection in collections {
             if collection.protection != Protection::Login {
                 return Err(Error::Unsupported(
-                    "the backup holds a collection that needs a hardware key".into(),
+                    "the backup contains a collection that requires a hardware key".into(),
                 ));
             }
             if collection.label.len() > 1024 {
-                return Err(Error::invalid("the label of a collection is too long"));
+                return Err(Error::invalid("a collection label is too long"));
             }
             if collection
                 .aliases
                 .iter()
                 .any(|alias| alias.is_empty() || alias.len() > 64)
             {
-                return Err(Error::invalid("an alias is 1 to 64 characters"));
+                return Err(Error::invalid("an alias must be 1 to 64 characters long"));
             }
             for item in &collection.items {
                 // Which one, or the whole file is suspect.
@@ -1096,7 +1096,7 @@ impl Vault {
             for collection in collections {
                 if collection.protection != Protection::Login {
                     return Err(Error::Unsupported(
-                        "the backup holds a collection that needs a hardware key".into(),
+                        "the backup contains a collection that requires a hardware key".into(),
                     ));
                 }
                 if vault.db.collection(&collection.id)?.is_none() {
@@ -1183,17 +1183,17 @@ impl Vault {
             match self.collection_meta(row) {
                 Ok(meta) => aliases.extend(meta.aliases.into_iter().map(|alias| (alias, row.id))),
                 Err(_) => problems.push(format!(
-                    "collection {}: its description does not decrypt",
+                    "collection {}: its metadata cannot be decrypted",
                     row.id
                 )),
             }
             if !keys.collections.contains_key(&row.id) {
-                problems.push(format!("collection {}: it has no key", row.id));
+                problems.push(format!("collection {}: its key is missing", row.id));
             }
         }
         aliases.sort();
         if aliases != self.db.aliases()? {
-            problems.push("the table of aliases does not match the collections".into());
+            problems.push("the alias table does not match the collections".into());
         }
 
         let items = self.db.all_items(None)?;
@@ -1216,10 +1216,10 @@ impl Vault {
                         ));
                     }
                 }
-                Err(_) => problems.push(format!("item {id}: its description does not decrypt")),
+                Err(_) => problems.push(format!("item {id}: its metadata cannot be decrypted")),
             }
             if keys.collections.contains_key(&row.collection) && self.open_secret(&row).is_err() {
-                problems.push(format!("item {id}: its secret does not decrypt"));
+                problems.push(format!("item {id}: its secret cannot be decrypted"));
             }
         }
         Ok(Checked {

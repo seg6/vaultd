@@ -141,7 +141,7 @@ impl Key {
         let kind = reader.string().ok_or_else(short)?;
         if kind != ED25519.as_bytes() {
             return Err(Error::Unsupported(format!(
-                "only {ED25519} keys are kept; this one is {}",
+                "only {ED25519} keys are supported, and this key is {}",
                 String::from_utf8_lossy(&kind[..kind.len().min(MAX_SHOWN)])
             )));
         }
@@ -152,7 +152,9 @@ impl Key {
             signing: SigningKey::from_bytes(seed),
         };
         if public != key.signing.verifying_key().as_bytes() || repeated != public {
-            return Err(Error::invalid("the two halves of the key do not match"));
+            return Err(Error::invalid(
+                "the private and public parts of the key do not match",
+            ));
         }
         Ok(key)
     }
@@ -221,7 +223,7 @@ fn describe(key_use: &KeyUse) -> String {
     match key_use {
         KeyUse::Login { user } => format!("to log in as {user}"),
         KeyUse::Signature { namespace } => format!("a signature for {namespace}"),
-        KeyUse::Other => "over something the core does not recognise".to_owned(),
+        KeyUse::Other => "over data that vaultd does not recognise".to_owned(),
     }
 }
 
@@ -320,7 +322,7 @@ impl State {
         }
         if self.ssh_keys()?.len() >= MAX_KEYS {
             return Err(Error::invalid(format!(
-                "the store holds {MAX_KEYS} keys, which is as many as it takes"
+                "the store already holds the maximum of {MAX_KEYS} SSH keys"
             )));
         }
         let print = fingerprint(&public);

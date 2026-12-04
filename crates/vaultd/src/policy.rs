@@ -70,7 +70,7 @@ pub fn default_policy() -> Policy {
 pub fn validate(policy: &Policy) -> Result<()> {
     if policy.rules.len() > MAX_RULES {
         return Err(Error::invalid(format!(
-            "a policy has at most {MAX_RULES} rules"
+            "a policy can have at most {MAX_RULES} rules"
         )));
     }
     for (index, rule) in policy.rules.iter().enumerate() {
@@ -83,14 +83,16 @@ pub fn validate(policy: &Policy) -> Result<()> {
             || rule.op.as_ref().is_some_and(Vec::is_empty)
             || rule.channel.as_ref().is_some_and(Vec::is_empty)
         {
-            return Err(bad("an empty list matches nothing; leave the key out"));
+            return Err(bad(
+                "an empty list matches nothing. Remove the key instead.",
+            ));
         }
         if subject.exe.as_ref().is_some_and(String::is_empty) {
-            return Err(bad("subject.exe is empty"));
+            return Err(bad("subject.exe must not be empty"));
         }
         if rule.level == Some(Level::Touch) {
             return Err(Error::Unsupported(format!(
-                "rule {}: touch consent needs a FIDO2 keyslot, which this build cannot enrol",
+                "rule {}: touch consent requires a FIDO2 keyslot, which this build does not support",
                 index + 1
             )));
         }

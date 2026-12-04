@@ -196,8 +196,8 @@ impl Db {
             && found > current
         {
             return Err(Error::invalid(format!(
-                "the store has format {found} and this version reads up to {current}; \
-                 it was written by a newer vaultd"
+                "the store has format {found}, but this vaultd reads up to format {current}. \
+                 It was written by a newer vaultd."
             )));
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -290,8 +290,8 @@ impl Db {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
                 eprintln!(
-                    "vaultd: the store was brought from format {found} to {current}; \
-                     the old one is kept as {}",
+                    "vaultd: migrated the store from format {found} to {current}. \
+                     The old store is kept as {}.",
                     aside.display()
                 );
                 Ok(())
@@ -311,14 +311,14 @@ impl Db {
         for line in lines {
             let line = line?;
             if line != "ok" {
-                problems.push(format!("the database file: {line}"));
+                problems.push(format!("database integrity check: {line}"));
             }
         }
         let mut stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let table: String = row.get(0)?;
-            problems.push(format!("a row in {table} refers to a row that is gone"));
+            problems.push(format!("a row in table {table} references a missing row"));
         }
         Ok(problems)
     }
@@ -364,7 +364,7 @@ impl Db {
         if ok {
             // The caller believes it worked, and it did not.
             return Err(Error::Internal(
-                "part of a change failed; all of it was undone".into(),
+                "part of a change failed, and the whole change was rolled back".into(),
             ));
         }
         Ok(touched)

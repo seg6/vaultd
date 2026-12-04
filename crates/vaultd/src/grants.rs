@@ -49,7 +49,7 @@ impl Grants {
         self.clear();
         for stored in vault.grants_load()? {
             let Ok(mut grant) = decode::<GrantInfo>(&stored.plain) else {
-                eprintln!("vaultd: ignoring grant {} that does not parse", stored.id);
+                eprintln!("vaultd: ignoring grant {} that cannot be parsed", stored.id);
                 continue;
             };
             // The row id is what the ciphertext is bound to.

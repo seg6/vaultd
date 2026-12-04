@@ -23,39 +23,47 @@ const READERS: usize = 4;
 const PROMPT_WAIT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
-usage: vaultd [options]
+Usage: vaultd [OPTIONS]
 
-  --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock,
-                           or /run/vaultd/<uid>.sock with --owner)
-  --ssh-agent-socket PATH  serve SSH keys as an agent here (default:
-                           ssh-agent.sock beside core.sock, or
-                           /run/vaultd/<uid>.ssh-agent.sock with --owner)
-  --no-ssh-agent           do not serve SSH keys
-  --data-dir DIR           keep the store here (default: ~/.local/share/vaultd)
-  --owner UID              keep the store of this user while running as
-                           another (system mode): only that user's programs
-                           are answered. Needs --data-dir, and CAP_SETUID and
-                           CAP_SETGID to start with
-  --owner-group GID        with --owner, the group that user's programs run
-                           as (default: the one in the user database)
-  --prompter PROGRAM       ask for consent with this program (default: the
-                           vault-prompt installed next to vaultd)
-  --no-prompter            never open a prompt; requests for consent wait to
-                           be answered with `vaultctl consent`
-  --front-end-prompts      do not start the prompt: tell the front end that
-                           one is wanted and take the one it starts, if it
-                           is the program --prompter names. Always so with
-                           --owner, where the display is out of reach
-  --front-end PROGRAM      take the requests of other programs from this
-                           program only (default: the vault-session
-                           installed next to vaultd)
-  --audit-keep-days N      remove audit records older than N days; 0 keeps
-                           them for ever (default: 365)
-  --journal-socket PATH    copy audit records to the journal listening here
-                           (default: /run/systemd/journal/socket)
-  --require-secure-exec    exit unless started in secure-execution mode
-  -h, --help               show this text
-  -V, --version            show the version
+Run the vaultd secret store daemon.
+
+Options:
+      --socket PATH            Listen on this socket
+                               [default: /run/user/<uid>/vaultd/core.sock, or
+                               /run/vaultd/<uid>.sock with --owner]
+      --ssh-agent-socket PATH  Serve the SSH agent on this socket
+                               [default: ssh-agent.sock next to core.sock, or
+                               /run/vaultd/<uid>.ssh-agent.sock with --owner]
+      --no-ssh-agent           Disable the SSH agent
+      --data-dir DIR           Keep the store in this directory
+                               [default: ~/.local/share/vaultd]
+      --owner UID              Run in system mode: serve the store of this
+                               user while running as a different user, and
+                               accept only that user's programs. Requires
+                               --data-dir, and CAP_SETUID and CAP_SETGID at
+                               startup
+      --owner-group GID        With --owner, the group that the user's
+                               programs run as
+                               [default: the user's group in the user database]
+      --prompter PROGRAM       Show consent prompts with this program
+                               [default: the vault-prompt installed next to
+                               vaultd]
+      --no-prompter            Never open a prompt. Consent requests wait
+                               until they are answered with `vaultctl consent`
+      --front-end-prompts      Do not start the prompt. Notify the front end
+                               instead, and accept the prompt it starts if it
+                               is the --prompter program. Always on with
+                               --owner, where vaultd cannot reach the display
+      --front-end PROGRAM      Accept relayed requests only from this program
+                               [default: the vault-session installed next to
+                               vaultd]
+      --audit-keep-days N      Delete audit records older than N days, or keep
+                               them forever with 0 [default: 365]
+      --journal-socket PATH    Copy audit records to the journal at this socket
+                               [default: /run/systemd/journal/socket]
+      --require-secure-exec    Exit unless started in secure-execution mode
+  -h, --help                   Print help
+  -V, --version                Print version
 ";
 
 struct Options {
@@ -97,12 +105,17 @@ fn parse_args() -> Result<Option<Options>, String> {
         let mut value = |name: &str| {
             args.next()
                 .map(PathBuf::from)
-                .ok_or_else(|| format!("{name} needs a value"))
+                .ok_or_else(|| format!("option '{name}' requires a value"))
         };
         let id = |name: &str, text: PathBuf| {
             text.to_str()
                 .and_then(|text| text.parse::<u32>().ok())
-                .ok_or_else(|| format!("{name} needs the number of a user or group"))
+                .ok_or_else(|| {
+                    format!(
+                        "invalid value '{}' for '{name}': expected a numeric user or group ID",
+                        text.display()
+                    )
+                })
         };
         match arg.to_str() {
             Some("--socket") => options.socket = Some(value("--socket")?),
@@ -126,7 +139,12 @@ fn parse_args() -> Result<Option<Options>, String> {
                 options.audit_keep_days = days
                     .to_str()
                     .and_then(|days| days.parse().ok())
-                    .ok_or("--audit-keep-days needs a number of days")?;
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid value '{}' for '--audit-keep-days': expected a number of days",
+                            days.display()
+                        )
+                    })?;
             }
             Some("--journal-socket") => options.journal = value("--journal-socket")?,
             Some("--require-secure-exec") => options.require_secure_exec = true,
@@ -138,7 +156,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 println!("vaultd {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            _ => return Err(format!("unknown argument {}", arg.to_string_lossy())),
+            _ => return Err(format!("unexpected argument '{}'", arg.to_string_lossy())),
         }
     }
     Ok(Some(options))
@@ -158,7 +176,7 @@ fn harden() -> bool {
         assert_eq!(
             libc::prctl(libc::PR_GET_DUMPABLE, no, no, no, no),
             0,
-            "the process could not be made undumpable"
+            "cannot make the process non-dumpable"
         );
         let none = libc::rlimit {
             rlim_cur: 0,
@@ -220,28 +238,31 @@ fn serve_owner(owner: u32, group: Option<u32>) -> Result<Inspector, String> {
     // SAFETY: getuid has no preconditions.
     let own = unsafe { libc::getuid() };
     if owner == 0 {
-        return Err("--owner 0: root's programs can read everything there is as it is".into());
+        return Err(
+            "--owner 0 is not supported because root's programs can read everything anyway".into(),
+        );
     }
     if owner == own {
         return Err(format!(
-            "--owner {owner} is the user this runs as; that is user mode, without --owner"
+            "--owner {owner} is the user vaultd is running as. For user mode, omit --owner."
         ));
     }
     if own == 0 {
         return Err(
-            "--owner is for a core that runs as a user of its own, and this runs as root".into(),
+            "--owner requires vaultd to run as a dedicated non-root user, but it is running as root"
+                .into(),
         );
     }
     let group = match group {
         Some(group) => group,
         None => {
             user(owner)
-                .map_err(|err| format!("{err}; pass --owner-group"))?
+                .map_err(|err| format!("{err}. Pass --owner-group."))?
                 .1
         }
     };
     let readers = Readers::start(owner, group, READERS).map_err(|err| err.to_string())?;
-    owner::give_up().map_err(|err| format!("cannot give up capabilities: {err}"))?;
+    owner::give_up().map_err(|err| format!("cannot drop capabilities: {err}"))?;
     Ok(Inspector::for_owner(owner, readers))
 }
 
@@ -341,7 +362,7 @@ fn bind(
         if UnixStream::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
-                "another vaultd is already listening there",
+                "another vaultd is already listening on this socket",
             ));
         }
         fs::remove_file(path)?;
@@ -357,8 +378,8 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     let inherited = inherited_listeners();
     if options.require_secure_exec && !secure_exec {
         return Err(
-            "not started in secure-execution mode; the binary needs a file capability \
-             (setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei')"
+            "not started in secure-execution mode. The vaultd binary needs a file capability \
+             (setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei')."
                 .into(),
         );
     }
@@ -369,17 +390,17 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     };
     if !vaultd::subject::kernel_tells_processes_apart() {
         return Err(
-            "this kernel cannot tell one process from the next by its descriptor \
-             (pidfs, Linux 6.9), and vaultd does not run without that"
+            "this kernel cannot compare processes by pidfd. vaultd requires pidfs \
+             (Linux 6.9 or later)."
                 .into(),
         );
     }
     let data_dir = match (options.data_dir, options.owner) {
         (Some(dir), _) => dir,
-        (None, Some(_)) => return Err("--owner needs --data-dir".into()),
+        (None, Some(_)) => return Err("--owner requires --data-dir".into()),
         // SAFETY: getuid has no preconditions.
         (None, None) => user(unsafe { libc::getuid() })
-            .map_err(|err| format!("{err}; pass --data-dir"))?
+            .map_err(|err| format!("{err}. Pass --data-dir."))?
             .0
             .join(".local/share/vaultd"),
     };
@@ -400,12 +421,11 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         other => other,
     };
     let prompts = match &prompter {
-        Prompter::Program(program) => format!("prompts from {}", program.display()),
-        Prompter::Attached { program, .. } => format!(
-            "prompts from {} when the front end starts it",
-            program.display()
-        ),
-        _ => "no prompter, so consent is given with `vaultctl consent`".to_owned(),
+        Prompter::Program(program) => format!("prompter {}", program.display()),
+        Prompter::Attached { program, .. } => {
+            format!("prompter {} (started by the front end)", program.display())
+        }
+        _ => "no prompter (answer consent requests with `vaultctl consent`)".to_owned(),
     };
     let core = Core::open_with(
         &data_dir,
@@ -462,7 +482,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Some(Ok(listener)) => Some(listener),
         Some(Err(err)) => {
             eprintln!(
-                "vaultd: nothing that takes root can be done: cannot listen on {}: {err}",
+                "vaultd: operations that require root are unavailable: cannot listen on {}: {err}",
                 admin_socket.display()
             );
             None
@@ -482,7 +502,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Some(Ok(listener)) => Some(listener),
         Some(Err(err)) => {
             eprintln!(
-                "vaultd: no SSH agent: cannot listen on {}: {err}",
+                "vaultd: SSH agent disabled: cannot listen on {}: {err}",
                 agent_socket.display()
             );
             None
@@ -491,25 +511,28 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     };
 
     eprintln!(
-        "vaultd: listening on {origin}; store {:?} in {}; {prompts}",
-        core.store_state(),
-        data_dir.display()
+        "vaultd: listening on {origin}, store {} ({}), {prompts}",
+        data_dir.display(),
+        format!("{:?}", core.store_state()).to_lowercase()
     );
     if let Some(owner) = options.owner {
-        eprintln!("vaultd: keeping the store of user {owner}, with no capability left");
+        eprintln!("vaultd: running in system mode for UID {owner} with all capabilities dropped");
     } else if !secure_exec {
         eprintln!(
-            "vaultd: not in secure-execution mode; same-user debuggers had a window at startup"
+            "vaultd: not started in secure-execution mode. A process of the same user could \
+             have attached a debugger during startup."
         );
     }
     match secmem::memory() {
         secmem::Memory::Secret => {}
         secmem::Memory::Locked => {
-            eprintln!("vaultd: memfd_secret is unavailable; keys are in locked anonymous memory");
+            eprintln!(
+                "vaultd: memfd_secret is unavailable. Keys are kept in locked anonymous memory."
+            );
         }
         secmem::Memory::Unlocked => eprintln!(
-            "vaultd: memfd_secret is unavailable and memory could not be locked; \
-             keys are in ordinary memory, which can be written to swap"
+            "vaultd: memfd_secret is unavailable and memory could not be locked. \
+             Keys are kept in ordinary memory, which can be written to swap."
         ),
     }
 
@@ -518,7 +541,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         if let Ok(addr) = agent.local_addr()
             && let Some(path) = addr.as_pathname()
         {
-            eprintln!("vaultd: serving SSH keys on {}", path.display());
+            eprintln!("vaultd: SSH agent listening on {}", path.display());
         }
         let core = Arc::clone(&core);
         std::thread::Builder::new()
@@ -536,12 +559,12 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             .name("root".into())
             .spawn(move || {
                 if let Err(err) = server::serve_root(admin, core) {
-                    eprintln!("vaultd: the socket for root stopped: {err}");
+                    eprintln!("vaultd: the root socket stopped: {err}");
                 }
             })
-            .map_err(|err| format!("cannot start the socket for root: {err}"))?;
+            .map_err(|err| format!("cannot start the root socket: {err}"))?;
     }
-    server::serve(listener, core).map_err(|err| format!("accept failed: {err}"))
+    server::serve(listener, core).map_err(|err| format!("cannot accept connections: {err}"))
 }
 
 fn main() -> ExitCode {
@@ -558,7 +581,7 @@ fn main() -> ExitCode {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("vaultd: {err}\n\n{USAGE}");
+            eprintln!("vaultd: {err}\nTry 'vaultd --help'.");
             return ExitCode::from(2);
         }
     };

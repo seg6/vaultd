@@ -15,7 +15,7 @@ use crate::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("cannot reach the core: {0}")]
+    #[error("cannot communicate with vaultd: {0}")]
     Io(#[from] io::Error),
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -131,7 +131,7 @@ impl Client {
             }
             if incoming.id != Some(id) {
                 return Err(ClientError::Protocol(format!(
-                    "response {:?} does not answer request {id}",
+                    "response {:?} does not match request {id}",
                     incoming.id
                 )));
             }
@@ -139,7 +139,7 @@ impl Client {
                 (Some(reply), None) => Ok(reply),
                 (None, Some(body)) => Err(ClientError::Server(body)),
                 _ => Err(ClientError::Protocol(
-                    "a response is neither ok nor err".into(),
+                    "response is neither ok nor err".into(),
                 )),
             };
         }
@@ -147,7 +147,7 @@ impl Client {
 
     fn recv(&mut self) -> Result<Incoming, ClientError> {
         let frame = frame::recv_reply(self.sock.as_fd())?
-            .ok_or_else(|| ClientError::Protocol("the core closed the connection".into()))?;
+            .ok_or_else(|| ClientError::Protocol("vaultd closed the connection".into()))?;
         Ok(frame::decode(&frame.payload)?)
     }
 
@@ -185,7 +185,7 @@ impl Client {
             return match self.recv()?.event {
                 Some(event) => Ok(Some(event)),
                 None => Err(ClientError::Protocol(
-                    "a response arrived with no request waiting".into(),
+                    "received a response with no request pending".into(),
                 )),
             };
         }

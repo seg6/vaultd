@@ -416,7 +416,7 @@ fn every_release_of_a_secret_is_attributed_logged_and_optionally_notified() {
     export(&mut owner, &dump).unwrap();
     assert!(dump.metadata().unwrap().len() > 0);
     let record = last(&mut owner, "Export", "ok");
-    assert!(detail(&record).contains("in the clear"), "{record:?}");
+    assert!(detail(&record).contains("unencrypted backup"), "{record:?}");
     assert!(detail(&record).contains("1 items"), "{record:?}");
 
     // No record, no secret: while the log cannot be written to, nothing is
@@ -519,7 +519,7 @@ fn grants_and_policy_cannot_be_forged_without_the_master_key() {
         found
             .problems
             .iter()
-            .any(|problem| problem.contains("3 standing permissions do not decrypt")),
+            .any(|problem| problem.contains("3 persistent grants cannot be decrypted")),
         "{:?}",
         found.problems
     );
@@ -640,7 +640,7 @@ fn a_rule_about_one_collection_cannot_be_pointed_at_another() {
         found
             .problems
             .iter()
-            .any(|problem| problem.contains("the table of aliases")),
+            .any(|problem| problem.contains("the alias table")),
         "{:?}",
         found.problems
     );

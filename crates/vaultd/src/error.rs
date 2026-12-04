@@ -4,7 +4,7 @@ use vaultd_proto::{ErrorBody, ErrorCode, Id, Level};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("the store is not initialised; run `vaultctl init`")]
+    #[error("the store is not initialised. Run `vaultctl init` to create it.")]
     Uninitialised,
     #[error("the store is locked")]
     Locked,
@@ -27,9 +27,9 @@ pub enum Error {
     Unsupported(String),
     #[error("stored {0} failed authentication")]
     Corrupt(&'static str),
-    #[error("database: {0}")]
+    #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
-    #[error("i/o: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Internal(String),
@@ -65,7 +65,9 @@ impl Error {
             }
         };
         let msg = match self {
-            Error::Db(_) | Error::Io(_) | Error::Internal(_) => "internal error".to_owned(),
+            Error::Db(_) | Error::Io(_) | Error::Internal(_) => {
+                "internal error. See the vaultd log for details.".to_owned()
+            }
             other => other.to_string(),
         };
         ErrorBody {

@@ -50,7 +50,7 @@ struct Header {
 /// Encrypts the contents of a backup under a key made from `passphrase`.
 pub fn seal(passphrase: &[u8], kdf: KdfParams, created: i64, contents: &[u8]) -> Result<Vec<u8>> {
     if passphrase.is_empty() {
-        return Err(Error::invalid("the passphrase is empty"));
+        return Err(Error::invalid("the passphrase must not be empty"));
     }
     let mut salt = vec![0u8; 16];
     vaultd_proto::random_bytes(&mut salt);
@@ -76,13 +76,13 @@ pub fn seal(passphrase: &[u8], kdf: KdfParams, created: i64, contents: &[u8]) ->
 
 /// The contents of a backup file, given what it was encrypted under.
 pub fn open(passphrase: &[u8], file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    let not_one = || Error::invalid("this is not a vaultd backup");
+    let not_one = || Error::invalid("the file is not a vaultd backup");
     let rest = file.strip_prefix(MAGIC).ok_or_else(not_one)?;
     let (version, rest) = rest.split_first().ok_or_else(not_one)?;
     if *version != VERSION {
         return Err(Error::invalid(format!(
-            "the backup has format {version} and this version reads {VERSION}; \
-             it was written by a newer vaultd"
+            "the backup has format {version}, but this vaultd reads format {VERSION}. \
+             It was written by a newer vaultd."
         )));
     }
     let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(not_one)?;
@@ -103,16 +103,15 @@ pub fn open(passphrase: &[u8], file: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     }
     let key = crypto::stretch(passphrase, &header.salt, kdf)
         .map_err(|err| Error::Internal(format!("argon2: {err}")))?;
-    crypto::open(&key, authenticated, body).map_err(|_| {
-        Error::Denied("the passphrase is wrong, or the backup has been damaged".into())
-    })
+    crypto::open(&key, authenticated, body)
+        .map_err(|_| Error::Denied("wrong passphrase, or the backup is damaged".into()))
 }
 
 /// The file behind a descriptor a client handed over, if it is one the
 /// core can use without ever waiting: a regular file. A pipe that nobody
 /// reads would hold the core up, and with it everyone else.
 pub fn regular(fd: Option<BorrowedFd<'_>>) -> Result<File> {
-    let fd = fd.ok_or_else(|| Error::invalid("this request needs a file to go with it"))?;
+    let fd = fd.ok_or_else(|| Error::invalid("this request requires a file descriptor"))?;
     let file = File::from(fd.try_clone_to_owned()?);
     let kind = file.metadata()?.file_type();
     if !kind.is_file() || kind.is_fifo() || kind.is_socket() {
@@ -182,8 +181,8 @@ impl Inner {
             note(
                 &mut record,
                 match export.passphrase {
-                    Some(_) => "an encrypted backup",
-                    None => "everything in the clear",
+                    Some(_) => "encrypted backup",
+                    None => "unencrypted backup",
                 },
             );
             note(&mut record, format!("{} items", exported.items));
@@ -219,21 +218,21 @@ impl Inner {
             // In the clear, as an export without a passphrase writes it.
             None if sealed.starts_with(MAGIC) => {
                 return Err(Error::invalid(
-                    "the file is an encrypted backup and no passphrase came with it",
+                    "the file is an encrypted backup, and no passphrase was given",
                 ));
             }
             None => sealed,
         };
         let unreadable = || match import.passphrase {
-            Some(_) => Error::invalid("the backup opens but its contents do not parse"),
-            None => Error::invalid("this is not a vaultd backup"),
+            Some(_) => Error::invalid("the backup decrypts, but its contents cannot be parsed"),
+            None => Error::invalid("the file is not a vaultd backup"),
         };
         let backup: Backup = frame::decode(&contents).map_err(|_| unreadable())?;
         drop(contents);
         if backup.format != BACKUP_FORMAT {
             return Err(Error::invalid(format!(
-                "the contents of the backup have format {} and this version reads \
-                 {BACKUP_FORMAT}; it was written by a newer vaultd",
+                "the backup contents have format {}, but this vaultd reads format \
+                 {BACKUP_FORMAT}. It was written by a newer vaultd.",
                 backup.format
             )));
         }
@@ -259,7 +258,7 @@ impl State {
     fn may_back_up(&self, cx: &Cx<'_>) -> Result<()> {
         if cx.session.channel != Channel::Direct {
             return Err(Error::Unsupported(
-                "a relaying connection cannot export or import".into(),
+                "cannot export or import over a relayed connection".into(),
             ));
         }
         self.require_unlocked()?;
@@ -343,11 +342,11 @@ impl State {
             note(
                 &mut record,
                 format!(
-                    "{} collections, {} items, {} permissions{}",
+                    "{} collections, {} items, {} grants{}",
                     imported.collections_added,
                     imported.items_added,
                     imported.grants_added,
-                    if policy_restored { ", the policy" } else { "" }
+                    if policy_restored { ", policy" } else { "" }
                 ),
             );
             state.record(record)?;
@@ -384,7 +383,7 @@ impl State {
         let stored = self.vault.grants_load()?;
         if (stored.len() as u64) < rows {
             problems.push(format!(
-                "{} standing permissions do not decrypt",
+                "{} persistent grants cannot be decrypted",
                 rows - stored.len() as u64
             ));
         }
@@ -392,17 +391,19 @@ impl State {
             let id = row.id;
             match frame::decode::<GrantInfo>(&row.plain) {
                 Ok(grant) if grant.id != id || grant.lifetime != Lifetime::Persistent => {
-                    problems.push(format!("permission {id}: it is not what its row says"));
+                    problems.push(format!(
+                        "grant {id}: its contents do not match its database row"
+                    ));
                 }
                 Ok(grant) => {
                     if !self.object_exists(&grant.object)? {
                         problems.push(format!(
-                            "permission {id}: what it is for no longer exists; \
-                             `vaultctl grant revoke {id}` removes it"
+                            "grant {id}: its item or collection no longer exists. \
+                             Remove it with `vaultctl grant revoke {id}`."
                         ));
                     }
                 }
-                Err(_) => problems.push(format!("permission {id}: it does not parse")),
+                Err(_) => problems.push(format!("grant {id}: it cannot be parsed")),
             }
         }
 
@@ -413,13 +414,13 @@ impl State {
                 }
             }
             Ok(None) => {}
-            Err(_) => problems.push("the policy does not decrypt or does not parse".into()),
+            Err(_) => problems.push("the policy cannot be decrypted or parsed".into()),
         }
 
         let audit = self.audit.verify(&self.vault)?;
         if let Some(seq) = audit.first_bad {
             problems.push(format!(
-                "the audit log does not verify from record {seq} on"
+                "the audit log fails verification from record {seq} onwards"
             ));
         }
 

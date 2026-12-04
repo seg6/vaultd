@@ -53,7 +53,7 @@ pub fn item_misfit(
     } else if content_type.len() > MAX_CONTENT_TYPE {
         Some("the content type is too long")
     } else if attrs.len() > MAX_ATTRS {
-        Some("it has too many attributes")
+        Some("the item has too many attributes")
     } else if attrs
         .iter()
         .any(|(name, value)| name.len() > MAX_ATTR_NAME || value.len() > MAX_ATTR_VALUE)

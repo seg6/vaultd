@@ -39,7 +39,9 @@ fn ask(client: &mut Client, what: ConsentWhat) -> Result<ConsentInfo, ClientErro
         // Nothing needed asking.
         return Ok(ticket);
     }
-    eprintln!("waiting for an answer; `vaultctl consent allow` gives one from a terminal");
+    eprintln!(
+        "Waiting for consent. Answer at the prompt, or run `vaultctl consent allow` in a terminal."
+    );
     match client.wait_consent(&ticket.id, None)? {
         Some(outcome) => Ok(outcome),
         None => Err(ClientError::Protocol(
@@ -54,7 +56,7 @@ fn run() -> Result<(), String> {
         .next()
         .ok_or("usage: ask ITEM [SOCKET]")?
         .parse()
-        .map_err(|_| "ITEM is the id `vaultctl item list` shows, in full")?;
+        .map_err(|_| "ITEM must be a full item ID, as printed by `vaultctl item list`")?;
     let socket = args
         .next()
         .map_or_else(vaultd_proto::default_socket_path, Into::into);

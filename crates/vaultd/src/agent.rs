@@ -229,7 +229,7 @@ impl Asker<'_> {
             Ok(Some(Request::Add { key, comment })) => self.add(&key, comment),
             Ok(None) => None,
             Err(err) => {
-                eprintln!("vaultd: a key was not taken: {err}");
+                eprintln!("vaultd: SSH key not added: {err}");
                 None
             }
         }
@@ -283,7 +283,7 @@ impl Asker<'_> {
             // Adding a key twice is how people make sure it is there.
             Ok(_) | Err(Error::Exists(_)) => Some(vec![SUCCESS]),
             Err(err) => {
-                eprintln!("vaultd: a key was not taken: {err}");
+                eprintln!("vaultd: SSH key not added: {err}");
                 None
             }
         }

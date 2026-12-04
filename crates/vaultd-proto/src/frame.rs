@@ -236,7 +236,7 @@ fn recv_ordered(
         if first {
             sender = part.sender;
         } else if !same_process(sender.as_ref(), part.sender.as_ref()) {
-            return Err(invalid("a frame written by more than one process"));
+            return Err(invalid("frame was written by more than one process"));
         }
         Ok(())
     };
@@ -349,7 +349,7 @@ fn recv_part(sock: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Part> {
     // More came with the bytes than there was room for. What was cut off
     // is gone, and it is not known what it was.
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        return Err(invalid("too many descriptors with one frame"));
+        return Err(invalid("too many file descriptors in one frame"));
     }
 
     Ok(Part {

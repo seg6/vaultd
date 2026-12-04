@@ -33,8 +33,7 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 /// Time one password check should take on this machine.
 const KDF_TARGET_MS: u64 = 500;
 const MAX_BATCH: usize = 256;
-const NOT_HOW_KEYS_ARE_MADE: &str =
-    "an SSH key is made or added with `vaultctl ssh`, and only its label can be changed";
+const NOT_HOW_KEYS_ARE_MADE: &str = "SSH keys are created and added with `vaultctl ssh`. Only the label of an SSH key can be changed.";
 /// How often old audit records are looked for.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -429,8 +428,8 @@ impl Inner {
             || matches!(&call, Call::Hello(hello) if hello.channel == Channel::Relayed);
         if relays && !self.may_relay(caller.relayer.unwrap_or(caller.subject)) {
             return Err(Error::Denied(
-                "only the session front end installed with this core may pass on \
-                 the requests of other programs"
+                "only the session front end installed with this vaultd may relay \
+                 requests from other programs"
                     .into(),
             ));
         }
@@ -441,7 +440,9 @@ impl Inner {
                 }
                 if hello.version != PROTOCOL_VERSION {
                     return Err(Error::Unsupported(format!(
-                        "this core speaks protocol version {PROTOCOL_VERSION}"
+                        "unsupported protocol version {}. This vaultd supports version \
+                         {PROTOCOL_VERSION}.",
+                        hello.version
                     )));
                 }
                 session.hello = true;
@@ -472,11 +473,11 @@ impl Inner {
             Call::ShowConsent => {
                 if session.channel != Channel::Direct || !self.may_prompt(caller.subject) {
                     return Err(Error::Denied(
-                        "only the prompt installed with this core shows its requests".into(),
+                        "only the prompt program installed with this vaultd may show consent requests".into(),
                     ));
                 }
                 if !self.lock().consents.wants_prompt() {
-                    return Err(Error::NotFound("no request is waiting for a prompt"));
+                    return Err(Error::NotFound("pending consent request"));
                 }
                 // The connection is the prompt's from here on: the server
                 // hands it over once this answer is sent.
@@ -520,8 +521,8 @@ impl Inner {
             Ok(Some(subject)) => subject,
             Ok(None) => {
                 return Err(Error::invalid(format!(
-                    "{} runs whatever it is handed, so a permission for it would be \
-                     one for every script; such programs are asked each time",
+                    "{} is an interpreter or a general-purpose tool, so a grant for it \
+                     would cover every script it runs. Such programs are asked each time.",
                     new.exe
                 )));
             }
@@ -548,7 +549,7 @@ impl Inner {
             if !unlock {
                 if session.channel != Channel::Direct {
                     return Err(Error::Unsupported(
-                        "a relaying connection cannot authenticate".into(),
+                        "cannot authenticate over a relayed connection".into(),
                     ));
                 }
                 match state.vault.state() {
@@ -661,7 +662,9 @@ impl State {
     /// be ahead of the file. Locking drops all of it, and the next unlock
     /// reads the file again.
     fn out_of_step(&mut self) {
-        eprintln!("vaultd: a change to the store failed halfway and was undone; locking");
+        eprintln!(
+            "vaultd: a change to the store failed partway and was rolled back. Locking the store."
+        );
         if self.vault.state() == StoreState::Unlocked {
             self.relock();
         }
@@ -707,7 +710,7 @@ impl State {
     fn throttle(&mut self) -> Result<()> {
         match self.throttled() {
             Some(wait) => Err(Error::RateLimited(format!(
-                "too many failed attempts; try again in {wait} s"
+                "too many failed attempts. Try again in {wait} s."
             ))),
             None => Ok(()),
         }
@@ -741,15 +744,15 @@ impl State {
         kdf: KdfParams,
     ) -> Result<Reply> {
         if self.vault.state() != StoreState::Uninitialised {
-            return Err(Error::Exists("store"));
+            return Err(Error::Exists("the store"));
         }
         if session.channel != Channel::Direct {
             return Err(Error::Unsupported(
-                "a relaying connection cannot create the store".into(),
+                "cannot create the store over a relayed connection".into(),
             ));
         }
         if password.is_empty() {
-            return Err(Error::invalid("the password is empty"));
+            return Err(Error::invalid("the password must not be empty"));
         }
         let created = self.cx(session, caller).record("Init", "ok");
         let (recovery_code, default_collection) = self.atomically(|state| {
@@ -777,7 +780,7 @@ impl State {
         self.require_unlocked()?;
         cx.require_fresh()?;
         if password.is_empty() {
-            return Err(Error::invalid("the password is empty"));
+            return Err(Error::invalid("the password must not be empty"));
         }
         let changed = cx.record("SetPassword", "ok");
         self.atomically(|state| {
@@ -1025,7 +1028,7 @@ impl State {
     fn may_assign(&self, cx: &Cx<'_>) -> Result<()> {
         if cx.session.channel != Channel::Direct {
             return Err(Error::Unsupported(
-                "a relaying connection cannot hand out permissions".into(),
+                "cannot add grants over a relayed connection".into(),
             ));
         }
         self.require_unlocked()?;
@@ -1042,7 +1045,7 @@ impl State {
     pub(crate) fn require_root(&self, cx: &Cx<'_>) -> Result<()> {
         if self.apart && !cx.session.admin {
             return Err(Error::Denied(
-                "the system keeps this store, and this is done as root: \
+                "this store is in system mode, so this must be run as root: \
                  sudo vaultctl --owner USER ..."
                     .into(),
             ));
@@ -1058,7 +1061,7 @@ impl State {
     ) -> Result<GrantInfo> {
         self.may_assign(cx)?;
         if new.ops == Ops::default() {
-            return Err(Error::invalid("a permission allows at least one thing"));
+            return Err(Error::invalid("a grant must allow at least one operation"));
         }
         let exists = match &new.object {
             ObjectMatch::Item(id) => self.vault.db().item(id)?.is_some(),
@@ -1171,10 +1174,10 @@ impl State {
             record.items.push(*id);
             record.collection = Some(collection);
             record.op = Some(Op::Read);
-            note(&mut record, "a key the core signs with");
+            note(&mut record, "SSH private key");
             self.log(record);
             return Err(Error::Denied(
-                "this is a key the core signs with; it is given to nobody".into(),
+                "this is an SSH private key. vaultd signs with it and never releases it.".into(),
             ));
         }
         let verdict = self.authorize(cx, "GetSecret", id, &collection, Op::Read)?;
@@ -1475,7 +1478,7 @@ impl State {
         let ops = request.ops.list();
         if request.items.is_empty() || request.items.len() > MAX_BATCH {
             return Err(Error::invalid(format!(
-                "a request names 1 to {MAX_BATCH} items"
+                "a request must name between 1 and {MAX_BATCH} items"
             )));
         }
         if ops.is_empty() {

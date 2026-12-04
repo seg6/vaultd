@@ -161,7 +161,7 @@ impl Audit {
             detail: None,
         };
         record.detail = Some(format!(
-            "{removed} records up to number {} removed",
+            "removed {removed} records up to record {}",
             last_old.seq
         ));
         self.append(vault, &record)?;

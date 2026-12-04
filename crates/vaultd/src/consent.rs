@@ -599,7 +599,7 @@ impl State {
         pending.key_use = key_use;
         if let Some(wait) = self.consents.cooling(&pending.cooldown_key(), now) {
             return Err(Error::RateLimited(format!(
-                "the last request was turned down; ask again in {wait} s"
+                "the last request was declined. Try again in {wait} s."
             )));
         }
         let own = self
@@ -610,7 +610,7 @@ impl State {
             .count();
         if self.consents.pending.len() >= MAX_PENDING || own >= MAX_PER_PROCESS {
             return Err(Error::RateLimited(
-                "too many requests are waiting for an answer".into(),
+                "too many consent requests are pending".into(),
             ));
         }
         let info = pending.info(ConsentState::Pending, Vec::new(), None);
@@ -791,7 +791,7 @@ impl State {
         };
         if pending.sink.id() != cx.session.sink.id() {
             return Err(Error::Denied(
-                "a request is withdrawn on the connection that made it".into(),
+                "a consent request can only be cancelled on the connection that made it".into(),
             ));
         }
         let pending = self.take_pending(id).expect("found above");
@@ -800,7 +800,7 @@ impl State {
             ConsentState::Dismissed,
             Vec::new(),
             None,
-            "withdrawn by the requester",
+            "cancelled by the requester",
             true,
         );
         Ok(Reply::Consent(info))
@@ -999,7 +999,7 @@ impl Inner {
     ) -> Result<Reply> {
         if session.channel != Channel::Direct {
             return Err(Error::Unsupported(
-                "a relaying connection cannot answer for the user".into(),
+                "cannot answer consent requests over a relayed connection".into(),
             ));
         }
         let by = file_name(&caller.subject.exe);
@@ -1025,7 +1025,7 @@ impl Inner {
             }
             if let Some(wait) = state.throttled() {
                 return Err(Error::RateLimited(format!(
-                    "too many failed attempts; try again in {wait} s"
+                    "too many failed attempts. Try again in {wait} s."
                 )));
             }
         }
@@ -1045,7 +1045,7 @@ impl Inner {
         self.wake.notify_all();
         match checked? {
             Checked::Throttled(wait) => Err(Error::RateLimited(format!(
-                "too many failed attempts; try again in {wait} s"
+                "too many failed attempts. Try again in {wait} s."
             ))),
             Checked::Wrong => Err(Error::Denied("wrong password".into())),
             Checked::Gone => Err(Error::NotFound("consent request")),
@@ -1095,7 +1095,7 @@ impl Inner {
             op: None,
             level: Some(Level::Password),
             grant: None,
-            detail: Some(format!("wrong password; {how}")),
+            detail: Some(format!("wrong password, {how}")),
         };
         let was_locked = state.vault.state() == StoreState::Locked;
         let accepted = match master {
@@ -1147,7 +1147,7 @@ impl Inner {
                 ConsentState::Denied,
                 Vec::new(),
                 None,
-                "the requester changed while the user was asked",
+                "the requesting process changed before the request was answered",
                 false,
             );
             return Ok(Checked::Done(info));
@@ -1214,7 +1214,7 @@ impl Inner {
                     ConsentState::Dismissed,
                     Vec::new(),
                     None,
-                    "the request could not be carried out",
+                    "the request failed",
                     false,
                 );
                 Err(err)
@@ -1294,7 +1294,9 @@ fn await_prompter(inner: &Inner, job: &Job, wait: Duration) -> io::Result<UnixSt
             break Err(io::Error::other("no prompt connected in time"));
         }
         if state.consents.shutdown || state.consents.get(&job.id).is_none() {
-            break Err(io::Error::other("the request ended before a prompt came"));
+            break Err(io::Error::other(
+                "the request ended before a prompt connected",
+            ));
         }
         state = inner
             .wake
@@ -1333,7 +1335,7 @@ fn show(inner: &Inner, job: Job) {
     let (ours, running) = match launched {
         Ok(launched) => launched,
         Err(err) => {
-            eprintln!("vaultd: no prompt for a request: {err}");
+            eprintln!("vaultd: cannot show a prompt for a consent request: {err}");
             inner.lock().cannot_show(&job.id);
             return;
         }
@@ -1361,13 +1363,13 @@ fn show(inner: &Inner, job: Job) {
         if status == Some(i32::from(EXIT_NO_DISPLAY)) {
             state.cannot_show(&job.id);
         } else if let Some(pending) = state.take_pending(&job.id) {
-            eprintln!("vaultd: the prompter ended without an answer (status {status:?})");
+            eprintln!("vaultd: the prompter exited without an answer (status {status:?})");
             state.finish(
                 pending,
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                "the prompt ended without an answer",
+                "the prompt exited without an answer",
                 true,
             );
         }
@@ -1465,7 +1467,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             }
             Err(err) => {
                 eprintln!("vaultd: a consent request failed: {err}");
-                dismiss("the request could not be carried out");
+                dismiss("the request failed");
                 tell(PromptVerdict::Closed);
                 return End::Settled;
             }
