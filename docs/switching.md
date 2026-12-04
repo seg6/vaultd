@@ -103,7 +103,7 @@ system, and a file of the same name in your own directory is used instead
 of it. Put vaultd's there:
 
 ```sh
-install -Dm644 dist/dbus/org.freedesktop.secrets.service \
+install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
     -t ~/.local/share/dbus-1/services
 ```
 
@@ -231,8 +231,8 @@ busctl --user status org.freedesktop.secrets | grep -E '^(PID|Comm)='
 
 names `vault-session`.
 
-For sandboxed programs, put the line from `dist/portal/vaultd-portals.conf`
-into `~/.config/xdg-desktop-portal/portals.conf`, so the portal asks vaultd
+For sandboxed programs, put the line from
+`/usr/share/vaultd/vaultd-portals.conf` into `~/.config/xdg-desktop-portal/portals.conf`, so the portal asks vaultd
 for their keys, and restart the portal
 (`systemctl --user restart xdg-desktop-portal`). The portal reads one such
 file and no other: if you do not have one yet, start from a copy of your
@@ -240,7 +240,11 @@ desktop's (`/usr/share/xdg-desktop-portal/gnome-portals.conf`,
 `kde-portals.conf`, `sway-portals.conf` and so on), or every other portal
 choice your desktop made is lost.
 
-To have logging in open the store, see the README on the PAM module.
+To have logging in open the store, see the [guide](guide.md#unlocking).
+
+`vaultctl doctor` looks over all of this and says what is still wrong: who
+has the name, whom the bus would start for it, which units are on, and
+whether another keyring is still set to start.
 
 ## Importing later
 
