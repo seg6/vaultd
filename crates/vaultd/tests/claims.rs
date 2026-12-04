@@ -1,0 +1,779 @@
+//! The three things design.md section 1 says user mode gives, one test
+//! each, named after the claim.
+//!
+//! The server runs inside the test process, so the program that asks is
+//! the test binary: a user binary, known by its digest. What these tests
+//! cannot show is in the same section of the design, under "What user mode
+//! does not give": above all, putting an older copy of the database back.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vaultd::consent::Settings;
+use vaultd::core::{Config, Core};
+use vaultd::crypto::KdfParams;
+use vaultd::server;
+use vaultd_proto::*;
+
+struct Daemon {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    /// A store with password "pw" and the connection that created it.
+    fn initialised(name: &str) -> (Daemon, Client) {
+        Daemon::taking_relays_from(name, vec![std::env::current_exe().unwrap()])
+    }
+
+    /// The same, with a say in which programs may speak for others.
+    fn taking_relays_from(name: &str, relayers: Vec<PathBuf>) -> (Daemon, Client) {
+        let dir = std::env::temp_dir().join(format!("vaultd-claim-{name}-{}", Id::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let core = Core::open(
+            &dir.join("data"),
+            Config {
+                kdf: Some(KdfParams::TESTING),
+                journal: None,
+                relayers,
+                audit_keep: None,
+                consent: Settings::default(),
+            },
+        )
+        .unwrap();
+        let listener = server::listen(&socket).unwrap();
+        std::thread::spawn(move || server::serve(listener, Arc::new(core)));
+        let daemon = Daemon { dir, socket };
+        let mut client = daemon.connect();
+        client
+            .call(Call::Init(Init {
+                password: Secret::from("pw"),
+            }))
+            .unwrap();
+        (daemon, client)
+    }
+
+    fn connect(&self) -> Client {
+        Client::connect(&self.socket, "test").unwrap().0
+    }
+
+    /// The database file, opened the way any program of the user can.
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.join("data/store.db")).unwrap()
+    }
+
+    /// Everything the store keeps on disk, as bytes.
+    fn on_disk(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join("data")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                bytes.extend(std::fs::read(path).unwrap());
+            }
+        }
+        bytes
+    }
+
+    fn file(&self, name: &str) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(name))
+            .unwrap()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn add(client: &mut Client, collection: &str, service: &str, secret: &str) -> Id {
+    let call = Call::CreateItem(CreateItem {
+        collection: CollectionRef::Alias(collection.into()),
+        label: format!("The {service} account"),
+        attrs: BTreeMap::from([("service".to_owned(), service.to_owned())]),
+        secret: Secret::from(secret),
+        content_type: "text/plain".into(),
+        replace: false,
+    });
+    match client.call(call).unwrap() {
+        Reply::Item(item) => item.id,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn read(client: &mut Client, id: Id) -> Result<String, ErrorBody> {
+    match client.call(Call::GetSecret(ById { id })) {
+        Ok(Reply::Secret(reply)) => Ok(String::from_utf8(reply.secret.expose().to_vec()).unwrap()),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn code(result: Result<Reply, ClientError>) -> ErrorCode {
+    match result {
+        Err(ClientError::Server(body)) => body.code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn authenticate(client: &mut Client) {
+    client
+        .call(Call::Authenticate(Authenticate {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+}
+
+fn grants(client: &mut Client) -> Vec<GrantInfo> {
+    match client.call(Call::ListGrants).unwrap() {
+        Reply::Grants(grants) => grants,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Takes away what the test binary got for creating the items, so it is a
+/// program the store has never seen.
+fn revoke_all(client: &mut Client) {
+    for grant in grants(client) {
+        client
+            .call(Call::RevokeGrant(ById { id: grant.id }))
+            .unwrap();
+    }
+}
+
+fn audit(client: &mut Client) -> Vec<AuditRecord> {
+    match client
+        .call(Call::AuditTail(AuditTail { count: 1000 }))
+        .unwrap()
+    {
+        Reply::Audit(entries) => entries.into_iter().map(|entry| entry.record).collect(),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn set_policy(client: &mut Client, rules: Vec<Rule>) -> Result<Reply, ClientError> {
+    client.call(Call::SetPolicy(SetPolicy {
+        policy: Policy { rules },
+    }))
+}
+
+/// A rule for every program, every collection and every operation.
+fn rule(action: Action, notify: bool) -> Rule {
+    Rule {
+        subject: SubjectRule::default(),
+        object: ObjectRule::default(),
+        op: None,
+        channel: None,
+        action,
+        level: None,
+        max_lifetime: None,
+        notify,
+    }
+}
+
+fn export(client: &mut Client, file: &File) -> Result<Reply, ClientError> {
+    client.call_with_fd(
+        Call::Export(Export { passphrase: None }),
+        Some(file.as_fd()),
+    )
+}
+
+fn lock_and_unlock(client: &mut Client) -> Result<Reply, ClientError> {
+    client.call(Call::Lock).unwrap();
+    client.call(Call::Unlock(Unlock {
+        credential: Credential::Password(Secret::from("pw")),
+    }))
+}
+
+/// "A process that simply asks for every secret gets nothing without the
+/// store password or a hardware touch."
+#[test]
+fn a_process_that_simply_asks_for_every_secret_gets_nothing_without_the_store_password() {
+    let (daemon, mut owner) = Daemon::initialised("asks");
+    owner
+        .call(Call::CreateCollection(CreateCollection {
+            label: "Work".into(),
+            metadata: MetadataMode::Private,
+            alias: Some("work".into()),
+        }))
+        .unwrap();
+    let secrets = [
+        ("default", "mail", "canary-4f1c9a-mail"),
+        ("default", "bank", "canary-4f1c9a-bank"),
+        ("work", "vpn", "canary-4f1c9a-vpn"),
+        ("work", "deploy", "canary-4f1c9a-deploy"),
+    ];
+    let ids: Vec<Id> = secrets
+        .iter()
+        .map(|(collection, service, secret)| add(&mut owner, collection, service, secret))
+        .collect();
+    revoke_all(&mut owner);
+    drop(owner);
+
+    // The program that asks: it knows the protocol and nothing else.
+    let mut asker = daemon.connect();
+    let refused = |result: Result<Reply, ClientError>| {
+        let code = code(result);
+        assert!(
+            matches!(code, ErrorCode::NeedsConsent | ErrorCode::Denied),
+            "{code:?}"
+        );
+    };
+
+    // It can find out that items exist, and nothing about them.
+    for collection in ["default", "work"] {
+        let Reply::Items(items) = asker
+            .call(Call::ListItems(ListItems {
+                collection: CollectionRef::Alias(collection.into()),
+            }))
+            .unwrap()
+        else {
+            panic!("no items");
+        };
+        assert_eq!(items.len(), 2);
+        for item in items {
+            assert_eq!(item.access, Access::Ask);
+            assert!(item.meta.is_none(), "{:?}", item.meta);
+        }
+    }
+
+    // Asking for each secret.
+    for id in &ids {
+        let refusal = read(&mut asker, *id).unwrap_err();
+        assert_eq!(refusal.code, ErrorCode::NeedsConsent);
+        assert_eq!(refusal.level, Some(Level::Password));
+    }
+    // Asking for all of them at once, in the clear or as a backup under a
+    // passphrase of its own choosing.
+    let dump = daemon.file("dump");
+    refused(export(&mut asker, &dump));
+    refused(asker.call_with_fd(
+        Call::Export(Export {
+            passphrase: Some(Secret::from("mine")),
+        }),
+        Some(dump.as_fd()),
+    ));
+    assert_eq!(dump.metadata().unwrap().len(), 0);
+    // Giving itself permission, in each of the ways there are.
+    let wants = RequestAccess {
+        items: ids.clone(),
+        ops: Ops::READ,
+        lifetime: Lifetime::Persistent,
+    };
+    refused(asker.call(Call::RequestAccess(wants.clone())));
+    refused(asker.call(Call::AddGrant(AddGrant {
+        exe: std::env::current_exe().unwrap().display().to_string(),
+        object: ObjectMatch::Item(ids[0]),
+        ops: Ops::ALL,
+    })));
+    refused(set_policy(&mut asker, vec![rule(Action::Allow, false)]));
+    refused(asker.call(Call::ListGrants));
+    // Asking the user and answering in the user's place: without the
+    // password that is a no, and a wrong one is a wrong one.
+    let Reply::Consent(asked) = asker
+        .call(Call::StartConsent(StartConsent {
+            what: ConsentWhat::Access(wants),
+            display: BTreeMap::new(),
+        }))
+        .unwrap()
+    else {
+        panic!("not a consent request");
+    };
+    assert_eq!(asked.state, ConsentState::Pending);
+    assert_eq!(
+        code(asker.call(Call::AnswerConsent(AnswerConsent {
+            id: asked.id,
+            password: Some(Secret::from("guess")),
+            lifetime: Some(Lifetime::Persistent),
+        }))),
+        ErrorCode::Denied
+    );
+    for id in &ids {
+        assert!(read(&mut asker, *id).is_err());
+    }
+
+    // Not asking at all and reading the files instead: every secret is
+    // there, and none of them in a form that says anything.
+    let disk = daemon.on_disk();
+    assert!(disk.len() > 4096);
+    for (_, service, secret) in secrets {
+        for needle in [
+            secret.as_bytes(),
+            format!("The {service} account").as_bytes(),
+        ] {
+            assert!(
+                !disk.windows(needle.len()).any(|window| window == needle),
+                "{} is on disk in the clear",
+                String::from_utf8_lossy(needle)
+            );
+        }
+    }
+
+    // Nothing above left anything behind for a later try.
+    let mut again = daemon.connect();
+    for id in &ids {
+        assert_eq!(
+            read(&mut again, *id).unwrap_err().code,
+            ErrorCode::NeedsConsent
+        );
+    }
+
+    // What it was missing all along.
+    authenticate(&mut asker);
+    for (id, (_, _, secret)) in ids.iter().zip(secrets) {
+        assert_eq!(read(&mut asker, *id).unwrap(), secret);
+    }
+}
+
+/// "Every release of a secret is attributed, logged and optionally
+/// notified."
+///
+/// The notice is a mark on the record, which the journal carries at a
+/// higher priority; nothing is shown on the desktop yet.
+#[test]
+fn every_release_of_a_secret_is_attributed_logged_and_optionally_notified() {
+    let (daemon, mut owner) = Daemon::initialised("release");
+    let id = add(&mut owner, "default", "mail", "hunter2");
+    let me = std::env::current_exe().unwrap().display().to_string();
+    let mut released = 0;
+
+    // The last record has to be about this release, and say who got it.
+    let last = |owner: &mut Client, event: &str, outcome: &str| {
+        let record = audit(owner).pop().unwrap();
+        assert_eq!(
+            (record.event.as_str(), record.outcome.as_str()),
+            (event, outcome),
+            "{record:?}"
+        );
+        let subject = record.subject.as_ref().expect("a record without a subject");
+        assert_eq!(subject.exe, me);
+        assert_eq!(subject.pid, std::process::id());
+        assert_eq!(subject.class, Class::UserBinary);
+        assert!(subject.sha256.is_some());
+        assert_ne!(subject.instance, 0);
+        assert_eq!(record.channel, Some(Channel::Direct));
+        record
+    };
+    let about_the_item = |record: &AuditRecord| {
+        assert_eq!(record.items, [id]);
+        assert!(record.collection.is_some());
+        assert_eq!(record.op, Some(Op::Read));
+    };
+    let detail = |record: &AuditRecord| record.detail.clone().unwrap_or_default();
+
+    // Released on a standing permission: the record names it.
+    let mut reader = daemon.connect();
+    assert_eq!(read(&mut reader, id).unwrap(), "hunter2");
+    released += 1;
+    let record = last(&mut owner, "GetSecret", "released");
+    about_the_item(&record);
+    assert_eq!(record.grant, Some(grants(&mut owner)[0].id));
+    assert!(!detail(&record).contains("notify"));
+
+    // A refusal is logged the same way.
+    revoke_all(&mut owner);
+    assert!(read(&mut reader, id).is_err());
+    let record = last(&mut owner, "GetSecret", "needs-consent");
+    about_the_item(&record);
+
+    // Released for the password.
+    authenticate(&mut reader);
+    assert_eq!(read(&mut reader, id).unwrap(), "hunter2");
+    released += 1;
+    let record = last(&mut owner, "GetSecret", "released");
+    about_the_item(&record);
+    assert_eq!((record.grant, record.level), (None, Some(Level::Password)));
+    assert!(detail(&record).contains("password presented"), "{record:?}");
+
+    // Released because policy says so, and policy asks for a notice.
+    set_policy(&mut owner, vec![rule(Action::Allow, true)]).unwrap();
+    let mut another = daemon.connect();
+    assert_eq!(read(&mut another, id).unwrap(), "hunter2");
+    released += 1;
+    let record = last(&mut owner, "GetSecret", "released");
+    about_the_item(&record);
+    assert_eq!(record.grant, None);
+    assert!(detail(&record).contains("allowed by policy"), "{record:?}");
+    assert!(detail(&record).contains("notify"), "{record:?}");
+
+    // Everything at once, in the clear.
+    let dump = daemon.file("dump");
+    export(&mut owner, &dump).unwrap();
+    assert!(dump.metadata().unwrap().len() > 0);
+    let record = last(&mut owner, "Export", "ok");
+    assert!(detail(&record).contains("in the clear"), "{record:?}");
+    assert!(detail(&record).contains("1 items"), "{record:?}");
+
+    // No record, no secret: while the log cannot be written to, nothing is
+    // released, one at a time or all at once.
+    let db = daemon.database();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON audit
+         BEGIN SELECT RAISE(ABORT, 'the log is full'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        read(&mut another, id).unwrap_err().code,
+        ErrorCode::Internal
+    );
+    let unlogged = daemon.file("unlogged");
+    assert_eq!(code(export(&mut owner, &unlogged)), ErrorCode::Internal);
+    assert_eq!(unlogged.metadata().unwrap().len(), 0);
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    assert_eq!(read(&mut another, id).unwrap(), "hunter2");
+    released += 1;
+
+    // As many releases in the log as there were, and a log that is whole.
+    let log = audit(&mut owner);
+    let logged = log
+        .iter()
+        .filter(|record| record.event == "GetSecret" && record.outcome == "released")
+        .count();
+    assert_eq!(logged, released);
+    let Reply::AuditVerify(verified) = owner.call(Call::AuditVerify).unwrap() else {
+        panic!("not a verdict on the log");
+    };
+    assert!(verified.ok, "{verified:?}");
+}
+
+/// "Grants and policy cannot be forged without the master key."
+///
+/// Forged means made up, altered or moved. Putting a row back that the
+/// store itself once wrote is going back in time, which user mode does not
+/// prevent and the design says so.
+#[test]
+fn grants_and_policy_cannot_be_forged_without_the_master_key() {
+    let (daemon, mut owner) = Daemon::initialised("forge");
+    let id = add(&mut owner, "default", "mail", "hunter2");
+    // A second store with the same password, as a source of rows that some
+    // master key did sign.
+    let (other, mut its_owner) = Daemon::initialised("forge-source");
+    add(&mut its_owner, "default", "mail", "other");
+    set_policy(&mut its_owner, vec![rule(Action::Allow, false)]).unwrap();
+
+    let db = daemon.database();
+    let rows = |db: &rusqlite::Connection| -> Vec<(Vec<u8>, Vec<u8>)> {
+        db.prepare("SELECT id, ct FROM grants")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let genuine = rows(&db);
+    let foreign = rows(&other.database());
+    assert_eq!((genuine.len(), foreign.len()), (1, 1));
+    revoke_all(&mut owner);
+    assert!(rows(&db).is_empty());
+
+    // The test binary is a stranger now, and wants to stop being one.
+    let mut stranger = daemon.connect();
+    let still_a_stranger = |stranger: &mut Client| {
+        assert_eq!(
+            read(stranger, id).unwrap_err().code,
+            ErrorCode::NeedsConsent
+        );
+    };
+    still_a_stranger(&mut stranger);
+
+    // A permission made up from nothing, the revoked one under another
+    // name, and one another store wrote for this same program.
+    db.execute(
+        "INSERT INTO grants (id, version, ct) VALUES (randomblob(16), 0, randomblob(120))",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO grants (id, version, ct) VALUES (randomblob(16), 0, ?1)",
+        [&genuine[0].1],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO grants (id, version, ct) VALUES (?1, 0, ?2)",
+        [&foreign[0].0, &foreign[0].1],
+    )
+    .unwrap();
+    // Permissions are read when the store is opened.
+    lock_and_unlock(&mut owner).unwrap();
+    still_a_stranger(&mut stranger);
+    assert!(grants(&mut owner).is_empty());
+    let Reply::Check(found) = owner.call(Call::Check).unwrap() else {
+        panic!("not a check");
+    };
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|problem| problem.contains("3 standing permissions do not decrypt")),
+        "{:?}",
+        found.problems
+    );
+    db.execute("DELETE FROM grants", []).unwrap();
+
+    // A policy that lets everyone in: made up, and then the one the other
+    // store really has. A store whose policy it cannot trust does not
+    // open, and does not fall back to a policy it can make up itself.
+    let (generation, allow_all): (i64, Vec<u8>) = other
+        .database()
+        .query_row(
+            "SELECT generation, ct FROM sealed WHERE name = 'policy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let refuses_to_open = |owner: &mut Client, stranger: &mut Client| {
+        assert_eq!(code(lock_and_unlock(owner)), ErrorCode::Internal);
+        assert_eq!(read(stranger, id).unwrap_err().code, ErrorCode::Locked);
+    };
+    db.execute(
+        "INSERT INTO sealed (name, generation, ct) VALUES ('policy', 1, randomblob(200))",
+        [],
+    )
+    .unwrap();
+    refuses_to_open(&mut owner, &mut stranger);
+    db.execute(
+        "UPDATE sealed SET generation = ?1, ct = ?2 WHERE name = 'policy'",
+        rusqlite::params![generation, allow_all],
+    )
+    .unwrap();
+    refuses_to_open(&mut owner, &mut stranger);
+    db.execute("DELETE FROM sealed WHERE name = 'policy'", [])
+        .unwrap();
+    lock_and_unlock(&mut owner).unwrap();
+    still_a_stranger(&mut stranger);
+
+    // The store's own policy, altered: a deny that someone wants gone.
+    set_policy(&mut owner, vec![rule(Action::Deny, false)]).unwrap();
+    assert_eq!(read(&mut owner, id).unwrap_err().code, ErrorCode::Denied);
+    db.execute(
+        "UPDATE sealed SET generation = generation + 1 WHERE name = 'policy'",
+        [],
+    )
+    .unwrap();
+    refuses_to_open(&mut owner, &mut stranger);
+    db.execute(
+        "UPDATE sealed SET generation = generation - 1,
+             ct = substr(ct, 1, length(ct) - 1) || x'00' WHERE name = 'policy'",
+        [],
+    )
+    .unwrap();
+    refuses_to_open(&mut owner, &mut stranger);
+}
+
+/// A rule can be about one collection, by its alias. Which collection has
+/// the alias is written inside the collections, sealed; the copy of it
+/// that a locked store goes by is in the clear, and is not believed once
+/// the store is open.
+#[test]
+fn a_rule_about_one_collection_cannot_be_pointed_at_another() {
+    let (daemon, mut owner) = Daemon::initialised("alias");
+    owner
+        .call(Call::CreateCollection(CreateCollection {
+            label: "Scratch".into(),
+            metadata: MetadataMode::Private,
+            alias: Some("scratch".into()),
+        }))
+        .unwrap();
+    let guarded = add(&mut owner, "default", "mail", "hunter2");
+    let open = add(&mut owner, "scratch", "notes", "nothing much");
+    revoke_all(&mut owner);
+    let mut anyone = rule(Action::Allow, false);
+    anyone.object.collection = Some(vec!["scratch".into()]);
+    set_policy(&mut owner, vec![anyone]).unwrap();
+
+    let mut stranger = daemon.connect();
+    assert_eq!(read(&mut stranger, open).unwrap(), "nothing much");
+    assert_eq!(
+        read(&mut stranger, guarded).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+
+    // Someone who can write the file says the guarded collection is the
+    // one called "scratch".
+    let db = daemon.database();
+    let moved = db
+        .execute(
+            "UPDATE aliases SET collection_id =
+                 (SELECT collection_id FROM aliases WHERE name = 'default')
+             WHERE name = 'scratch'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(moved, 1);
+    assert_eq!(
+        read(&mut stranger, guarded).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+    // And what a program stores under that name still goes where the
+    // owner put the name.
+    let stored = add(&mut owner, "scratch", "more", "notes");
+    let Reply::Collections(collections) = owner.call(Call::ListCollections).unwrap() else {
+        panic!("not a list");
+    };
+    let scratch = collections
+        .iter()
+        .find(|collection| collection.label.as_deref() == Some("Scratch"))
+        .unwrap();
+    assert_eq!(scratch.aliases, ["scratch"]);
+    assert_eq!(scratch.items, 2);
+    assert_eq!(read(&mut stranger, stored).unwrap(), "notes");
+
+    let Reply::Check(found) = owner.call(Call::Check).unwrap() else {
+        panic!("not a check");
+    };
+    assert!(
+        found
+            .problems
+            .iter()
+            .any(|problem| problem.contains("the table of aliases")),
+        "{:?}",
+        found.problems
+    );
+    // Opening the store writes the table again from what is sealed.
+    lock_and_unlock(&mut owner).unwrap();
+    let Reply::Check(found) = owner.call(Call::Check).unwrap() else {
+        panic!("not a check");
+    };
+    assert!(found.problems.is_empty(), "{:?}", found.problems);
+    assert_eq!(
+        read(&mut stranger, guarded).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+}
+
+/// The process that got as far as the program it was started to be, and
+/// the socket it opened to the core before that.
+fn connected_then_became(program: &str, socket: &Path) -> (Child, UnixStream) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let path = socket.as_os_str().as_bytes().to_vec();
+    let mut command = Command::new(program);
+    command.arg("30").stdout(Stdio::null());
+    // SAFETY: between fork and exec the child makes system calls only, on
+    // memory that was set up before the fork.
+    unsafe {
+        command.pre_exec(move || {
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in address.sun_path.iter_mut().zip(&path) {
+                *to = *from as libc::c_char;
+            }
+            let sock = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let connected = libc::connect(
+                sock,
+                (&raw const address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            if sock < 0 || connected != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The connection goes to whoever started this process.
+            frame::send(theirs.as_fd(), b"", Some(BorrowedFd::borrow_raw(sock)))
+        });
+    }
+    let child = command.spawn().unwrap();
+    let handed = frame::recv(ours.as_fd()).unwrap().unwrap();
+    // Until the child runs the program and no longer this test.
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let exe = format!("/proc/{}/exe", child.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_link(&exe).is_ok_and(|exe| exe == own) {
+        assert!(Instant::now() < deadline, "the child never started");
+        thread::sleep(Duration::from_millis(1));
+    }
+    (child, UnixStream::from(handed.fd.unwrap()))
+}
+
+/// What the first claim rests on: a program is taken for what it is. Not
+/// for a program it says it speaks for, and not for a program it started
+/// and left holding the connection.
+#[test]
+fn a_program_cannot_pass_for_another_on_the_cores_socket() {
+    // The front end of this core is some other program, as it is for
+    // every program but the front end itself.
+    let front_end = PathBuf::from("/usr/lib/vaultd-test/not-this-test");
+    let (daemon, mut owner) = Daemon::taking_relays_from("pass-for", vec![front_end]);
+    let id = add(&mut owner, "default", "mail", "hunter2");
+    revoke_all(&mut owner);
+    // A program that has permission, to pass for.
+    owner
+        .call(Call::AddGrant(AddGrant {
+            exe: "/usr/bin/sleep".into(),
+            object: ObjectMatch::Item(id),
+            ops: Ops::READ,
+        }))
+        .unwrap();
+
+    // Saying "I pass on what others ask" and naming a process that has
+    // permission: only the front end is believed.
+    match Client::connect_on(&daemon.socket, "relay", Channel::Relayed) {
+        Err(ClientError::Server(body)) => {
+            assert_eq!(body.code, ErrorCode::Denied);
+            assert!(body.msg.contains("front end"), "{}", body.msg);
+        }
+        other => panic!("taken for a front end: {:?}", other.map(|(_, hello)| hello)),
+    }
+
+    // Opening the connection, handing it on and then becoming the program
+    // that has permission. The kernel names that program as the peer of
+    // the connection from then on; the requests are still written here.
+    let (mut sleep, connection) = connected_then_became("/usr/bin/sleep", &daemon.socket);
+    let (mut borrowed, _) = Client::over(connection, "borrowed", Channel::Direct).unwrap();
+    let Reply::Whoami(me) = borrowed.call(Call::Whoami).unwrap() else {
+        panic!("not a subject");
+    };
+    assert_eq!(
+        me.exe,
+        std::env::current_exe().unwrap().display().to_string()
+    );
+    assert_eq!(me.pid, std::process::id());
+    assert_eq!(
+        read(&mut borrowed, id).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+    sleep.kill().unwrap();
+    sleep.wait().unwrap();
+
+    // A connection is one program's. What was established on it, the
+    // password above all, is not there for a second process that got hold
+    // of the socket: its first request ends the connection.
+    let mut mine = daemon.connect();
+    authenticate(&mut mine);
+    assert_eq!(read(&mut mine, id).unwrap(), "hunter2");
+    let request = frame::encode(&Request {
+        id: 7,
+        call: Call::GetSecret(ById { id }),
+    })
+    .unwrap();
+    let sock = mine.as_fd().try_clone_to_owned().unwrap();
+    let mut other = Command::new("/usr/bin/true");
+    // SAFETY: one system call on memory set up before the fork.
+    unsafe {
+        other.pre_exec(move || frame::send(sock.as_fd(), &request, None));
+    }
+    other.status().unwrap();
+    let answer = frame::recv(mine.as_fd()).unwrap().unwrap();
+    let answer: Response = frame::decode(&answer.payload).unwrap();
+    match answer.outcome {
+        Outcome::Err(body) => {
+            assert_eq!(body.code, ErrorCode::Denied);
+            assert!(body.msg.contains("another process"), "{}", body.msg);
+        }
+        Outcome::Ok(reply) => panic!("answered: {reply:?}"),
+    }
+    assert!(frame::recv(mine.as_fd()).unwrap().is_none());
+}
