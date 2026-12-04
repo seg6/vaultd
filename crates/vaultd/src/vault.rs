@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
     Attrs, BackupCollection, BackupItem, CollectionInfo, CollectionRef, Credential, Id, ItemMeta,
-    MetadataMode, Protection, Secret, StoreState,
+    MAX_COLLECTIONS, MetadataMode, Protection, Secret, StoreState,
 };
 use zeroize::Zeroizing;
 
@@ -430,6 +430,11 @@ impl Vault {
                 .map_err(|_| Error::Corrupt("collection key"))?;
             let key = <&[u8; KEY_LEN]>::try_from(&key[..])
                 .map_err(|_| Error::Corrupt("collection key"))?;
+            // More than the core ever writes, and more than there is
+            // memory set aside for.
+            if collections.len() >= MAX_COLLECTIONS {
+                return Err(Error::Corrupt("number of collections"));
+            }
             collections.insert(target, Key::from_bytes(key));
         }
 
@@ -533,6 +538,11 @@ impl Vault {
         }
         if self.db.collection(&id)?.is_some() {
             return Err(Error::Exists("collection"));
+        }
+        if self.db.collection_count()? >= MAX_COLLECTIONS as u64 {
+            return Err(Error::invalid(format!(
+                "a store holds {MAX_COLLECTIONS} collections at most"
+            )));
         }
         let key = Key::random();
         let slot_id = Id::random();
@@ -1565,5 +1575,25 @@ pub(crate) mod tests {
         let loaded = vault.grants_load().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, a);
+    }
+    #[test]
+    fn a_store_takes_as_many_collections_as_it_has_memory_for_keys_and_no_more() {
+        let (_dir, mut vault, _code, _default) = new_vault("full");
+        let add = |vault: &mut Vault| vault.create_collection("More", MetadataMode::Private, None);
+        // The default collection is the first.
+        for _ in 1..MAX_COLLECTIONS {
+            add(&mut vault).unwrap();
+        }
+        assert!(matches!(add(&mut vault), Err(Error::Invalid(_))));
+
+        // All of their keys fit when the store is opened again, twice over
+        // while the keys of before are still held.
+        vault.lock();
+        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
+        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
+        let last = vault.list_collections().unwrap().pop().unwrap();
+        vault.delete_collection(&last.id).unwrap();
+        add(&mut vault).unwrap();
+        assert!(matches!(add(&mut vault), Err(Error::Invalid(_))));
     }
 }

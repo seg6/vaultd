@@ -25,6 +25,9 @@ pub const MAX_FRAME: usize = 1 << 20;
 
 /// Largest secret the store keeps: what still fits a frame on its way out.
 pub const MAX_SECRET: usize = MAX_FRAME - 4096;
+/// Collections one store holds. Each has a key of its own that the core
+/// keeps in memory set aside for keys while the store is open.
+pub const MAX_COLLECTIONS: usize = 1024;
 pub const MAX_LABEL: usize = 1024;
 pub const MAX_CONTENT_TYPE: usize = 255;
 pub const MAX_ATTRS: usize = 64;
