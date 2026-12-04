@@ -262,6 +262,10 @@ focus it were not tried.
   top as a floating window but has to be clicked before typing. An ordinary
   Wayland window cannot take focus back; this needs layer-shell on wlroots
   and KDE, and the shell's own prompter on GNOME.
+- **AppImages prompt on every run.** They run from a FUSE mount their own
+  runtime serves, and what a program serves cannot vouch for itself. Not
+  run here; it follows from how the core classifies such a file, which a
+  test covers.
 - **Programs that run on a shared interpreter prompt on every run.** Python
   scripts, and Electron apps that use the system Electron, are the
   interpreter to the core, and an interpreter is only trusted for the life of

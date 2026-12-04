@@ -35,9 +35,10 @@ This is cost and visibility, not an enforced boundary:
 
 Same-user malware can still: replace the daemon's autostart with a look-alike
 and phish the password, copy the encrypted database, pause the daemon and take
-its bus name, roll the database back to an older copy, and act through any
-program that already holds a grant. Section 12 lists which of these system
-mode removes.
+its bus name, roll the database back to an older copy, act through any
+program that already holds a grant, and, where the message bus or a sandbox
+is what says who a program is, pass for another program (section 4.3).
+Section 12 lists which of these system mode removes.
 
 ## 2. Goals and non-goals
 
@@ -126,29 +127,47 @@ Every connection has a channel, fixed at `Hello`:
 
 | Channel | Meaning | Who the subject is | Trust |
 |---|---|---|---|
-| `direct` | The peer is the requester. | The socket peer (`SO_PEERPIDFD`). | Attribution. |
-| `relayed` | The peer forwards requests for others. | The process behind the pidfd attached to each request. | Attribution. |
+| `direct` | The peer is the requester. | The process that wrote the request (`SCM_PIDFD`). | Attribution. |
+| `relayed` | The peer forwards requests for others. Only the front end installed with the core may. | The process behind the pidfd attached to each request. | Attribution, as good as the front end's source for it (4.3). |
 | `helper` | The peer is the setgid helper (system mode). | The helper's reported invoker. | Kernel-verified channel. |
 
-Policy can match on channel. In user mode `direct` and `relayed` are
-self-declared and equally weak. The field exists so rules keep their meaning
-in system mode.
+Policy can match on channel.
+
+The relayed channel is taken from one program only: the front end the core
+was installed with. That is the file named by `--front-end`, by default the
+`vault-session` beside the core, running as a program the core can identify
+(not `opaque`, not an interpreter). Anyone else who says `relayed` is
+refused, at `Hello` and again on every request. Without this any program
+could attach the pidfd of a program that holds a grant and be answered as
+that program.
 
 On a relayed connection a request made for another process carries that
 process's pidfd; a request without one is made by the relay itself. The relay
 is named in the audit record. A relaying connection cannot `Authenticate` or
 `Init`, so one password never stands in for every program behind it.
 
-Every caller has to be a live process of the store's owner. A connection
-whose opener has exited is refused, whoever holds the socket now.
+A connection belongs to one process: the one that wrote its first request.
+The socket has `SO_PASSPIDFD` set, so with everything it reads the core gets
+a pidfd of the process that wrote those bytes, from the kernel. A request
+from any other process ends the connection, and a request pieced together
+from two writers is refused. The process that called `connect()` is not
+asked about at all: it can hand the socket to a child and then turn into a
+program the store trusts. The option has to be on the listening socket
+before a client connects, because a connection takes after its listener as
+it was at that moment; the socket unit sets it (`PassCredentials=yes`) and
+so does the core. A process can name another as the writer only with
+`CAP_SYS_ADMIN` over its PID namespace, which an unprivileged process has
+only inside a user namespace of its own, and a process in one is `opaque`.
+
+Every caller has to be a live process of the store's owner.
 
 ### 4.2 Subject record
 
 For every request that touches a secret the core builds a subject record from
 a pidfd. It never accepts a PID.
 
-1. Obtain the pidfd: `SO_PEERPIDFD` at accept (direct), or the descriptor
-   attached to the request (relayed).
+1. Obtain the pidfd: the one the kernel attached to the request (direct),
+   or the descriptor the front end attached to it (relayed).
 2. `PIDFD_GET_INFO` for pid and credentials (Linux 6.13). On 6.9 to 6.12
    the pid is read from the descriptor's `fdinfo`, and the user from the
    process directory once step 3 has shown it to be the right one. The
@@ -167,15 +186,22 @@ a pidfd. It never accepts a PID.
 | `sandboxed` | Runs inside a Flatpak instance, or in the unit snapd starts an installed snap's programs in. | engine + app id |
 | `user-binary` | Executable under a path the user can write. | digest + path |
 | `interpreter` | Interpreter, shell or generic secret/bus tool. | process instance |
-| `opaque` | Could not be inspected, is being traced, runs a deleted executable, or lives in a foreign mount or user namespace. | process instance |
+| `opaque` | Could not be inspected, is being traced, runs a deleted executable, lives in a foreign mount or user namespace, or runs a file from a file system that a program serves (FUSE). | process instance |
 
 Notes:
 
 - `package` is what lets grants survive rolling updates: the match is package
   name plus path, not digest.
 - The generic-tool list ships with the core (`python*`, `node`, `bash`,
-  `secret-tool`, `busctl`, `vaultctl`, ...). Anyone can drive these, so they
-  never earn an identity of their own.
+  `awk`, `curl`, `socat`, `secret-tool`, `busctl`, `vaultctl`, the dynamic
+  loaders `ld-linux*`, ...). Anyone can drive these, so they never earn an
+  identity of their own. The list is a list: a program that runs what it is
+  handed and is not on it has an identity until it is added.
+- On FUSE the contents of a file are whatever the serving program answers
+  each time it is asked. It can give the kernel one program to run and the
+  core another to take the digest of, so a digest says nothing there. This
+  makes every AppImage `opaque`: it runs from a mount its own runtime
+  serves.
 - Package ownership comes from the package manager's own database, which
   is root-owned: pacman's, dpkg's, or rpm's where rpm keeps it in SQLite
   (Fedora, RHEL 9 and later). The files are read directly; the core runs
@@ -189,9 +215,43 @@ Notes:
   apart, and only if snapd has a snap of that name installed. Any program
   can ask the user's service manager for a scope of that name, so outside
   system mode this says no more than a path does.
-- Everything except `sandboxed` and the `helper` channel is attribution: it
-  is used for display, trust-on-first-use and audit, and can be defeated by a
-  program that injects into or scripts the named executable.
+- All of this is attribution: it is used for display, trust-on-first-use and
+  audit, and can be defeated by a program that injects into or scripts the
+  named executable. Only the `helper` channel of system mode is more.
+
+### 4.3 What an identity is worth
+
+On the core's own socket a program cannot be taken for another: section 4.1.
+Elsewhere the core goes by what something else says, and three of those
+things can be made to say what a program wants. None of them helps a
+program that simply asks. Each lets a program that sets out to borrow
+another program's standing grant do so, and none can be closed from user
+mode.
+
+- **The message bus names whoever opened the connection.** The front end
+  asks the bus for the pidfd of each caller (`GetConnectionCredentials`,
+  `ProcessFD`), and the bus took that when the connection was opened. D-Bus
+  has nothing that says who wrote a message. A program that opens a bus
+  connection, forks, and lets the parent turn into an installed program
+  while the child keeps the connection is that installed program to the
+  bus, and so to the front end and the core. Every Secret Service
+  implementation that tells callers apart has this.
+- **A sandbox is what it says it is.** A Flatpak program is known by the
+  `/.flatpak-info` in its root and a snap by the name of its control group.
+  Any program can start `bwrap` with a file of that name, start an
+  installed Flatpak app's sandbox with a shell in it, or ask the service
+  manager for a scope with a snap's name. So: an application id has to
+  have the shape of one; the prompt says that the name is the sandbox's own
+  word and looks it up only in what Flatpak and snapd export; and policy
+  rules keyed on a path or a package never match a sandboxed subject.
+  Flatpak offers nothing a host process can verify.
+- **The front end is a program of the user's.** Started by someone else with
+  a library preloaded into it, or pointed at a message bus that someone
+  else runs, the installed `vault-session` tells the core whatever it is
+  made to.
+
+Membership of a control group or a unit proves nothing either: a user's
+processes can move between the groups that user was delegated.
 
 ## 5. Core protocol
 
@@ -199,7 +259,12 @@ Notes:
 
 - `AF_UNIX`, `SOCK_STREAM`. User mode path:
   `/run/user/<uid>/vaultd/core.sock` (directory 0700, socket 0600).
-- Frame: 4-byte little-endian length, then one CBOR map. Maximum 1 MiB.
+- Frame: 4-byte little-endian length, then one CBOR map. A request is at
+  most 1 MiB. An answer can be a list of everything in the store and may be
+  up to 64 MiB; one that would be longer is refused with `invalid`, and the
+  connection goes on.
+- At most 128 connections at once, 32 of them from one process, counted by
+  the process that connected.
 - At most one file descriptor per frame, sent with `SCM_RIGHTS` on the
   `sendmsg` that carries the first byte of the frame.
 - Secrets are CBOR byte strings, never text.
@@ -212,6 +277,10 @@ event     { "event": text | { text: map } }
 
 The core never delays a response for user interaction. Anything interactive
 returns at once and completes through an event.
+
+Request ids start at 1. A response with id 0 is the core ending the
+connection and saying why: too many connections, or a request from a process
+the connection does not belong to.
 
 ### 5.2 Errors
 
@@ -447,7 +516,17 @@ Match keys: `subject.class`, `subject.package`, `subject.exe` (glob),
 - The keys that name an identity (`subject.package`, `subject.exe`,
   `subject.app_id`) never match an `opaque` subject. Its executable path is
   whatever its own mount namespace says, and an `allow` rule keyed on a path
-  must not be satisfiable that way.
+  must not be satisfiable that way. For the same reason `subject.package`
+  and `subject.exe` never match a `sandboxed` subject.
+- That cuts both ways: a `deny` rule keyed on an identity does not apply to
+  an `opaque` subject. A rule meant to keep something out is written on
+  class, collection or operation.
+- `subject.app_id` is satisfied by any program that builds a sandbox saying
+  so (section 4.3). An `allow` rule on it allows whoever takes that trouble.
+- `object.collection` takes ids and aliases. While the store is unlocked,
+  which collection has an alias is read from the collections' sealed
+  descriptions, not from the copy the database keeps in the clear for a
+  locked store.
 - `level = "touch"` is rejected until FIDO2 keyslots exist.
 - Storing a new item needs no consent, because it discloses nothing. A `deny`
   rule on `write` still applies.
@@ -499,9 +578,11 @@ SK ──HKDF "audit"──▶ AK   (audit chain)
 
 Primitives: XChaCha20-Poly1305 with random 24-byte nonces, HKDF-SHA256,
 HMAC-SHA256, Argon2id calibrated at setup to about half a second with a floor
-of 64 MiB. Every ciphertext binds the store id, a table tag, the row id and
-the row version as associated data, so rows cannot be swapped or replayed
-across rows.
+of 64 MiB. Every ciphertext binds the store id, a table tag and the row id
+as associated data, so a row cannot be moved to another row or another
+store. The descriptions of collections and items bind the row's version as
+well, which is stored beside them: that catches a ciphertext put under
+another version, not an older row put back whole (section 8.7).
 
 ### 8.2 Schema
 
@@ -576,8 +657,9 @@ transaction. [backup.md](backup.md) describes both files field by field.
 ### 8.7 Known limits
 
 - **Rollback.** In user mode a same-user process can replace the database
-  with an older copy, undoing a revocation. System mode fixes this by file
-  ownership.
+  with an older copy, undoing a revocation. It can also put back one older
+  row: a secret, a grant, a keyslot or the policy as the store once wrote
+  it still checks out. System mode fixes this by file ownership.
 - **Deletion.** A same-user process can delete rows or the file. This is
   denial of service, not disclosure. Deleting the stored policy brings back
   the default rules, which allow nothing without the password; grants are
@@ -587,7 +669,19 @@ transaction. [backup.md](backup.md) describes both files field by field.
   clears it.
 - **Blind index.** Someone holding the database and `service.key` can test
   guesses of attribute values offline. They learn nothing about labels or
-  secrets.
+  secrets. Two items with the same attribute have the same tag, so the
+  database alone shows which items share an attribute, though not which.
+- **Questions.** Any program of the user's can dismiss a question that is
+  waiting, without the password, and several processes together can fill
+  the queue (16 waiting, 4 from one process) or take every connection.
+  Denial of service: the same program can stop the core outright.
+- **Who answers.** A client does not check what is listening on the core's
+  socket. Whatever a program of the user's puts there is handed what the
+  client sends, the login password from the PAM module included.
+- **Copies in memory.** Keys and secrets are kept in memory that is wiped
+  and, where the kernel allows, hidden. Two kinds of intermediate copy are
+  not wiped: what the CBOR decoder buffers for a message with flattened
+  fields, and the big integers of the front end's key exchange.
 
 ## 9. Audit
 
@@ -607,6 +701,11 @@ A secret is released only after its record has been written.
 - In user mode SK is a file the user can read, so the chain catches accidents
   and careless edits, not a same-user program that sets out to forge it. The
   journal copy is the stronger record there.
+- `AuditVerify` checks the records that are there. It cannot tell that
+  records were cut off the end, or that the starting point in
+  `meta.audit_base` was moved forward: for that the log has to be compared
+  with the journal.
+- `notify` on a rule marks the record. Nothing is shown on the desktop yet.
 - Records older than a year are removed (`vaultd --audit-keep-days`; 0 keeps
   everything), when the core starts and about daily after that. The number
   and chain value of the last record removed are kept in `meta.audit_base`,
@@ -891,8 +990,9 @@ Questions that were open while designing, and how they were settled.
 
 **Search while locked.** Kept, through the blind index. The alternative, a
 locked store that reports no matches, makes clients overwrite credentials.
-The index leaks only equality of guessed attribute values, and only to
-someone who has both the database and the service key.
+The index leaks equality of guessed attribute values to someone who has
+both the database and the service key, and which items share an attribute
+to someone who has the database.
 
 **Metadata visibility.** Private by default (section 7). Lookup by exact
 attributes still works for everyone, which is all Secret Service clients need

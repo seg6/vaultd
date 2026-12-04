@@ -26,13 +26,76 @@ machine sleeps and at logout. A store can be backed up, restored, checked
 and written out in the clear ([docs/backup.md](docs/backup.md)), and what
 another keyring holds can be brought over
 ([docs/switching.md](docs/switching.md)). There are no hardware keys yet.
-It has not been through a trial or an outside review: keep a backup of what
-you put in.
+It has not had an external security audit and has not been through a trial
+yet: keep a backup of what you put in.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
 window that looks the same. vaultd makes a program ask and records the
 answer. It cannot stop you from typing the password into the wrong window.
+
+## What it holds to, and what it does not
+
+Three things hold today, and each has a test named after it in
+[crates/vaultd/tests/claims.rs](crates/vaultd/tests/claims.rs):
+
+- A program that simply asks for every secret gets nothing without the
+  store password.
+- Every release of a secret is attributed to a program and logged first: no
+  record, no secret.
+- Permissions and policy cannot be made up, altered or moved from another
+  store without the store's master key.
+
+The core runs as you, and so does everything it is meant to keep out. That
+puts these out of reach for now. A program running as you can still:
+
+- **Show a window that looks like the prompt** and take the password you
+  type into it. On X11 it can also read the keys you type into the real
+  one.
+- **Stand in for vaultd.** It can change the units and the message bus file
+  in your home directory so a look-alike starts in vaultd's place, or stop
+  `vault-session` and take its name on the bus; programs then hand their
+  secrets to whatever answers.
+- **Pass for another program where something other than the kernel says
+  who it is.** On vaultd's own socket every request is tied to the process
+  that wrote it. Over the message bus, which is how nearly every program
+  reaches its secrets, the bus names the process that opened the
+  connection: a program can open one and then become an installed program,
+  while a child of it goes on talking. A Flatpak or Snap program is who its
+  sandbox says it is, and any program can build a sandbox that says
+  anything; the prompt says so when it shows such a name. Either way the
+  program gets what that other program was already allowed, and nothing
+  that still needs your password.
+- **Act through a program that has permission**: attach to it, preload a
+  library into it, start it with other settings, or be an extension of it.
+  Programs that run whatever they are handed (shells, Python, Node) are
+  asked every time for this reason; a browser or an Electron program is
+  not. `vault-session` is such a program too: a copy of it started with a
+  library of someone's own, or on a message bus of someone's own, speaks
+  for whichever program it is told to.
+- **Use a secret once it is out.** What a program was given is in that
+  program's memory and wherever it writes it.
+- **Put an older copy of the database back**, which undoes a revocation or
+  a change of policy, or delete it. Deleting the stored policy alone brings
+  back the default rules, which allow nothing without the password.
+- **Copy the database** and guess at the password elsewhere, at the speed
+  Argon2id allows. With the database and `service.key` it can also test
+  guesses of an item's attributes; that tells it nothing about secrets.
+- **Rewrite the log in the database.** The key that chains the records is a
+  file you can read. The copy in the journal is the one such a program
+  cannot change.
+- **Keep you out** by guessing wrong until the password is throttled, or
+  get in your way by dismissing the questions vaultd asks you.
+- **Read the core's memory if the core was started without its file
+  capability.** `vaultctl doctor` tries this and says so.
+
+Also outside what it does: anything against root or the kernel; telling
+apart two programs inside one sandbox or one interpreter; a hardware key
+(there is none yet); a notice on the desktop when a secret is released
+(the record is marked, nothing pops up yet).
+
+[docs/design.md](docs/design.md) says which of these go away when the core
+runs under a user of its own.
 
 ## Trying it
 
@@ -102,41 +165,63 @@ their executable. [docs/compat.md](docs/compat.md) has what was run where.
 
 ## Installing
 
+From a package, where there is one for your distribution: `dist/arch` has a
+PKGBUILD, `dist/fedora` a spec file and `dist/debian` the Debian packaging
+(link it to `debian` in the source directory and run `dpkg-buildpackage`).
+They are built on the distribution they are for.
+
+By hand, with a current Rust toolchain and the PAM headers installed:
+
 ```sh
-install -Dm755 target/release/vaultd target/release/vault-prompt target/release/vaultctl \
-    target/release/vault-session -t /usr/bin
-setcap cap_ipc_lock+ep /usr/bin/vaultd
-install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service \
-    dist/systemd/vault-session.service -t /usr/lib/systemd/user
-install -Dm644 dist/dbus/org.freedesktop.impl.portal.desktop.vaultd.service \
-    -t /usr/share/dbus-1/services
-install -Dm644 dist/dbus/org.freedesktop.secrets.service -t ~/.local/share/dbus-1/services
-install -Dm644 dist/portal/vaultd.portal -t /usr/share/xdg-desktop-portal/portals
-install -Dm755 target/release/libpam_vaultd.so /usr/lib/security/pam_vaultd.so
-systemctl --user enable --now vaultd.socket vault-session.service
+cargo build --release
+sudo dist/install.sh                              # see the top of the script for other prefixes
+sudo setcap cap_ipc_lock+ep /usr/bin/vaultd
 ```
 
-`vault-session` takes `org.freedesktop.secrets`, so no other keyring may be
-set up to answer for that name. The file that tells the message bus whom to
-start for it goes into your own directory, where it is used instead of the
-one another keyring may have installed for the system under the same file
-name. It runs from the start of your session
-because it is also what locks the store before the machine sleeps and when
-you log out. For Flatpak apps that get their key through the portal, add the
-line in `dist/portal/vaultd-portals.conf` to your portal configuration.
+Either way nothing is turned on yet for anybody. As your own user:
 
-To have logging in open the store, give it the password you log in with
-(`vaultctl passwd`) and add the lines in
-[dist/pam/vaultd.example](dist/pam/vaultd.example) to the PAM file of your
-login manager, and the `auth` line to the one of your screen locker. The
-module cannot fail or hold up a login: whatever goes wrong, the store stays
-locked and asks on first use. Changing your login password with `passwd`
-then changes the store's with it.
+```sh
+vaultctl doctor        # says what is still to do, now and whenever something seems off
+```
 
-The file capability is what makes the kernel start the core non-dumpable, so
-other programs of the same user cannot attach to it or read its memory. The
-unit passes `--require-secure-exec`, and the core refuses to start without
-it. The core starts the `vault-prompt` that sits next to it and no other.
+If another keyring is installed, [docs/switching.md](docs/switching.md)
+is the way over: it brings across what the old one holds before it is
+turned off. On a system that has none:
+
+```sh
+install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service -t ~/.local/share/dbus-1/services
+systemctl --user enable --now vaultd.socket vault-session.service
+vaultctl init          # sets the store password and prints the recovery code once
+```
+
+From then on programs that keep their secrets in "the keyring" keep them
+in vaultd. [docs/guide.md](docs/guide.md) goes on from here: unlocking at
+login, what the prompt asks and when, backups, policy and what particular
+programs do.
+
+What the pieces are for:
+
+- `vault-session` takes `org.freedesktop.secrets`, so no other keyring may
+  be set up to answer for that name. It runs from the start of your session
+  because it is also what locks the store before the machine sleeps and
+  when you log out.
+- The file that tells the message bus whom to start for that name goes into
+  your own directory, where it is used instead of the one another keyring
+  may have installed for the system under the same file name.
+- The file capability is what makes the kernel start the core non-dumpable,
+  so other programs of the same user cannot attach to it or read its
+  memory. The unit passes `--require-secure-exec`, and the core refuses to
+  start without it. The core starts the `vault-prompt` that sits next to it
+  and no other.
+- For Flatpak apps that get their key through the portal, the line in
+  `/usr/share/vaultd/vaultd-portals.conf` goes into your portal
+  configuration; the file says where.
+- To have logging in open the store, give it the password you log in with
+  (`vaultctl passwd`) and add the lines in `/usr/share/vaultd/vaultd.example`
+  to the PAM file of your login manager, and the `auth` line to the one of
+  your screen locker. The module cannot fail or hold up a login: whatever
+  goes wrong, the store stays locked and asks on first use. Changing your
+  login password with `passwd` then changes the store's with it.
 
 ## Backups
 
@@ -202,14 +287,20 @@ versions refuse each other with the first message instead of guessing.
 | `crates/vault-prompt` | the window that asks for consent |
 | `crates/vault-session` | the Secret Service front end and the portal backend |
 | `crates/pam-vaultd` | the PAM module that opens the store at login |
+| `dist/install.sh` | installs a release build and the files below |
+| `dist/arch`, `dist/fedora`, `dist/debian` | packaging |
 | `dist/systemd` | user units for the core's socket and the front end |
 | `dist/dbus` | bus activation for the front end |
 | `dist/portal` | the portal backend's description and the setting that selects it |
 | `dist/pam` | the lines for PAM service files |
+| `man` | manual pages |
+| `fuzz` | fuzz targets, a workspace of their own |
 | `docs/design.md` | design, threat model and decisions |
 | `docs/compat.md` | what real programs do with vaultd |
 | `docs/backup.md` | backups, the check, the plain export and their formats |
+| `docs/guide.md` | using vaultd day to day |
 | `docs/switching.md` | moving over from another keyring, and going back |
+| `docs/releasing.md` | how a release is made |
 
 ## Tests
 
@@ -245,3 +336,14 @@ left, forty times; more with
 ```sh
 VAULTD_CRASH_ROUNDS=5000 cargo test -p vaultd --test crash
 ```
+
+Three more are about what vaultd says of itself. `claims.rs` has a test
+named after each thing the README says holds. `canary.rs` runs the real
+`vaultd`, takes a secret through every kind of request and then looks for
+it in the audit log, the journal, the core's output and every file it
+wrote. `load.rs` fills a store with 10,000 items and has one process open
+connections, send rubbish and ask questions without end while another is
+served.
+
+The fuzz targets in `fuzz/` are not part of `cargo test`;
+[docs/releasing.md](docs/releasing.md) says how they are run.
