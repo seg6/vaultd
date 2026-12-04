@@ -5,7 +5,9 @@
 
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, Label, Margin, RichText, TextStyle, Ui, vec2};
+use eframe::egui::{
+    self, Key, Label, Margin, RichText, TextStyle, TextWrapMode, Ui, WidgetText, vec2,
+};
 use vaultd_proto::Lifetime;
 use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptWhat};
 
@@ -158,7 +160,10 @@ impl View {
             widgets::face(ui, look, &self.face, &self.name);
             ui.add_space(16.0);
             let title = text::title(&self.request, &self.name);
-            ui.add(Label::new(look.strong.text(title, TITLE).color(palette.text)).wrap());
+            let strong = |line: String| look.strong.text(line, TITLE).color(palette.text);
+            for line in balanced(ui, &title, strong) {
+                ui.add(Label::new(strong(line)).wrap());
+            }
             if matches!(self.request.what, PromptWhat::Unlock) {
                 ui.add_space(8.0);
                 let reason = text::unlock_reason(&self.name);
@@ -175,8 +180,9 @@ impl View {
                 .truncate(),
             );
             ui.add_space(4.0);
-            let provenance = text::provenance(&self.request);
-            ui.add(Label::new(RichText::new(provenance).size(SMALL).color(palette.faint)).wrap());
+            for line in whole_facts(ui, &text::provenance(&self.request)) {
+                ui.add(Label::new(RichText::new(line).size(SMALL).color(palette.faint)).wrap());
+            }
         });
     }
 
@@ -323,6 +329,66 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> f32 {
         output.textures_delta.clear();
     }
     height.ceil() + 1.0
+}
+
+/// How wide a text is when it is all on one line.
+fn width_of(ui: &Ui, text: RichText) -> f32 {
+    WidgetText::from(text)
+        .into_galley(
+            ui,
+            Some(TextWrapMode::Extend),
+            f32::INFINITY,
+            TextStyle::Body,
+        )
+        .size()
+        .x
+}
+
+/// Puts facts on as few lines as they fit on whole, with a dot between two
+/// on the same line. Left to wrap as one text, a line that is a little too
+/// long ends up with the last word of a fact on a line by itself.
+fn whole_facts(ui: &Ui, facts: &[String]) -> Vec<String> {
+    const BETWEEN: &str = " \u{00b7} ";
+    let room = ui.available_width();
+    let fits = |text: String| width_of(ui, RichText::new(text).size(SMALL)) <= room;
+    let mut lines: Vec<String> = Vec::new();
+    for fact in facts {
+        match lines.last_mut() {
+            Some(line) if fits(format!("{line}{BETWEEN}{fact}")) => {
+                line.push_str(BETWEEN);
+                line.push_str(fact);
+            }
+            _ => lines.push(fact.clone()),
+        }
+    }
+    lines
+}
+
+/// Breaks a text that needs two lines where the two come out most alike in
+/// length, and not where the first is full and the second is one word. A
+/// text that fits on one line, or needs more than two, is left as it is.
+fn balanced(ui: &Ui, text: &str, styled: impl Fn(String) -> RichText) -> Vec<String> {
+    let room = ui.available_width();
+    let width = |text: String| width_of(ui, styled(text));
+    if width(text.to_owned()) <= room {
+        return vec![text.to_owned()];
+    }
+    let words: Vec<&str> = text.split(' ').collect();
+    (1..words.len())
+        .map(|at| (words[..at].join(" "), words[at..].join(" ")))
+        .map(|(first, second)| {
+            (
+                width(first.clone()).max(width(second.clone())),
+                first,
+                second,
+            )
+        })
+        .filter(|(longer, ..)| *longer <= room)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or_else(
+            || vec![text.to_owned()],
+            |(_, first, second)| vec![first, second],
+        )
 }
 
 /// Fits a path on one line by leaving out directories in the middle. Where a

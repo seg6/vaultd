@@ -206,8 +206,8 @@ pub fn unnamed_items(access: &PromptAccess) -> Option<String> {
     Some(with(id, [("count", rest.into())]))
 }
 
-/// What is established about the subject, in a few words.
-pub fn provenance(request: &PromptRequest) -> String {
+/// What is established about the subject, each fact in a few words.
+pub fn provenance(request: &PromptRequest) -> Vec<String> {
     let subject = &request.subject;
     let name = || [("name", subject.name.as_str().into())];
     let mut parts = vec![match subject.class {
@@ -227,7 +227,7 @@ pub fn provenance(request: &PromptRequest) -> String {
             [("relayer", relayer.as_str().into())],
         ));
     }
-    parts.join(" \u{00b7} ")
+    parts
 }
 
 /// A caution for subjects whose name proves little; `None` when there is none.
@@ -350,7 +350,11 @@ mod tests {
         request.relayer = Some("the bridge".to_owned());
         assert_eq!(
             provenance(&request),
-            "Script runner \u{b7} started by bash \u{b7} asked through the bridge"
+            [
+                "Script runner",
+                "started by bash",
+                "asked through the bridge"
+            ]
         );
     }
 
@@ -408,8 +412,8 @@ mod tests {
             let mut request = request(PromptWhat::Unlock, class);
             request.subject.ancestry = vec!["bash".to_owned()];
             request.relayer = Some("relay".to_owned());
+            texts.extend(provenance(&request));
             texts.extend([
-                provenance(&request),
                 fallback_name(&request.subject),
                 window_title(&request),
                 title(&request, "x"),
