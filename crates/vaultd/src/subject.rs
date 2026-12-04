@@ -1,0 +1,622 @@
+//! Working out which program is on the other end of a socket.
+//!
+//! Everything starts from a pidfd, never a PID, so the answer always
+//! describes the process that connected. What is learned about it is
+//! attribution, not authentication: a program that injects into or scripts
+//! the named executable looks exactly like it.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, OsStr};
+use std::fs::File;
+use std::io::{self, Read};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::Mutex;
+
+use sha2::{Digest, Sha256};
+use vaultd_proto::{Class, Lifetime, SubjectMatch, SubjectSummary, hex};
+
+use crate::pkgdb::PackageDb;
+
+/// Executables larger than this are not hashed.
+const HASH_LIMIT: u64 = 1 << 30;
+
+/// Programs that run whatever they are handed. They never earn an identity.
+const GENERIC_EXACT: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ksh",
+    "mksh",
+    "nu",
+    "pwsh",
+    "env",
+    "busybox",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "java",
+    "gjs",
+    "cjs",
+    "tclsh",
+    "wish",
+    "busctl",
+    "gdbus",
+    "dbus-send",
+    "secret-tool",
+    "vaultctl",
+    "gdb",
+    "lldb",
+    "strace",
+];
+const GENERIC_PREFIX: &[&str] = &[
+    "python", "pypy", "ruby", "perl", "php", "lua", "electron", "qdbus",
+];
+
+fn is_generic_tool(exe: &str) -> bool {
+    let name = exe.rsplit('/').next().unwrap_or(exe);
+    GENERIC_EXACT.contains(&name) || GENERIC_PREFIX.iter().any(|p| name.starts_with(p))
+}
+
+/// What the core knows about a calling process.
+#[derive(Debug, Clone)]
+pub struct Subject {
+    /// pidfs inode number: unique for one process instance.
+    pub instance: u64,
+    pub pid: u32,
+    pub uid: u32,
+    pub exe: String,
+    pub sha256: Option<[u8; 32]>,
+    pub package: Option<String>,
+    /// Sandbox engine and application id.
+    pub sandbox: Option<(String, String)>,
+    pub class: Class,
+    pub flags: Vec<&'static str>,
+    pub unit: Option<String>,
+    pub ancestry: Vec<String>,
+}
+
+impl Subject {
+    /// The matcher a grant for this subject is keyed on.
+    pub fn matcher(&self) -> SubjectMatch {
+        match (self.class, &self.package, &self.sandbox, &self.sha256) {
+            (Class::Package, Some(name), _, _) => SubjectMatch::Package {
+                name: name.clone(),
+                exe: self.exe.clone(),
+            },
+            (Class::Sandboxed, _, Some((engine, app_id)), _) => SubjectMatch::Sandbox {
+                engine: engine.clone(),
+                app_id: app_id.clone(),
+            },
+            (Class::System | Class::UserBinary, _, _, Some(digest)) => SubjectMatch::Digest {
+                sha256: hex::encode(digest),
+                exe: self.exe.clone(),
+            },
+            _ => SubjectMatch::Instance(self.instance),
+        }
+    }
+
+    /// Longest grant this subject's class can hold.
+    pub fn max_lifetime(&self) -> Lifetime {
+        match self.matcher() {
+            SubjectMatch::Instance(_) if self.class == Class::Opaque => Lifetime::Once,
+            SubjectMatch::Instance(_) => Lifetime::Process,
+            _ => Lifetime::Persistent,
+        }
+    }
+
+    pub fn matches(&self, matcher: &SubjectMatch) -> bool {
+        match matcher {
+            SubjectMatch::Instance(instance) => *instance == self.instance,
+            other => self.matcher() == *other,
+        }
+    }
+
+    pub fn summary(&self) -> SubjectSummary {
+        SubjectSummary {
+            class: self.class,
+            package: self.package.clone(),
+            exe: self.exe.clone(),
+            sha256: self.sha256.as_ref().map(|d| hex::encode(d)),
+            app_id: self.sandbox.as_ref().map(|(_, id)| id.clone()),
+            instance: self.instance,
+            pid: self.pid,
+            uid: self.uid,
+            unit: self.unit.clone(),
+            ancestry: self.ancestry.clone(),
+            flags: self.flags.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+}
+
+/// The pidfd of the process that called `connect()` on `sock`.
+pub fn peer_pidfd(sock: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    let mut fd: libc::c_int = -1;
+    let mut len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` and `len` describe a c_int the kernel may write.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERPIDFD,
+            (&raw mut fd).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success the kernel installed a new descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The effective uid of the process that called `connect()` on `sock`.
+pub fn peer_uid(sock: BorrowedFd<'_>) -> io::Result<u32> {
+    // SAFETY: ucred is plain data.
+    let mut cred: libc::ucred = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` describe a ucred the kernel may write.
+    let rc = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// A pidfd for `pid`. Only meaningful for a process the caller knows is
+/// alive, such as itself or its own child.
+pub fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    // SAFETY: plain syscall returning a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel returned a descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+}
+
+/// First published layout of `struct pidfd_info` (PIDFD_INFO_SIZE_VER0).
+#[repr(C)]
+#[derive(Default)]
+struct PidfdInfo {
+    mask: u64,
+    cgroupid: u64,
+    pid: u32,
+    tgid: u32,
+    ppid: u32,
+    ruid: u32,
+    rgid: u32,
+    euid: u32,
+    egid: u32,
+    suid: u32,
+    sgid: u32,
+    fsuid: u32,
+    fsgid: u32,
+    exit_code: i32,
+}
+
+const PIDFD_INFO_PID: u64 = 1 << 0;
+const PIDFD_INFO_CREDS: u64 = 1 << 1;
+/// `_IOWR(0xFF, 11, struct pidfd_info)` for the 64-byte layout.
+const PIDFD_GET_INFO: libc::c_ulong = (3 << 30) | (64 << 16) | (0xFF << 8) | 11;
+
+fn pidfd_info(pidfd: BorrowedFd<'_>) -> io::Result<PidfdInfo> {
+    let mut info = PidfdInfo {
+        mask: PIDFD_INFO_PID | PIDFD_INFO_CREDS,
+        ..Default::default()
+    };
+    // SAFETY: `info` has the layout and size encoded in the request number.
+    let rc = unsafe { libc::ioctl(pidfd.as_raw_fd(), PIDFD_GET_INFO, &raw mut info) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.mask & PIDFD_INFO_PID == 0 || info.mask & PIDFD_INFO_CREDS == 0 {
+        return Err(io::Error::other(
+            "the kernel returned no pid or credentials",
+        ));
+    }
+    Ok(info)
+}
+
+fn pidfd_alive(pidfd: BorrowedFd<'_>) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            0,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+fn openat(dir: BorrowedFd<'_>, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: `name` is NUL-terminated and `dir` is a live descriptor.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel returned a descriptor we now own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn readlinkat(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is writable for its whole length.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(n as usize);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_small(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
+    let mut text = String::new();
+    File::from(openat(dir, name, libc::O_RDONLY)?)
+        .take(64 * 1024)
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn status_field(status: &str, field: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// Whether `path` and every directory above it can only be changed by root.
+fn root_owned_chain(path: &Path) -> bool {
+    path.ancestors().all(|p| match p.metadata() {
+        Ok(meta) => meta.uid() == 0 && meta.mode() & 0o022 == 0,
+        Err(_) => false,
+    })
+}
+
+type FileStamp = (u64, u64, u64, i64, i64);
+
+pub struct Inspector {
+    packages: PackageDb,
+    hashes: Mutex<HashMap<FileStamp, [u8; 32]>>,
+    own_user_ns: Option<String>,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        Inspector::new(PackageDb::default())
+    }
+}
+
+impl Inspector {
+    pub fn new(packages: PackageDb) -> Self {
+        Inspector {
+            packages,
+            hashes: Mutex::new(HashMap::new()),
+            own_user_ns: std::fs::read_link("/proc/self/ns/user")
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Describes the process behind `pidfd`. Never fails: whatever cannot
+    /// be established makes the subject opaque.
+    pub fn inspect(&self, pidfd: BorrowedFd<'_>) -> Subject {
+        let instance = File::from(pidfd.try_clone_to_owned().expect("dup pidfd"))
+            .metadata()
+            .map(|m| m.ino())
+            .unwrap_or(0);
+
+        let mut subject = Subject {
+            instance,
+            pid: 0,
+            uid: u32::MAX,
+            exe: String::new(),
+            sha256: None,
+            package: None,
+            sandbox: None,
+            class: Class::Opaque,
+            flags: Vec::new(),
+            unit: None,
+            ancestry: Vec::new(),
+        };
+
+        match pidfd_info(pidfd) {
+            Ok(info) => {
+                subject.pid = info.pid;
+                subject.uid = info.ruid;
+            }
+            Err(_) => {
+                subject.flags.push("no-pidfd-info");
+                return subject;
+            }
+        }
+
+        // The pid cannot be reused while its process exists, so if the
+        // process is still alive after the directory is open, the directory
+        // belongs to it.
+        let dir = match File::open(format!("/proc/{}", subject.pid)) {
+            Ok(dir) if pidfd_alive(pidfd) => OwnedFd::from(dir),
+            _ => {
+                subject.flags.push("exited");
+                return subject;
+            }
+        };
+        self.fill(&mut subject, dir.as_fd());
+        subject
+    }
+
+    fn fill(&self, subject: &mut Subject, dir: BorrowedFd<'_>) {
+        if let Ok(status) = read_small(dir, c"status") {
+            if status_field(&status, "TracerPid").unwrap_or(0) != 0 {
+                subject.flags.push("traced");
+            }
+            subject.ancestry = ancestry(status_field(&status, "PPid").unwrap_or(0));
+        }
+        if let Ok(cgroup) = read_small(dir, c"cgroup") {
+            subject.unit = cgroup
+                .lines()
+                .find_map(|line| line.strip_prefix("0::"))
+                .and_then(|path| path.rsplit('/').next())
+                .filter(|unit| !unit.is_empty())
+                .map(str::to_owned);
+        }
+
+        match readlinkat(dir, c"exe") {
+            Ok(path) => subject.exe = path,
+            Err(_) => {
+                // Non-dumpable processes hide their executable from peers.
+                subject.flags.push("unreadable");
+                return;
+            }
+        }
+        if let Some(path) = subject.exe.strip_suffix(" (deleted)") {
+            subject.exe = path.to_owned();
+            subject.flags.push("exe-deleted");
+        }
+
+        subject.sandbox = flatpak_app_id(dir).map(|id| ("flatpak".to_owned(), id));
+
+        // A process in its own user namespace holds the capabilities needed
+        // to repoint its exe link, so the link proves nothing there.
+        let user_ns = readlinkat(dir, c"ns/user").ok();
+        if user_ns.is_none() || user_ns != self.own_user_ns {
+            subject.flags.push("foreign-userns");
+        }
+
+        let mut trusted_path = false;
+        if let Ok(exe) = openat(dir, c"exe", libc::O_RDONLY).map(File::from)
+            && let Ok(meta) = exe.metadata()
+        {
+            subject.sha256 = self.digest(exe, &meta);
+            // The link is a path in the peer's mount namespace. It only
+            // means something if it names the same file in ours.
+            let path = Path::new(OsStr::from_bytes(subject.exe.as_bytes()));
+            match path.metadata() {
+                Ok(ours) if ours.dev() == meta.dev() && ours.ino() == meta.ino() => {
+                    trusted_path = root_owned_chain(path);
+                }
+                _ => subject.flags.push("path-mismatch"),
+            }
+        } else {
+            subject.flags.push("unreadable");
+        }
+
+        if subject.flags.contains(&"traced") {
+            subject.class = Class::Opaque;
+        } else if subject.sandbox.is_some() {
+            subject.class = Class::Sandboxed;
+            subject
+                .flags
+                .retain(|f| !matches!(*f, "foreign-userns" | "path-mismatch"));
+        } else if !subject.flags.is_empty() {
+            subject.class = Class::Opaque;
+        } else if is_generic_tool(&subject.exe) {
+            subject.class = Class::Interpreter;
+        } else if trusted_path {
+            subject.package = self.packages.owner(&subject.exe);
+            subject.class = match subject.package {
+                Some(_) => Class::Package,
+                None => Class::System,
+            };
+        } else {
+            subject.class = Class::UserBinary;
+        }
+    }
+
+    fn digest(&self, mut exe: File, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
+        if meta.size() > HASH_LIMIT {
+            return None;
+        }
+        let stamp = (
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime_nsec() + meta.mtime() * 1_000_000_000,
+            meta.ctime_nsec() + meta.ctime() * 1_000_000_000,
+        );
+        if let Some(known) = self.hashes.lock().expect("hash cache lock").get(&stamp) {
+            return Some(*known);
+        }
+
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match exe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        self.hashes
+            .lock()
+            .expect("hash cache lock")
+            .insert(stamp, digest);
+        Some(digest)
+    }
+}
+
+/// Application id from the metadata file Flatpak mounts into every sandbox.
+///
+/// A host process can stage a mount namespace containing the same file, so
+/// outside system mode this is attribution like everything else.
+fn flatpak_app_id(dir: BorrowedFd<'_>) -> Option<String> {
+    let info = read_small(dir, c"root/.flatpak-info").ok()?;
+    info.lines()
+        .skip_while(|line| line.trim() != "[Application]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| line.strip_prefix("name="))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// Executables of the parent chain, nearest first. Looked up by PID, so it
+/// can be wrong if a parent exits mid-walk; it is shown to people and
+/// written to the log, never used for a decision.
+fn ancestry(mut pid: u32) -> Vec<String> {
+    let mut chain = Vec::new();
+    while pid > 1 && chain.len() < 8 {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "?".to_owned());
+        chain.push(exe);
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            break;
+        };
+        pid = status_field(&status, "PPid").unwrap_or(0);
+    }
+    chain
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn this_test_binary_is_a_user_binary() {
+        let inspector = Inspector::default();
+        let pidfd = pidfd_open(std::process::id()).unwrap();
+        let me = inspector.inspect(pidfd.as_fd());
+
+        assert_eq!(me.pid, std::process::id());
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(me.uid, unsafe { libc::getuid() });
+        assert_ne!(me.instance, 0);
+        assert_eq!(me.exe, std::env::current_exe().unwrap().to_string_lossy());
+        assert_eq!(me.class, Class::UserBinary, "flags: {:?}", me.flags);
+        assert!(me.sha256.is_some());
+        assert!(matches!(me.matcher(), SubjectMatch::Digest { .. }));
+        assert_eq!(me.max_lifetime(), Lifetime::Persistent);
+        assert!(!me.ancestry.is_empty());
+
+        // The same process inspected twice is the same instance.
+        let again = inspector.inspect(pidfd.as_fd());
+        assert_eq!(again.instance, me.instance);
+        assert!(again.matches(&me.matcher()));
+        assert!(again.matches(&SubjectMatch::Instance(me.instance)));
+    }
+
+    #[test]
+    fn a_system_binary_has_a_root_owned_chain_and_then_exits() {
+        let inspector = Inspector::default();
+        let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+
+        let sleep = inspector.inspect(pidfd.as_fd());
+        assert_eq!(sleep.exe, "/usr/bin/sleep");
+        assert!(
+            matches!(sleep.class, Class::Package | Class::System),
+            "class {:?}, flags {:?}",
+            sleep.class,
+            sleep.flags
+        );
+        assert_eq!(sleep.max_lifetime(), Lifetime::Persistent);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = inspector.inspect(pidfd.as_fd());
+        assert_eq!(gone.class, Class::Opaque);
+        assert_eq!(gone.instance, sleep.instance);
+        assert_eq!(gone.max_lifetime(), Lifetime::Once);
+    }
+
+    #[test]
+    fn a_shell_is_an_interpreter() {
+        let inspector = Inspector::default();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "read line; echo $line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+
+        let shell = inspector.inspect(pidfd.as_fd());
+        assert_eq!(shell.class, Class::Interpreter, "exe {}", shell.exe);
+        assert!(matches!(shell.matcher(), SubjectMatch::Instance(_)));
+        assert_eq!(shell.max_lifetime(), Lifetime::Process);
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn generic_tools_are_recognised_by_name() {
+        for exe in [
+            "/usr/bin/python3.13",
+            "/usr/bin/node",
+            "/usr/lib/electron37/electron",
+            "/usr/bin/secret-tool",
+        ] {
+            assert!(is_generic_tool(exe), "{exe}");
+        }
+        for exe in [
+            "/usr/lib/chromium/chromium",
+            "/usr/bin/git",
+            "/usr/bin/shotwell",
+        ] {
+            assert!(!is_generic_tool(exe), "{exe}");
+        }
+    }
+
+    #[test]
+    fn the_peer_of_a_socket_pair_is_this_process() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(peer_uid(a.as_fd()).unwrap(), unsafe { libc::getuid() });
+        let pidfd = peer_pidfd(a.as_fd()).unwrap();
+        assert_eq!(
+            Inspector::default().inspect(pidfd.as_fd()).pid,
+            std::process::id()
+        );
+    }
+}
