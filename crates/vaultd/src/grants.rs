@@ -108,6 +108,26 @@ impl Grants {
             .max_by_key(|grant| grant.lifetime)
     }
 
+    /// A grant for one use by this very process, which is what an answer
+    /// to a prompt leaves when nothing longer may be given.
+    pub fn find_once(
+        &self,
+        subject: &Subject,
+        item: Option<&Id>,
+        collection: &Id,
+        op: Op,
+    ) -> Option<&GrantInfo> {
+        let instance = SubjectMatch::Instance(subject.instance);
+        self.list
+            .iter()
+            .filter(|grant| grant.lifetime == Lifetime::Once && grant.ops.allows(op))
+            .filter(|grant| match grant.object {
+                ObjectMatch::Item(id) => Some(&id) == item,
+                ObjectMatch::Collection(id) => id == *collection,
+            })
+            .find(|grant| grant.subject == instance)
+    }
+
     pub fn add(&mut self, vault: &Vault, new: NewGrant<'_>) -> Result<GrantInfo> {
         let lifetime = new.lifetime.min(new.subject.max_lifetime());
         // Anything that ends with the process is tied to the process.

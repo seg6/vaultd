@@ -906,3 +906,58 @@ fn a_request_written_before_becoming_another_program_is_not_that_programs() {
     sleep.kill().unwrap();
     sleep.wait().unwrap();
 }
+
+/// A rule can ask every time. Permission that stands, the creator's own
+/// included, does not answer for it: each read is allowed by an answer
+/// to a prompt, and that answer is good for one read.
+#[test]
+fn a_rule_that_asks_every_time_is_not_met_by_standing_permission() {
+    let (daemon, mut owner) = Daemon::initialised("ask-always");
+    let id = add(&mut owner, "default", "bank", "hunter2");
+    // The program that stored it reads it without being asked.
+    let mut asker = daemon.connect();
+    assert_eq!(read(&mut asker, id).unwrap(), "hunter2");
+
+    authenticate(&mut owner);
+    set_policy(&mut owner, vec![rule(Action::AskAlways, false)]).unwrap();
+    assert_eq!(
+        read(&mut asker, id).unwrap_err().code,
+        ErrorCode::NeedsConsent
+    );
+
+    for _ in 0..2 {
+        let Reply::Consent(asked) = asker
+            .call(Call::StartConsent(StartConsent {
+                what: ConsentWhat::Access(RequestAccess {
+                    items: vec![id],
+                    ops: Ops::READ,
+                    lifetime: Lifetime::Persistent,
+                }),
+                display: BTreeMap::new(),
+            }))
+            .unwrap()
+        else {
+            panic!("not a consent request");
+        };
+        assert_eq!(asked.state, ConsentState::Pending);
+        // Nothing longer than one use is on offer.
+        assert_eq!(asked.lifetimes, [Lifetime::Once]);
+        asker
+            .call(Call::AnswerConsent(AnswerConsent {
+                id: asked.id,
+                password: Some(Secret::from("pw")),
+                lifetime: None,
+            }))
+            .unwrap();
+        assert_eq!(read(&mut asker, id).unwrap(), "hunter2");
+        assert_eq!(
+            read(&mut asker, id).unwrap_err().code,
+            ErrorCode::NeedsConsent
+        );
+    }
+    assert!(
+        grants(&mut owner)
+            .iter()
+            .all(|grant| grant.lifetime != Lifetime::Once)
+    );
+}

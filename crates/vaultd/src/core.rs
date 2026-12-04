@@ -1049,7 +1049,8 @@ impl State {
         })
     }
 
-    /// Deny rule, then grant, then the first matching rule.
+    /// Deny rule, then a rule that asks every time, then grant, then the
+    /// first matching rule.
     fn verdict(
         &self,
         who: &Who<'_>,
@@ -1076,6 +1077,19 @@ impl State {
         };
         if decision.action == Action::Deny {
             verdict.outcome = Outcome::Deny;
+        } else if decision.action == Action::AskAlways {
+            // Only what a prompt just left counts, or the password given
+            // on this very connection.
+            if let Some(grant) = self
+                .grants
+                .find_once(who.subject, item, collection, op)
+            {
+                verdict.outcome = Outcome::Allow;
+                verdict.grant = Some(grant.id);
+            } else if who.fresh && decision.level == Level::Password {
+                verdict.outcome = Outcome::Allow;
+                verdict.inline = true;
+            }
         } else if let Some(grant) = self.grants.find(who.subject, item, collection, op) {
             verdict.outcome = Outcome::Allow;
             verdict.grant = Some(grant.id);

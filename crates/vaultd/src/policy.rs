@@ -100,6 +100,7 @@ pub fn validate(policy: &Policy) -> Result<()> {
 
 pub fn evaluate(policy: &Policy, query: &Query<'_>) -> Decision {
     let mut first = None;
+    let mut always = None;
     for rule in policy.rules.iter().filter(|rule| matches(rule, query)) {
         if rule.action == Action::Deny {
             return Decision {
@@ -108,7 +109,20 @@ pub fn evaluate(policy: &Policy, query: &Query<'_>) -> Decision {
                 ..FALLBACK
             };
         }
+        if rule.action == Action::AskAlways {
+            always.get_or_insert(rule);
+        }
         first.get_or_insert(rule);
+    }
+    // Like a denial, asking every time holds wherever its rule stands:
+    // a rule above it that allows does not get around it.
+    if let Some(rule) = always {
+        return Decision {
+            action: Action::AskAlways,
+            level: rule.level.unwrap_or(Level::Password),
+            max_lifetime: Lifetime::Once,
+            notify: rule.notify,
+        };
     }
     first.map_or(FALLBACK, |rule| Decision {
         action: rule.action,

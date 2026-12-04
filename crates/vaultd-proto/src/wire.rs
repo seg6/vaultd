@@ -838,6 +838,10 @@ impl fmt::Display for Class {
 pub enum Action {
     Allow,
     Ask,
+    /// Ask every time. Standing permission does not count, the creator's
+    /// included: each use is allowed by an answer to a prompt and by
+    /// nothing else.
+    AskAlways,
     Deny,
 }
 
