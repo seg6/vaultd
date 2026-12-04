@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "PAM module that unlocks the vaultd secret store with the login password"
 
 [lib]

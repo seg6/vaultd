@@ -28,6 +28,8 @@ edition = "2024"
 license = "MIT"
 authors = ["null"]
 repository = "https://github.com/seg6/vaultd"
+# Releases are packages and source archives. Nothing goes to crates.io.
+publish = false
 description = "A split secret store for the Linux desktop with per-client attribution, consent and grants"
 
 [workspace.dependencies]

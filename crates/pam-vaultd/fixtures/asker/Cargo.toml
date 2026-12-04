@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Test fixture: a PAM module that asks for passwords and checks nothing"
-publish = false
+publish.workspace = true
 
 [lib]
 name = "pam_asker"

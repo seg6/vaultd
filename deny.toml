@@ -27,6 +27,9 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# The crates of this workspace name each other by path and are not
+# published, so a path without a version is not a wildcard here.
+allow-wildcard-paths = true
 
 [sources]
 # Nothing from a git repository or a registry other than crates.io.
