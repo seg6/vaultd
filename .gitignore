@@ -1,1 +1,4 @@
 /target
+/dist/arch/**/pkg/
+/dist/arch/**/src/
+/dist/arch/**/*.pkg.tar.*

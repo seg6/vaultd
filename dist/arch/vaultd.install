@@ -9,10 +9,11 @@ _capability() {
 post_install() {
     _capability
     cat <<'MSG'
-==> vaultd is installed and not yet anybody's keyring. As your own user:
+==> vaultd is installed but not set up yet. Run these as your own user:
+        systemctl --user enable --now vaultd.socket vault-session.service
+        vaultctl init
         vaultctl doctor
-    says what is still to do. /usr/share/doc/vaultd/switching.md has the
-    way over from another keyring, and the README the rest.
+    To move from another keyring, read /usr/share/doc/vaultd/switching.md.
 MSG
 }
 

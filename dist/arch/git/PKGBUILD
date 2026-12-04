@@ -1,0 +1,55 @@
+# Maintainer: seg6 <hi@seg6.space>
+#
+# Builds the checkout this file is in, with whatever is in the working
+# tree, and reuses its target directory. For a release, use ../PKGBUILD.
+#
+#     cd dist/arch/git && makepkg -si
+
+pkgname=vaultd-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A secret store for the desktop that knows which program is asking"
+arch=('x86_64' 'aarch64')
+url="https://github.com/seg6/vaultd"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'procps-ng' 'util-linux')
+makedepends=('cargo' 'pkgconf' 'git')
+optdepends=(
+    'wayland: the consent prompt on Wayland'
+    'libglvnd: the consent prompt'
+    'xdg-desktop-portal: keys for sandboxed programs'
+)
+provides=("vaultd=$pkgver" 'org.freedesktop.secrets')
+conflicts=('vaultd')
+install=vaultd.install
+# SQLite is compiled in from C. With makepkg's link-time optimisation its
+# objects are not ones the Rust build can link.
+options=('!lto')
+
+# The top of the checkout.
+_root=$(realpath "$startdir/../../..")
+
+pkgver() {
+    cd "$_root"
+    local version
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+    cd "$_root"
+    dist/cargo.sh build --locked --release
+}
+
+check() {
+    cd "$_root"
+    # The tests of the core and the protocol. The others want a message
+    # bus, a PAM stack and a display of their own.
+    dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
+}
+
+package() {
+    cd "$_root"
+    DESTDIR="$pkgdir" dist/install.sh
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

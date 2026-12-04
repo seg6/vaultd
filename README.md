@@ -205,7 +205,15 @@ on the distribution it is for.
 | Debian, Ubuntu | `dist/debian/` | link it to `debian/` in the source tree, then `dpkg-buildpackage` |
 
 The packages build from a release tag. Until the first release, install
-from source.
+from source, or on Arch build a package from your checkout:
+
+```sh
+cd dist/arch/git && makepkg -si
+```
+
+That installs `vaultd-git`, which pacman tracks and removes like any
+other package. Its install hook sets the file capability on
+`/usr/bin/vaultd` on every install and upgrade.
 
 ### From source
 
