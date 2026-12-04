@@ -9,6 +9,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use vaultd::consent::Settings;
 use vaultd::core::{Config, Core};
@@ -156,6 +158,19 @@ fn revoke_all(client: &mut Client) {
     }
 }
 
+/// Waits until a child that was just started runs its own program. For a
+/// moment after `spawn` returns, the kernel can still show the image the
+/// child was started from, which is this test.
+fn settled(child: &Child) {
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let exe = format!("/proc/{}/exe", child.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_link(&exe).is_ok_and(|exe| exe == own) {
+        assert!(Instant::now() < deadline, "the child never started");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 struct Sleeper(Child);
 
 impl Sleeper {
@@ -166,6 +181,7 @@ impl Sleeper {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        settled(&child);
         let pidfd = pidfd_open(child.id()).unwrap();
         (Sleeper(child), pidfd)
     }

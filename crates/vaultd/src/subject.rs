@@ -521,6 +521,22 @@ mod tests {
 
     use super::*;
 
+    /// Waits until a child that was just started runs its own program. For
+    /// a moment after `spawn` returns, the kernel can still show the image
+    /// the child was started from, which is this test.
+    fn settled(child: &std::process::Child) {
+        let own = std::fs::read_link("/proc/self/exe").unwrap();
+        let exe = format!("/proc/{}/exe", child.id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(&exe).is_ok_and(|exe| exe == own) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn this_test_binary_is_a_user_binary() {
         let inspector = Inspector::default();
@@ -549,6 +565,7 @@ mod tests {
     fn a_system_binary_has_a_root_owned_chain_and_then_exits() {
         let inspector = Inspector::default();
         let mut child = Command::new("/usr/bin/sleep").arg("30").spawn().unwrap();
+        settled(&child);
         let pidfd = pidfd_open(child.id()).unwrap();
 
         let sleep = inspector.inspect(pidfd.as_fd());
@@ -578,6 +595,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        settled(&child);
         let pidfd = pidfd_open(child.id()).unwrap();
 
         let shell = inspector.inspect(pidfd.as_fd());

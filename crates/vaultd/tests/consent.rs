@@ -10,7 +10,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,9 @@ const SOON: Option<Duration> = Some(Duration::from_secs(10));
 enum Step {
     Password(&'static str, Lifetime),
     Cancel,
-    Wait(Duration),
+    /// Do nothing until the test says to go on, like a user who has not
+    /// answered yet.
+    Hold,
     /// Leave without a word, as a crashed prompter would.
     Exit(i32),
 }
@@ -49,6 +51,8 @@ struct Seen {
 struct Stub {
     scripts: Arc<Mutex<VecDeque<Vec<Step>>>>,
     seen: Arc<Mutex<Seen>>,
+    /// How many held steps may go on.
+    released: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl Stub {
@@ -69,6 +73,12 @@ impl Stub {
         self.seen.lock().unwrap()
     }
 
+    /// Lets one held step go on.
+    fn release(&self) {
+        *self.released.0.lock().unwrap() += 1;
+        self.released.1.notify_all();
+    }
+
     /// Waits until the core has told a prompter this.
     fn await_verdict(&self, verdict: PromptVerdict) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -77,6 +87,16 @@ impl Stub {
                 Instant::now() < deadline,
                 "the prompter never saw {verdict:?}"
             );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until prompters have been told this many things. A requester
+    /// can hear the outcome before the prompter has heard its verdict.
+    fn await_verdicts(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.seen().verdicts.len() < count {
+            assert!(Instant::now() < deadline, "verdict {count} never came");
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -106,6 +126,7 @@ impl Launch for Stub {
     ) -> std::io::Result<Box<dyn Running>> {
         let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         let seen = Arc::clone(&self.seen);
+        let released = Arc::clone(&self.released);
         seen.lock().unwrap().displays.push(display.clone());
         let sock = UnixStream::from(sock);
         Ok(Box::new(Played(thread::spawn(move || {
@@ -128,7 +149,21 @@ impl Launch for Stub {
             };
             for step in script {
                 match step {
-                    Step::Wait(time) => thread::sleep(time),
+                    Step::Hold => {
+                        let (count, changed) = &*released;
+                        let (mut count, waited) = changed
+                            .wait_timeout_while(
+                                count.lock().unwrap(),
+                                Duration::from_secs(10),
+                                |count| *count == 0,
+                            )
+                            .unwrap();
+                        if waited.timed_out() {
+                            note("held and never released".into());
+                            return Some(1);
+                        }
+                        *count -= 1;
+                    }
                     Step::Exit(status) => return Some(status),
                     Step::Cancel => {
                         let answer = frame::encode(&PromptAnswer::Cancel).unwrap();
@@ -360,6 +395,7 @@ fn a_prompt_turns_a_request_into_a_grant_of_the_chosen_lifetime() {
         ConsentState::Granted
     );
 
+    stub.await_verdicts(1);
     {
         let seen = stub.seen();
         assert_eq!(seen.verdicts, [PromptVerdict::Accepted]);
@@ -456,6 +492,7 @@ fn a_wrong_password_can_be_tried_again_but_not_forever() {
         outcome(&mut client, &ticket.id).state,
         ConsentState::Granted
     );
+    stub.await_verdicts(2);
     assert_eq!(
         stub.seen().verdicts,
         [PromptVerdict::WrongPassword, PromptVerdict::Accepted]
@@ -465,6 +502,7 @@ fn a_wrong_password_can_be_tried_again_but_not_forever() {
     let done = outcome(&mut client, &ticket.id);
     assert_eq!(done.state, ConsentState::Dismissed);
     assert!(done.granted.is_empty());
+    stub.await_verdicts(5);
     assert_eq!(
         stub.seen().verdicts[2..],
         [
@@ -625,11 +663,8 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
 
 #[test]
 fn prompts_come_up_one_at_a_time_in_the_order_asked() {
-    let slowly = [
-        Step::Wait(Duration::from_millis(300)),
-        Step::Password("pw", Lifetime::Once),
-    ];
-    let stub = Stub::playing(&[&slowly, &[Step::Password("pw", Lifetime::Once)]]);
+    let held = [Step::Hold, Step::Password("pw", Lifetime::Once)];
+    let stub = Stub::playing(&[&held, &[Step::Password("pw", Lifetime::Once)]]);
     let (daemon, mut admin) = Daemon::start("queue", stub.settings());
     let first = orphan(&mut admin, "first");
     let second = orphan(&mut admin, "second");
@@ -639,6 +674,7 @@ fn prompts_come_up_one_at_a_time_in_the_order_asked() {
     let ticket_one = consent(one.call(access(&[first])));
     let ticket_two = consent(two.call(access(&[second])));
     assert_eq!(pending(&mut admin).len(), 2);
+    stub.release();
     assert_eq!(
         outcome(&mut two, &ticket_two.id).state,
         ConsentState::Granted
@@ -648,6 +684,7 @@ fn prompts_come_up_one_at_a_time_in_the_order_asked() {
         ConsentState::Granted
     );
 
+    stub.await_verdicts(2);
     let seen = stub.seen();
     let name = &seen.requests[0].subject.name;
     assert_eq!(
@@ -696,7 +733,7 @@ fn locking_dismisses_what_is_waiting_and_takes_the_prompt_down() {
 
 #[test]
 fn a_locked_store_is_opened_through_the_prompt() {
-    let stub = Stub::playing(&[&[Step::Password("pw", Lifetime::Once)]]);
+    let stub = Stub::playing(&[&[Step::Hold, Step::Password("pw", Lifetime::Once)]]);
     let (daemon, mut admin) = Daemon::start("unlock", stub.settings());
     let mut client = daemon.connect();
     let mut watcher = daemon.connect();
@@ -713,6 +750,7 @@ fn a_locked_store_is_opened_through_the_prompt() {
     assert_eq!(ticket.state, ConsentState::Pending);
     // Asking twice does not make two prompts.
     assert_eq!(consent(client.call(unlock())).id, ticket.id);
+    stub.release();
 
     assert_eq!(
         outcome(&mut client, &ticket.id).state,
@@ -728,12 +766,8 @@ fn a_locked_store_is_opened_through_the_prompt() {
 
 #[test]
 fn one_prompt_both_opens_the_store_and_grants_access() {
-    // Slow enough for the second request to be made before the answer.
-    let slowly = [
-        Step::Wait(Duration::from_millis(400)),
-        Step::Password("pw", Lifetime::Process),
-    ];
-    let stub = Stub::playing(&[&slowly]);
+    // Answered only once the second request has been made.
+    let stub = Stub::playing(&[&[Step::Hold, Step::Password("pw", Lifetime::Process)]]);
     let (daemon, mut admin) = Daemon::start("locked-access", stub.settings());
     let item = orphan(&mut admin, "Named only once open");
     let mut client = daemon.connect();
@@ -743,6 +777,7 @@ fn one_prompt_both_opens_the_store_and_grants_access() {
     // Someone else waits for the store to open, behind this request.
     let ticket = consent(client.call(access(&[item])));
     let also = consent(waiting.call(unlock()));
+    stub.release();
     let done = outcome(&mut client, &ticket.id);
     assert_eq!(done.state, ConsentState::Granted);
     assert_eq!(done.lifetime, Some(Lifetime::Process));
@@ -804,6 +839,7 @@ fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    settled(&sleeper);
     let pidfd = pidfd_open(sleeper.id()).unwrap();
     let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
     stub.await_prompts(2);
@@ -827,6 +863,19 @@ fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
     );
 }
 
+/// Waits until a child that was just started runs its own program. For a
+/// moment after `spawn` returns, the kernel can still show the image the
+/// child was started from, which is this test.
+fn settled(child: &Child) {
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let exe = format!("/proc/{}/exe", child.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_link(&exe).is_ok_and(|exe| exe == own) {
+        assert!(Instant::now() < deadline, "the child never started");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A shell that waits for a line and then becomes another program.
 fn shapeshifter() -> (Child, OwnedFd) {
     let child = Command::new("/bin/sh")
@@ -835,17 +884,14 @@ fn shapeshifter() -> (Child, OwnedFd) {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
+    settled(&child);
     let pidfd = pidfd_open(child.id()).unwrap();
     (child, pidfd)
 }
 
 #[test]
 fn consent_is_not_carried_over_to_a_program_that_replaced_the_requester() {
-    let slowly = [
-        Step::Wait(Duration::from_millis(500)),
-        Step::Password("pw", Lifetime::Process),
-    ];
-    let stub = Stub::playing(&[&slowly]);
+    let stub = Stub::playing(&[&[Step::Hold, Step::Password("pw", Lifetime::Process)]]);
     let (daemon, mut admin) = Daemon::start("exec", stub.settings());
     let item = orphan(&mut admin, "x");
     let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
@@ -855,11 +901,21 @@ fn consent_is_not_carried_over_to_a_program_that_replaced_the_requester() {
     stub.await_prompts(1);
     // The user is looking at a prompt that names the shell.
     assert_eq!(stub.seen().requests[0].subject.class, Class::Interpreter);
+    let exe = format!("/proc/{}/exe", child.id());
+    let shell = std::fs::read_link(&exe).unwrap();
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    // The answer comes after the shell has become the other program.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_link(&exe).unwrap() == shell {
+        assert!(Instant::now() < deadline, "the shell never moved on");
+        thread::sleep(Duration::from_millis(5));
+    }
+    stub.release();
 
     let done = outcome(&mut relay, &ticket.id);
     assert_eq!(done.state, ConsentState::Denied);
     assert!(done.granted.is_empty());
+    stub.await_verdicts(1);
     assert_eq!(stub.seen().verdicts, [PromptVerdict::Closed]);
     assert_eq!(
         code(relay.call_with_fd(Call::GetSecret(ById { id: item }), Some(pidfd.as_fd()))),
@@ -911,6 +967,7 @@ fn the_prompt_shares_the_limit_on_wrong_passwords() {
         outcome(&mut client, &ticket.id).state,
         ConsentState::Dismissed
     );
+    stub.await_verdicts(1);
     assert!(matches!(
         stub.seen().verdicts[0],
         PromptVerdict::Throttled { seconds } if seconds > 200
