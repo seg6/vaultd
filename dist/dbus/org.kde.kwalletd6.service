@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.kde.kwalletd6
+Exec=/usr/bin/vault-session --kwallet
+SystemdService=vault-session.service

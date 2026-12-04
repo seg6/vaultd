@@ -42,6 +42,30 @@ installed next to this program.
 .B \-\-replace
 Take the name from a service that allows being replaced.
 .TP
+.B \-\-kwallet
+Also answer KWallet's own interface, for programs that speak to its
+daemon and not to the Secret Service: take the names
+.B org.kde.kwalletd6
+and
+.B org.kde.kwalletd5
+where no other service has them, and serve
+.B org.kde.KWallet
+at
+.I /modules/kwalletd6
+and
+.IR /modules/kwalletd5 .
+A wallet is a collection,
+.B kdewallet
+the default one, and an entry is the item KWallet's daemon itself keeps
+in the Secret Service, so either finds what the other stored. A name
+that has an owner is left to it, whatever
+.B \-\-replace
+says. The files that turn this on for the service the session starts
+are in
+.IR /usr/share/vaultd :
+.I vault\-session\-kwallet.conf
+says where each goes.
+.TP
 .B \-\-keep\-open\-on\-sleep
 Do not lock the store before suspend or hibernate.
 .TP

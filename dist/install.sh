@@ -40,9 +40,15 @@ install -Dm644 -t "$share/xdg-desktop-portal/portals" dist/portal/vaultd.portal
 # Files someone copies from, each to a place of their own. The bus's file
 # for org.freedesktop.secrets is one of them: another keyring may have
 # installed a file of that name for the whole system, and the copy in a
-# user's own directory is the one the bus goes by.
+# user's own directory is the one the bus goes by. The files for KWallet's
+# names are three more, with the line that has the front end answer to
+# them: a desktop with KWallet's own daemon keeps it unless its user says
+# otherwise.
 install -Dm644 -t "$share/vaultd" \
     dist/dbus/org.freedesktop.secrets.service \
+    dist/dbus/org.kde.kwalletd6.service \
+    dist/dbus/org.kde.kwalletd5.service \
+    dist/systemd/vault-session-kwallet.conf \
     dist/portal/vaultd-portals.conf \
     dist/pam/vaultd.example
 
