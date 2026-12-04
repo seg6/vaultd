@@ -55,7 +55,7 @@ pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 
 /// A prompt that was started, and what it said when it ended. It knows
 /// where the compositor it runs in keeps its log.
-pub struct Prompt(Child, PathBuf);
+pub struct Prompt(Child, PathBuf, PathBuf);
 
 impl Prompt {
     pub fn running(&mut self) -> bool {
@@ -86,8 +86,16 @@ impl Prompt {
             if Instant::now() >= deadline {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
+                // What sway reports is what the wait went by, and not
+                // every version reports the same.
+                let seen = Command::new("swaymsg")
+                    .args(["--raw", "--type", "get_outputs"])
+                    .env("SWAYSOCK", self.2.join("sway.sock"))
+                    .output()
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_default();
                 panic!(
-                    "timed out waiting for {what}; the prompt said:\n{}\nand sway:\n{}",
+                    "timed out waiting for {what}; the prompt said:\n{}\nand sway:\n{}\nwhose outputs are:\n{seen}",
                     self.said(),
                     fs::read_to_string(&self.1).unwrap_or_default()
                 );
@@ -208,7 +216,7 @@ impl Sway {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start the prompt");
-        Prompt(child, self.log.clone())
+        Prompt(child, self.log.clone(), self.dir.clone())
     }
 
     pub fn ask(&self, kind: &str) -> Value {
