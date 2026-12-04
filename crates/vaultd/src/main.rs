@@ -19,6 +19,8 @@ use vaultd::{secmem, server};
 
 /// Threads that look at callers, in a core that is not the store's owner.
 const READERS: usize = 4;
+/// How long a prompt started by the front end has to connect.
+const PROMPT_WAIT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
 usage: vaultd [options]
@@ -36,6 +38,10 @@ usage: vaultd [options]
                            vault-prompt installed next to vaultd)
   --no-prompter            never open a prompt; requests for consent wait to
                            be answered with `vaultctl consent`
+  --front-end-prompts      do not start the prompt: tell the front end that
+                           one is wanted and take the one it starts, if it
+                           is the program --prompter names. Always so with
+                           --owner, where the display is out of reach
   --front-end PROGRAM      take the requests of other programs from this
                            program only (default: the vault-session
                            installed next to vaultd)
@@ -53,6 +59,7 @@ struct Options {
     socket: Option<PathBuf>,
     owner: Option<u32>,
     owner_group: Option<u32>,
+    front_end_prompts: bool,
     data_dir: Option<PathBuf>,
     /// `None` looks for the prompter next to this program.
     prompter: Option<Prompter>,
@@ -68,6 +75,7 @@ fn parse_args() -> Result<Option<Options>, String> {
         socket: None,
         owner: None,
         owner_group: None,
+        front_end_prompts: false,
         data_dir: None,
         prompter: None,
         front_end: None,
@@ -98,6 +106,7 @@ fn parse_args() -> Result<Option<Options>, String> {
                 options.prompter = Some(Prompter::Program(value("--prompter")?));
             }
             Some("--no-prompter") => options.prompter = Some(Prompter::None),
+            Some("--front-end-prompts") => options.front_end_prompts = true,
             Some("--front-end") => options.front_end = Some(value("--front-end")?),
             Some("--audit-keep-days") => {
                 let days = value("--audit-keep-days")?;
@@ -326,13 +335,23 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         (None, Some(owner)) => vaultd_proto::system_socket_path(owner),
         (None, None) => vaultd_proto::user_socket_path(),
     };
-    // A core that is not the owner cannot reach the owner's display.
-    let prompter = options.prompter.unwrap_or_else(|| match options.owner {
-        Some(_) => Prompter::None,
-        None => installed_prompter(),
-    });
+    // A core that is not the owner cannot reach the owner's display, so
+    // the prompt is started for it.
+    let prompter = match options.prompter.unwrap_or_else(installed_prompter) {
+        Prompter::Program(program) if options.owner.is_some() || options.front_end_prompts => {
+            Prompter::Attached {
+                program,
+                wait: PROMPT_WAIT,
+            }
+        }
+        other => other,
+    };
     let prompts = match &prompter {
         Prompter::Program(program) => format!("prompts from {}", program.display()),
+        Prompter::Attached { program, .. } => format!(
+            "prompts from {} when the front end starts it",
+            program.display()
+        ),
         _ => "no prompter, so consent is given with `vaultctl consent`".to_owned(),
     };
     let core = Core::open_with(

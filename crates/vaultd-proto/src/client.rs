@@ -76,6 +76,12 @@ impl Client {
         }
     }
 
+    /// The connection itself, for a client whose requests are done with
+    /// and that speaks something else on it from here on.
+    pub fn into_socket(self) -> UnixStream {
+        self.sock
+    }
+
     /// Sends one request and waits for its response.
     pub fn call(&mut self, call: Call) -> Result<Reply, ClientError> {
         self.call_with_fd(call, None)

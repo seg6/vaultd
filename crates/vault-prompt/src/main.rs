@@ -18,13 +18,14 @@ mod widgets;
 mod window;
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, TextureOptions};
-use vaultd_proto::Class;
 use vaultd_proto::frame;
-use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptRequest};
+use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptAnswer, PromptRequest};
+use vaultd_proto::{Call, Class, Client, ClientError, ErrorCode};
 
 use dialog::{Dialog, Ending};
 use overlay::Unavailable;
@@ -34,11 +35,17 @@ use window::Window;
 
 const USAGE: &str = "\
 Usage: vault-prompt [--window] --fd N
+       vault-prompt [--window] --attach SOCKET
        vault-prompt [--window] --demo KIND[:CLASS] [LABEL...]
 
 Shows one consent prompt for the vaultd core.
 
   --fd N       Socket inherited from the core.
+  --attach SOCKET
+               Connect to the core listening there and show the request
+               that is waiting for a prompt, if one is. For a core that
+               cannot reach the display (system mode); the session's front
+               end starts the prompt this way.
   --window     Show an ordinary window even where the compositor would let
                the prompt be an overlay that keeps the keyboard. Setting
                VAULT_PROMPT_WINDOW in the core's environment does the same.
@@ -50,7 +57,13 @@ Shows one consent prompt for the vaultd core.
 ";
 
 fn main() -> ExitCode {
-    harden();
+    // A prompt that connects to the core by itself is closed off only
+    // once the core has seen which program it is: a process that hides
+    // its memory from its own user hides its executable from the core's
+    // look as well. It holds nothing worth reading before that.
+    if !std::env::args().any(|arg| arg == "--attach") {
+        harden();
+    }
     match run() {
         Ok(code) => code,
         Err(message) => {
@@ -64,7 +77,22 @@ fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args().skip(1).peekable();
     let window = args.next_if(|arg| arg == "--window").is_some()
         || std::env::var_os("VAULT_PROMPT_WINDOW").is_some_and(|value| !value.is_empty());
+    // A second handle on the connection of a prompt that connected by
+    // itself: the core did not start it and does not see how it ends, so
+    // "nowhere to show this" has to be said in words.
+    let mut attached = None;
     let (sock, core) = match args.next().as_deref() {
+        Some("--attach") => {
+            let socket = args.next().ok_or("--attach needs the core's socket")?;
+            let sock = attach(Path::new(&socket));
+            harden();
+            let Some(sock) = sock? else {
+                // Another prompt was there first, or the request is gone.
+                return Ok(ExitCode::SUCCESS);
+            };
+            attached = Some(sock.try_clone().map_err(|err| err.to_string())?);
+            (sock, None)
+        }
         Some("--fd") => {
             let fd: RawFd = args
                 .next()
@@ -134,6 +162,12 @@ fn run() -> Result<ExitCode, String> {
             if let Some(core) = core {
                 let _ = core.join();
             }
+            if code == ExitCode::from(EXIT_NO_DISPLAY)
+                && let Some(sock) = attached
+                && let Ok(payload) = frame::encode(&PromptAnswer::NoDisplay)
+            {
+                let _ = frame::send(sock.as_fd(), &payload, None);
+            }
             return Ok(code);
         }
     };
@@ -158,6 +192,18 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::from(EXIT_NO_DISPLAY))
         }
         (Ok(()), _) => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// Connects to the core at `socket` as the prompt for the request that is
+/// waiting for one. `None` if none is.
+fn attach(socket: &Path) -> Result<Option<OwnedFd>, String> {
+    let (mut client, _) = Client::connect(socket, "vault-prompt")
+        .map_err(|err| format!("cannot reach the core at {}: {err}", socket.display()))?;
+    match client.call(Call::ShowConsent) {
+        Ok(_) => Ok(Some(OwnedFd::from(client.into_socket()))),
+        Err(ClientError::Server(body)) if body.code == ErrorCode::NotFound => Ok(None),
+        Err(err) => Err(format!("the core does not take this prompt: {err}")),
     }
 }
 

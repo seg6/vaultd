@@ -13,7 +13,11 @@ passes every request on to vaultd. Locks the store before the machine
 sleeps, when you log out and when this service is stopped.
 
 Options:
-      --socket PATH          the core's socket [default: $XDG_RUNTIME_DIR/vaultd/core.sock]
+      --socket PATH          the core's socket [default: /run/vaultd/<uid>.sock if
+                             there is one, else $XDG_RUNTIME_DIR/vaultd/core.sock]
+      --prompt PROGRAM       the prompt to start for a core that cannot start
+                             one itself [default: the vault-prompt installed
+                             beside this program]
       --replace              take the name from a service that allows being replaced
       --keep-open-on-sleep   do not lock the store before suspend or hibernate
       --keep-open-on-exit    do not lock the store at logout or when this
@@ -29,6 +33,7 @@ fn options() -> Result<Option<(Options, bool)>, String> {
         bus: None,
         replace: false,
         watch: None,
+        prompt: None,
     };
     let (mut on_sleep, mut lock_on_exit) = (true, true);
     let mut args = std::env::args_os().skip(1);
@@ -37,6 +42,11 @@ fn options() -> Result<Option<(Options, bool)>, String> {
             Some("--socket") => {
                 options.socket =
                     PathBuf::from(args.next().ok_or("--socket takes the path of a socket")?);
+            }
+            Some("--prompt") => {
+                options.prompt = Some(PathBuf::from(
+                    args.next().ok_or("--prompt takes the path of a program")?,
+                ));
             }
             Some("--replace") => options.replace = true,
             Some("--keep-open-on-sleep") => on_sleep = false,

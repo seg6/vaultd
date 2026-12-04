@@ -11,7 +11,7 @@ use std::thread;
 
 use vaultd_proto::frame;
 use vaultd_proto::{
-    Channel, ErrorBody, ErrorCode, EventFrame, MAX_REPLY, Outcome, Request, Response,
+    Call, Channel, ErrorBody, ErrorCode, EventFrame, MAX_REPLY, Outcome, Request, Response,
 };
 
 use crate::core::{Caller, Core, Session};
@@ -230,6 +230,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             return turn_away(sock, ErrorCode::Invalid, "malformed request");
         };
         let method = call.name();
+        let shows = matches!(call, Call::ShowConsent);
 
         // Inspected again for every request: the process may have exec'd
         // something else since the last one.
@@ -260,6 +261,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
         let result = admit(&peer_subject, owner)
             .and_then(|()| admit(caller.subject, owner))
             .and_then(|()| core.dispatch(session, &caller, call));
+        let reply_ok = Some(result.is_ok());
         let outcome = match result {
             Ok(reply) => Outcome::Ok(reply),
             Err(err) => {
@@ -283,6 +285,13 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             })?,
             Err(err) => return Err(err),
         };
+        let accepted = matches!(reply_ok, Some(true));
         frame::send(sock, &reply, None)?;
+        if shows && accepted {
+            // What comes next on this connection is the prompt's talk
+            // with the core, which is not this thread's to read.
+            core.attach_prompt(UnixStream::from(sock.try_clone_to_owned()?));
+            return Ok(());
+        }
     }
 }

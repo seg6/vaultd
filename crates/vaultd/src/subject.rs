@@ -432,6 +432,11 @@ impl Inspector {
         self.owner
     }
 
+    /// Whether the core runs as another user than the owner.
+    pub fn apart(&self) -> bool {
+        self.readers.is_some()
+    }
+
     /// Describes the process behind `pidfd`. Never fails: whatever cannot
     /// be established makes the subject opaque.
     pub fn inspect(&self, pidfd: BorrowedFd<'_>) -> Subject {

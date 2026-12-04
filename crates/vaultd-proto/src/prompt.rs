@@ -1,7 +1,10 @@
-//! Messages between the core and the prompter it starts.
+//! Messages between the core and the prompter.
 //!
-//! The core hands the prompter one end of a socket pair and speaks the same
-//! framing as on the main socket. The exchange is: one [`PromptRequest`], then
+//! The core hands the prompter it starts one end of a socket pair and
+//! speaks the same framing as on the main socket. Where the core cannot
+//! start one (system mode), the prompter is started in the session and
+//! connects to the core's socket; after `ShowConsent` that connection
+//! carries the same messages. The exchange is: one [`PromptRequest`], then
 //! any number of [`PromptAnswer`] / [`PromptVerdict`] rounds until the core
 //! accepts an answer, the user cancels, or the core closes the prompt.
 //!
@@ -78,6 +81,10 @@ pub enum PromptAnswer {
         lifetime: Lifetime,
     },
     Cancel,
+    /// There is nowhere to show the prompt. Said by a prompter that
+    /// connected to the core by itself; one the core started says it
+    /// with its exit status. The request then waits for a terminal.
+    NoDisplay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

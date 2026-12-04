@@ -275,6 +275,12 @@ impl Core {
         &self.inner.inspector
     }
 
+    /// Takes the connection of a prompt whose `ShowConsent` was accepted.
+    pub fn attach_prompt(&self, prompt: std::os::unix::net::UnixStream) {
+        self.inner.lock().consents.attach(prompt);
+        self.inner.wake.notify_all();
+    }
+
     pub fn store_state(&self) -> StoreState {
         self.inner.lock().vault.state()
     }
@@ -336,6 +342,22 @@ impl Inner {
             .any(|relayer| relayer == Path::new(&subject.exe))
     }
 
+    /// Whether `subject` is the prompt this core has its requests shown
+    /// by, where the prompt connects by itself. Known to be that program,
+    /// as a front end has to be. What this keeps out is a program that
+    /// gets in the prompt's way by accident; one that sets out to pass for
+    /// the prompt learns what the prompt shows, which is on screen for
+    /// every program to read, and can answer nothing without the password.
+    fn may_prompt(&self, subject: &Subject) -> bool {
+        matches!(
+            subject.class,
+            Class::Package | Class::System | Class::UserBinary
+        ) && matches!(
+            &self.consent.prompter,
+            consent::Prompter::Attached { program, .. } if program == Path::new(&subject.exe)
+        )
+    }
+
     fn dispatch(&self, session: &mut Session, caller: &Caller<'_>, call: Call) -> Result<Reply> {
         if !session.hello && !matches!(call, Call::Hello(_)) {
             return Err(Error::invalid("the first request must be Hello"));
@@ -366,7 +388,11 @@ impl Inner {
                 session.client = hello.client.chars().take(64).collect();
                 Ok(Reply::Hello(HelloReply {
                     version: PROTOCOL_VERSION,
-                    mode: Mode::User,
+                    mode: if self.inspector.apart() {
+                        Mode::System
+                    } else {
+                        Mode::User
+                    },
                     state: self.lock().vault.state(),
                 }))
             }
@@ -384,6 +410,19 @@ impl Inner {
                 self.present(session, caller, Credential::Password(auth.password), false)
             }
             Call::AnswerConsent(answer) => self.answer_consent(session, caller, answer),
+            Call::ShowConsent => {
+                if session.channel != Channel::Direct || !self.may_prompt(caller.subject) {
+                    return Err(Error::Denied(
+                        "only the prompt installed with this core shows its requests".into(),
+                    ));
+                }
+                if !self.lock().consents.wants_prompt() {
+                    return Err(Error::NotFound("no request is waiting for a prompt"));
+                }
+                // The connection is the prompt's from here on: the server
+                // hands it over once this answer is sent.
+                Ok(Reply::Done)
+            }
             Call::AddGrant(new) => self.add_grant(session, caller, new),
             Call::Export(export) => self.export(session, caller, export),
             Call::Import(import) => self.import(session, caller, import),
@@ -920,6 +959,7 @@ impl State {
             | Call::Authenticate(_)
             | Call::SetPassword(_)
             | Call::AnswerConsent(_)
+            | Call::ShowConsent
             | Call::Export(_)
             | Call::Import(_)
             | Call::AddGrant(_) => Err(Error::Internal(

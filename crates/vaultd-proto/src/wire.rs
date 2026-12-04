@@ -70,6 +70,7 @@ pub enum Call {
     CancelConsent(ById),
     ListConsents,
     AnswerConsent(AnswerConsent),
+    ShowConsent,
     Check,
     Export(Export),
     Import(Import),
@@ -115,6 +116,7 @@ impl Call {
             Call::CancelConsent(_) => "CancelConsent",
             Call::ListConsents => "ListConsents",
             Call::AnswerConsent(_) => "AnswerConsent",
+            Call::ShowConsent => "ShowConsent",
         }
     }
 }
@@ -158,6 +160,11 @@ pub enum Event {
     CollectionCreated(ById),
     CollectionChanged(ById),
     CollectionDeleted(ById),
+    /// A request is waiting for a prompt, and this core starts none: it
+    /// runs as a user who cannot reach the display. Whoever can, the
+    /// session's front end, starts the prompt, which then sends
+    /// `ShowConsent`.
+    PromptWanted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

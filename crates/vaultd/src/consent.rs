@@ -92,6 +92,11 @@ pub enum Prompter {
     None,
     /// By starting this program for each prompt.
     Program(PathBuf),
+    /// By telling the session's front end that a prompt is wanted, and
+    /// taking the one that then connects, if it is this program. For a
+    /// core that cannot reach the display itself. A request nobody shows
+    /// within `wait` is left to be answered from a terminal.
+    Attached { program: PathBuf, wait: Duration },
     /// Some other way. Tests use it.
     Custom(Arc<dyn Launch>),
 }
@@ -161,6 +166,10 @@ pub(crate) struct Consents {
     cooldowns: HashMap<(Class, String), Cooldown>,
     /// The request whose prompt is up, and the core's end of its socket.
     showing: Option<(Id, Arc<UnixStream>)>,
+    /// A request is waiting for a prompt to connect.
+    wanted: bool,
+    /// The prompt that did.
+    attached: Option<UnixStream>,
     shutdown: bool,
 }
 
@@ -248,6 +257,20 @@ impl Consents {
 
     fn get_mut(&mut self, id: &Id) -> Option<&mut Pending> {
         self.pending.iter_mut().find(|pending| pending.id == *id)
+    }
+
+    /// Whether a prompt that connects now has a request to show.
+    pub(crate) fn wants_prompt(&self) -> bool {
+        self.wanted && self.attached.is_none()
+    }
+
+    /// Takes the connection of a prompt that sent `ShowConsent`. One that
+    /// comes when none is wanted any more is closed, which is all a
+    /// prompt needs to be told.
+    pub(crate) fn attach(&mut self, prompt: UnixStream) {
+        if self.wants_prompt() {
+            self.attached = Some(prompt);
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -1214,28 +1237,75 @@ enum End {
     Settled,
     /// The prompter went away without an answer.
     Lost,
+    /// The prompter said it has nowhere to show anything.
+    Unshown,
+}
+
+/// A prompter that connected by itself. The core did not start it and has
+/// nothing to wait for when it is done.
+struct Attached;
+
+impl Running for Attached {
+    fn finish(self: Box<Self>) -> Option<i32> {
+        None
+    }
+}
+
+/// Says that a prompt is wanted and waits for one to connect.
+fn await_prompter(inner: &Inner, job: &Job, wait: Duration) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + wait;
+    let mut state = inner.lock();
+    state.consents.wanted = true;
+    state.emit(Event::PromptWanted);
+    let prompt = loop {
+        if let Some(prompt) = state.consents.attached.take() {
+            break Ok(prompt);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break Err(io::Error::other("no prompt connected in time"));
+        }
+        if state.consents.shutdown || state.consents.get(&job.id).is_none() {
+            break Err(io::Error::other("the request ended before a prompt came"));
+        }
+        state = inner
+            .wake
+            .wait_timeout(state, left.min(TICK))
+            .expect("core state lock")
+            .0;
+    };
+    state.consents.wanted = false;
+    state.consents.attached = None;
+    prompt
 }
 
 fn show(inner: &Inner, job: Job) {
-    let pair = UnixStream::pair().and_then(|(ours, theirs)| {
-        // A prompter that stops halfway through a message does not hold up
-        // everyone behind it.
+    // A prompter that stops halfway through a message does not hold up
+    // everyone behind it.
+    let patient = |ours: UnixStream| {
         ours.set_read_timeout(Some(PROMPTER_IO))?;
         ours.set_write_timeout(Some(PROMPTER_IO))?;
-        Ok((Arc::new(ours), OwnedFd::from(theirs)))
-    });
-    let launched = pair.and_then(|(ours, theirs)| {
-        let running = match &inner.consent.prompter {
-            Prompter::None => return Err(io::Error::other("no prompter is configured")),
-            Prompter::Program(program) => launch_program(program, theirs, &job.display)?,
-            Prompter::Custom(launcher) => launcher.launch(theirs, &job.display)?,
-        };
-        Ok((ours, running))
-    });
+        Ok(Arc::new(ours))
+    };
+    let started = |launch: &dyn Fn(OwnedFd) -> io::Result<Box<dyn Running>>| {
+        let (ours, theirs) = UnixStream::pair()?;
+        let ours = patient(ours)?;
+        Ok((ours, launch(OwnedFd::from(theirs))?))
+    };
+    let launched = match &inner.consent.prompter {
+        Prompter::None => Err(io::Error::other("no prompter is configured")),
+        Prompter::Program(program) => {
+            started(&|theirs| launch_program(program, theirs, &job.display))
+        }
+        Prompter::Custom(launcher) => started(&|theirs| launcher.launch(theirs, &job.display)),
+        Prompter::Attached { wait, .. } => await_prompter(inner, &job, *wait)
+            .and_then(patient)
+            .map(|ours| (ours, Box::new(Attached) as Box<dyn Running>)),
+    };
     let (ours, running) = match launched {
         Ok(launched) => launched,
         Err(err) => {
-            eprintln!("vaultd: cannot start the prompter: {err}");
+            eprintln!("vaultd: no prompt for a request: {err}");
             inner.lock().cannot_show(&job.id);
             return;
         }
@@ -1256,7 +1326,9 @@ fn show(inner: &Inner, job: Job) {
     drop(ours);
     let status = running.finish();
 
-    if let End::Lost = end {
+    if matches!(end, End::Unshown) {
+        inner.lock().cannot_show(&job.id);
+    } else if let End::Lost = end {
         let mut state = inner.lock();
         if status == Some(i32::from(EXIT_NO_DISPLAY)) {
             state.cannot_show(&job.id);
@@ -1333,6 +1405,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                 dismiss("declined at the prompt");
                 return End::Settled;
             }
+            Ok(PromptAnswer::NoDisplay) => return End::Unshown,
             Err(_) => return End::Lost,
         };
         if let Some(wait) = inner.lock().throttled() {

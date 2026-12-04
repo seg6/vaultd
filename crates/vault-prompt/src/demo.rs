@@ -119,6 +119,7 @@ fn serve(sock: &UnixStream, request: &PromptRequest) -> io::Result<String> {
         };
         match frame::decode::<PromptAnswer>(&frame.payload)? {
             PromptAnswer::Cancel => return Ok("cancelled".to_owned()),
+            PromptAnswer::NoDisplay => return Ok("not shown".to_owned()),
             PromptAnswer::Password { password, lifetime } => {
                 // Roughly what the key derivation costs the real core.
                 thread::sleep(Duration::from_millis(300));

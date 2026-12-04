@@ -9,6 +9,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use vaultd_proto::{
@@ -150,8 +155,16 @@ pub struct Service {
     /// Where the session showed windows when this service started. A core
     /// started before the session has no display of its own.
     display: BTreeMap<String, String>,
+    /// The prompt to start when the core asks for one, and how many of
+    /// those are running.
+    prompt: Option<PathBuf>,
+    prompts: Arc<AtomicUsize>,
     serial: u64,
 }
+
+/// Prompts this service has running at once, at most. The core asks for
+/// one at a time; this is for a core that does not.
+const MAX_PROMPTS: usize = 4;
 
 /// One method call and the parts of its header every handler needs.
 struct Request<'a> {
@@ -217,7 +230,14 @@ fn item_properties(mut given: HashMap<String, OwnedValue>) -> Result<(String, At
 }
 
 impl Service {
-    pub fn new(bus: Connection, link: Link, display: BTreeMap<String, String>) -> Service {
+    /// `prompt` is the program started when the core says it wants a
+    /// prompt and cannot show one itself.
+    pub fn new(
+        bus: Connection,
+        link: Link,
+        display: BTreeMap<String, String>,
+        prompt: Option<PathBuf>,
+    ) -> Service {
         Service {
             bus,
             link,
@@ -225,7 +245,59 @@ impl Service {
             sessions: HashMap::new(),
             asking: HashMap::new(),
             display,
+            prompt,
+            prompts: Arc::new(AtomicUsize::new(0)),
             serial: 0,
+        }
+    }
+
+    /// Where the session shows its windows now. This service can outlive
+    /// the session it started in, and the next session may show them
+    /// somewhere else.
+    fn display_now(&self) -> BTreeMap<String, String> {
+        let mut display = self.display.clone();
+        if let Some(now) = crate::bus::session_environment(&self.bus) {
+            crate::refresh(&mut display, &now);
+        }
+        display
+    }
+
+    /// Starts the prompt for a core that cannot: one that runs as a user
+    /// of its own has no way to the display. The prompt connects to the
+    /// core by itself and is told what to ask; the password goes from it
+    /// to the core and not through here.
+    fn show_prompt(&self) {
+        let Some(program) = &self.prompt else {
+            eprintln!(
+                "vault-session: the core wants a prompt shown and none is installed                  beside this service; `vaultctl consent` answers from a terminal"
+            );
+            return;
+        };
+        if self.prompts.load(Ordering::Relaxed) >= MAX_PROMPTS {
+            return;
+        }
+        let started = Command::new(program)
+            .arg("--attach")
+            .arg(self.link.path())
+            .envs(self.display_now())
+            .stdin(Stdio::null())
+            .spawn();
+        let mut prompt = match started {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                eprintln!("vault-session: cannot start {}: {err}", program.display());
+                return;
+            }
+        };
+        let running = Arc::clone(&self.prompts);
+        running.fetch_add(1, Ordering::Relaxed);
+        let waiter = thread::Builder::new().name("prompt".into()).spawn(move || {
+            let _ = prompt.wait();
+            running.fetch_sub(1, Ordering::Relaxed);
+        });
+        if waiter.is_err() {
+            // The prompt runs all the same; it is only not waited for.
+            self.prompts.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -1115,15 +1187,9 @@ impl Service {
             return;
         };
         let owner = asking.owner.clone();
-        // This service can outlive the session it started in, and the next
-        // session may show its windows somewhere else.
-        let mut display = self.display.clone();
-        if let Some(now) = crate::bus::session_environment(&self.bus) {
-            crate::refresh(&mut display, &now);
-        }
         let start = StartConsent {
             what: asking.what.clone(),
-            display,
+            display: self.display_now(),
         };
         match self.ask(&owner, Call::StartConsent(start)) {
             Ok(Reply::Consent(info)) if info.state == ConsentState::Pending => {
@@ -1641,6 +1707,7 @@ impl Service {
             Event::CollectionCreated(by) => collection_signal(self, "CollectionCreated", &by.id),
             Event::CollectionChanged(by) => collection_signal(self, "CollectionChanged", &by.id),
             Event::CollectionDeleted(by) => collection_signal(self, "CollectionDeleted", &by.id),
+            Event::PromptWanted => self.show_prompt(),
         }
     }
 

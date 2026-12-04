@@ -36,6 +36,18 @@ pub struct Options {
     pub replace: bool,
     /// What logind is watched for to lock the store, if anything.
     pub watch: Option<logind::Watch>,
+    /// The prompt to start for a core that cannot start one. The
+    /// `vault-prompt` installed beside this program when `None`.
+    pub prompt: Option<PathBuf>,
+}
+
+/// The prompt that was installed with this program: the file next to it,
+/// as the core finds its own. Not one found through `PATH`.
+fn installed_prompt() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("vault-prompt"))
+        .filter(|program| program.is_file())
 }
 
 /// The variables that say where a session shows its windows. They change
@@ -114,7 +126,8 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
         logind::spawn(options.socket.clone(), watch.clone());
     }
     ready();
-    let service = Service::new(bus, link, display());
+    let prompt = options.prompt.clone().or_else(installed_prompt);
+    let service = Service::new(bus, link, display(), prompt);
     Ok(service.run(rx, || backlog.handled()))
 }
 

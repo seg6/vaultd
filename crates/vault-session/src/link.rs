@@ -61,6 +61,11 @@ impl Link {
         }))
     }
 
+    /// The core's socket.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
     fn live(&self) -> MutexGuard<'_, Option<Live>> {
         self.0.live.lock().expect("core link lock")
     }
