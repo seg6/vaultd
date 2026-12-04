@@ -14,9 +14,9 @@ use clap::{Parser, Subcommand};
 use vaultd_proto::client::unexpected;
 use vaultd_proto::{
     Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
-    ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, Id, Init, ItemRef,
-    Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret, SetAlias,
-    SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState,
+    ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, GetSecretFor, Id, Init,
+    ItemRef, Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret,
+    SetAlias, SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState,
 };
 
 use crate::output::{fields, short, table, time, word};
@@ -87,6 +87,19 @@ enum Command {
     /// Read the decision log
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// Start a command with secrets in its environment
+    ///
+    /// The password is asked for every time. For a job that runs with
+    /// nobody there, this is the wrong tool.
+    Run {
+        /// A variable and the item whose secret it gets: NAME=ITEM, where
+        /// ITEM is an id or attributes as key=value,key=value
+        #[arg(long = "env", short = 'e', value_name = "NAME=ITEM", value_parser = parse_env, required = true)]
+        env: Vec<(String, String)>,
+        /// The command and its arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// Read everything back and say what does not hold up
     Check,
     /// Print the completion script for a shell
@@ -349,6 +362,93 @@ fn parse_attr(text: &str) -> std::result::Result<(String, String), String> {
     }
 }
 
+fn parse_env(text: &str) -> std::result::Result<(String, String), String> {
+    let (name, item) = text
+        .split_once('=')
+        .filter(|(name, item)| !name.is_empty() && !item.is_empty())
+        .ok_or_else(|| format!("expected NAME=ITEM, got {text:?}"))?;
+    if name.contains('\0') {
+        return Err("a variable's name has no NUL in it".into());
+    }
+    Ok((name.to_owned(), item.to_owned()))
+}
+
+/// Reads the secrets and becomes the command, which finds them in its
+/// environment and nowhere else: not in an argument, where every program
+/// could read them, and not in a file.
+fn run_with(
+    session: &mut Session,
+    env: Vec<(String, String)>,
+    command: Vec<std::ffi::OsString>,
+) -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::CommandExt;
+
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| Failure::new("no command"))?;
+    let named = program.to_string_lossy().into_owned();
+    // Whatever this program was allowed before: its word is anybody's.
+    session.elevate()?;
+    let mut child = std::process::Command::new(program);
+    child.args(args);
+    // Every item is found before any secret is read: a name that is
+    // wrong reads nothing.
+    let mut wanted = Vec::new();
+    for (name, item) in env {
+        let id = if item.contains('=') {
+            let attrs = item
+                .split(',')
+                .map(parse_attr)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Failure)?;
+            let found = items(session.call(Call::Search(Search {
+                attrs: attr_map(attrs),
+                collection: None,
+            }))?)?;
+            match found.as_slice() {
+                [one] => one.id,
+                [] => return Err(Failure(format!("{name}: no item has these attributes"))),
+                many => {
+                    return Err(Failure(format!(
+                        "{name}: {} items have these attributes; name one by id",
+                        many.len()
+                    )));
+                }
+            }
+        } else {
+            item_id(session, &item)?
+        };
+        wanted.push((name, id));
+    }
+    for (name, id) in wanted {
+        let command = named.clone();
+        let reply = session.call_fresh(
+            || {
+                Call::GetSecretFor(GetSecretFor {
+                    id,
+                    command: command.clone(),
+                })
+            },
+            None,
+        )?;
+        let Reply::Secret(reply) = reply else {
+            return Err(unexpected(&reply).into());
+        };
+        if reply.secret.expose().contains(&0) {
+            return Err(Failure(format!(
+                "{name}: the secret has a NUL in it and cannot be in an environment"
+            )));
+        }
+        child.env(
+            name,
+            std::ffi::OsString::from_vec(reply.secret.expose().to_vec()),
+        );
+    }
+    let err = child.exec();
+    Err(Failure(format!("cannot run {named}: {err}")))
+}
+
 fn attr_map(pairs: Vec<(String, String)>) -> Attrs {
     pairs.into_iter().collect()
 }
@@ -558,6 +658,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             other => return Err(unexpected(&other).into()),
         },
+        Command::Run { env, command } => run_with(&mut session, env, command)?,
         Command::Check => backup::check(&mut session)?,
         Command::Doctor { .. } | Command::Completions { .. } => {
             unreachable!("handled before the core was reached")

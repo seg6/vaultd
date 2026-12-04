@@ -637,6 +637,72 @@ fn ssh_keys_are_made_listed_handed_over_and_removed() {
     assert!(!again.ok);
 }
 
+#[test]
+fn a_command_is_started_with_secrets_in_its_environment() {
+    let daemon = Daemon::start("run");
+    daemon.init();
+    let token = daemon.add("token", &["service=forge"], "s3cr3t-token");
+    daemon.add("database", &["service=db", "user=app"], "hunter2\n");
+    let script = r#"printf '%s|%s|' "$TOKEN" "$DB"; tr '\0' ' ' < /proc/$$/cmdline; exit 7"#;
+    let run = |password: &str, extra: &[&str]| {
+        let mut args = vec!["--password-fd", "0", "run", "-e"];
+        let first = format!("TOKEN={token}");
+        args.push(&first);
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "sh", "-c", script]);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+            .arg("--socket")
+            .arg(&daemon.socket)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(password.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // The command's own status comes back, and what it was given is in
+    // its environment and not among its arguments.
+    let ran = run("pw\n", &["-e", "DB=service=db,user=app"]);
+    let out = String::from_utf8(ran.stdout).unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let parts: Vec<&str> = out.splitn(3, '|').collect();
+    assert_eq!(parts[..2], ["s3cr3t-token", "hunter2"]);
+    let arguments = parts[2];
+    assert!(arguments.starts_with("sh -c "), "{arguments}");
+    assert!(!arguments.contains("s3cr3t") && !arguments.contains("hunter2"));
+
+    // The password every time, and a wrong one starts nothing.
+    let refused = run("wrong\n", &[]);
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    assert_ne!(refused.status.code(), Some(7));
+    // Nor does an item that is not there, or one of several.
+    let none = run("pw\n", &["-e", "DB=service=nowhere"]);
+    assert!(!none.status.success() && none.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no item has these attributes"));
+
+    // The log says what each secret was read for.
+    let log = daemon.with_password(&["audit", "tail"], "pw\n");
+    let reads = log
+        .lines()
+        .filter(|line| line.contains("GetSecret") && line.contains(r#"to run "sh""#))
+        .count();
+    assert_eq!(reads, 2, "{log}");
+}
+
 fn first_word(listing: &str, label: &str) -> String {
     let line = listing
         .lines()
