@@ -5,8 +5,9 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -706,6 +707,146 @@ fn a_relay_is_answered_for_the_process_it_names() {
         Class::Interpreter
     );
     assert!(refused.record.detail.as_ref().unwrap().contains("notify"));
+}
+
+#[test]
+fn the_password_lets_a_named_program_in_without_a_question() {
+    let (daemon, mut admin, _init) = Daemon::initialised("assign");
+    let item = add(&mut admin, "Token", &[("app", "sleep")], "zzz");
+    revoke_all(&mut admin);
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let (_sleep, sleep) = Sleeper::spawn("/usr/bin/sleep", &["30"]);
+    let get = || Call::GetSecret(ById { id: item });
+    assert_eq!(
+        code(relay.call_with_fd(get(), Some(sleep.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+
+    let assign = |exe: &str, object: ObjectMatch, ops: Ops| {
+        Call::AddGrant(AddGrant {
+            exe: exe.into(),
+            object,
+            ops,
+        })
+    };
+    let to_item = ObjectMatch::Item(item);
+
+    // Only whoever just typed the password, into the program that asks.
+    assert_eq!(
+        code(relay.call(assign("/usr/bin/sleep", to_item, Ops::READ))),
+        ErrorCode::Unsupported
+    );
+    let mut stranger = daemon.connect();
+    assert_eq!(
+        code(stranger.call(assign("/usr/bin/sleep", to_item, Ops::READ))),
+        ErrorCode::NeedsConsent
+    );
+
+    // Not for a program that runs whatever it is handed, nor for a script,
+    // nor for nothing.
+    let refused = |admin: &mut Client, call: Call| match admin.call(call) {
+        Err(ClientError::Server(body)) => (body.code, body.msg),
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let (why, said) = refused(&mut admin, assign("/bin/sh", to_item, Ops::READ));
+    assert_eq!(why, ErrorCode::Invalid);
+    assert!(said.contains("asked each time"), "{said}");
+    let script = daemon.dir.join("script");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (why, said) = refused(
+        &mut admin,
+        assign(script.to_str().unwrap(), to_item, Ops::READ),
+    );
+    assert_eq!(why, ErrorCode::Invalid);
+    assert!(said.contains("it is a script"), "{said}");
+    let (why, _) = refused(&mut admin, assign("/no/such/program", to_item, Ops::READ));
+    assert_eq!(why, ErrorCode::Invalid);
+    let (why, _) = refused(
+        &mut admin,
+        assign("/usr/bin/sleep", ObjectMatch::Item(Id::random()), Ops::READ),
+    );
+    assert_eq!(why, ErrorCode::NotFound);
+    let (why, _) = refused(
+        &mut admin,
+        assign("/usr/bin/sleep", to_item, Ops::default()),
+    );
+    assert_eq!(why, ErrorCode::Invalid);
+    assert!(grants(&mut admin).is_empty());
+
+    // Reading, and nothing else.
+    let Reply::Grant(grant) = admin
+        .call(assign("/usr/bin/sleep", to_item, Ops::READ))
+        .unwrap()
+    else {
+        panic!("not a grant");
+    };
+    assert_eq!(
+        (grant.object, grant.ops, grant.lifetime, grant.origin),
+        (to_item, Ops::READ, Lifetime::Persistent, Origin::Admin)
+    );
+    let named = match &grant.subject {
+        SubjectMatch::Package { exe, .. } | SubjectMatch::Digest { exe, .. } => exe.as_str(),
+        other => panic!("unexpected subject: {other:?}"),
+    };
+    assert_eq!(
+        Path::new(named),
+        Path::new("/usr/bin/sleep").canonicalize().unwrap()
+    );
+    assert!(matches!(
+        relay.call_with_fd(get(), Some(sleep.as_fd())).unwrap(),
+        Reply::Secret(_)
+    ));
+    let rename = || {
+        Call::UpdateItem(UpdateItem {
+            id: item,
+            label: Some("Renamed".into()),
+            attrs: None,
+            secret: None,
+            content_type: None,
+        })
+    };
+    assert_eq!(
+        code(relay.call_with_fd(rename(), Some(sleep.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+    // Another program is as much a stranger as before.
+    let (_shell, shell) = Sleeper::spawn("/usr/bin/cat", &[]);
+    assert_eq!(
+        code(relay.call_with_fd(get(), Some(shell.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+
+    // Said again with more, it is the same permission, wider.
+    let Reply::Grant(wider) = admin
+        .call(assign("/usr/bin/sleep", to_item, Ops::ALL))
+        .unwrap()
+    else {
+        panic!("not a grant");
+    };
+    assert_eq!((wider.id, wider.ops), (grant.id, Ops::ALL));
+    assert_eq!(grants(&mut admin).len(), 1);
+    assert!(matches!(
+        relay.call_with_fd(rename(), Some(sleep.as_fd())).unwrap(),
+        Reply::Item(_)
+    ));
+
+    // It is in the log, and it is still there after the store was locked.
+    let log = audit(&mut admin);
+    let record = &log
+        .iter()
+        .find(|entry| entry.record.event == "AddGrant")
+        .expect("a record of the permission")
+        .record;
+    assert_eq!(record.grant, Some(grant.id));
+    assert_eq!(record.items, [item]);
+    assert_eq!(record.detail.as_deref(), Some("for /usr/bin/sleep"));
+    admin.call(Call::Lock).unwrap();
+    unlock(&mut admin, Credential::Password(Secret::from("pw"))).unwrap();
+    assert!(matches!(
+        relay.call_with_fd(get(), Some(sleep.as_fd())).unwrap(),
+        Reply::Secret(_)
+    ));
 }
 
 #[test]

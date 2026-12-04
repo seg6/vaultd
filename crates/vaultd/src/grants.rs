@@ -161,6 +161,50 @@ impl Grants {
         Ok(grant)
     }
 
+    /// A standing grant the user hands out ahead of time, to a program
+    /// named by what its processes are matched on. One that exists for the
+    /// same program and object is widened.
+    pub fn assign(
+        &mut self,
+        vault: &Vault,
+        subject: SubjectMatch,
+        object: ObjectMatch,
+        ops: Ops,
+    ) -> Result<GrantInfo> {
+        if let Some(existing) = self.list.iter_mut().find(|grant| {
+            grant.lifetime == Lifetime::Persistent
+                && grant.subject == subject
+                && grant.object == object
+        }) {
+            let mut widened = existing.clone();
+            widened.ops = Ops {
+                read: existing.ops.read || ops.read,
+                write: existing.ops.write || ops.write,
+                delete: existing.ops.delete || ops.delete,
+            };
+            if widened.ops != existing.ops {
+                vault.grant_put(&widened.id, &encode(&widened)?)?;
+                *existing = widened;
+            }
+            return Ok(existing.clone());
+        }
+        let grant = GrantInfo {
+            id: Id::random(),
+            subject,
+            object,
+            ops,
+            level: None,
+            lifetime: Lifetime::Persistent,
+            origin: Origin::Admin,
+            created: now(),
+            last_used: 0,
+            uses: 0,
+        };
+        vault.grant_put(&grant.id, &encode(&grant)?)?;
+        self.list.push(grant.clone());
+        Ok(grant)
+    }
+
     /// Puts back a standing grant that was read from a backup. Says whether
     /// it was added: one that is not standing, is tied to a single process,
     /// or matches one the store has (the same subject on the same object)

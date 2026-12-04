@@ -59,6 +59,7 @@ pub enum Call {
     GetSecret(ById),
     ListGrants,
     RevokeGrant(ById),
+    AddGrant(AddGrant),
     GetPolicy,
     SetPolicy(SetPolicy),
     AuditTail(AuditTail),
@@ -103,6 +104,7 @@ impl Call {
             Call::GetSecret(_) => "GetSecret",
             Call::ListGrants => "ListGrants",
             Call::RevokeGrant(_) => "RevokeGrant",
+            Call::AddGrant(_) => "AddGrant",
             Call::GetPolicy => "GetPolicy",
             Call::SetPolicy(_) => "SetPolicy",
             Call::AuditTail(_) => "AuditTail",
@@ -131,6 +133,7 @@ pub enum Reply {
     Access(AccessReply),
     Secret(SecretReply),
     Grants(Vec<GrantInfo>),
+    Grant(GrantInfo),
     Policy(Policy),
     Audit(Vec<AuditEntry>),
     AuditVerify(AuditVerifyReply),
@@ -688,6 +691,17 @@ pub enum Origin {
     Consent,
     /// Assigned through an administrative command.
     Admin,
+}
+
+/// Gives the program in an executable file a standing permission, without
+/// it having asked. Needs the password presented a moment ago on the direct
+/// channel: this is the user deciding ahead of time.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AddGrant {
+    /// Path of the executable, as a process running it would show it.
+    pub exe: String,
+    pub object: ObjectMatch,
+    pub ops: Ops,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

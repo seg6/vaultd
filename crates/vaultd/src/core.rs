@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Access, AccessReply, Action, AuditRecord, ById, Call, Channel, CreateItem, Credential, Event,
-    HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime, MetadataMode, Mode,
-    ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply, RequestAccess, Secret,
-    SecretReply, StatusReply, StoreState, UpdateItem,
+    Access, AccessReply, Action, AddGrant, AuditRecord, ById, Call, Channel, CreateItem,
+    Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime,
+    MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply,
+    RequestAccess, Secret, SecretReply, StatusReply, StoreState, SubjectMatch, UpdateItem,
 };
 
 use crate::audit::Audit;
@@ -335,6 +335,7 @@ impl Inner {
                 self.present(session, caller, Credential::Password(auth.password), false)
             }
             Call::AnswerConsent(answer) => self.answer_consent(session, caller, answer),
+            Call::AddGrant(new) => self.add_grant(session, caller, new),
             Call::Export(export) => self.export(session, caller, export),
             Call::Import(import) => self.import(session, caller, import),
             other => {
@@ -344,6 +345,31 @@ impl Inner {
                 reply
             }
         }
+    }
+
+    /// The user gives a program a standing permission without the program
+    /// having asked. What the program is, is worked out here from its
+    /// file, the way it is for a process that connects. Reading the file
+    /// can take a while and happens without the state lock.
+    fn add_grant(&self, session: &Session, caller: &Caller<'_>, new: AddGrant) -> Result<Reply> {
+        {
+            let state = self.lock();
+            state.may_assign(&state.cx(session, caller))?;
+        }
+        let subject = match self.inspector.matcher_for(Path::new(&new.exe)) {
+            Ok(Some(subject)) => subject,
+            Ok(None) => {
+                return Err(Error::invalid(format!(
+                    "{} runs whatever it is handed, so a permission for it would be \
+                     one for every script; such programs are asked each time",
+                    new.exe
+                )));
+            }
+            Err(err) => return Err(Error::invalid(format!("{}: {err}", new.exe))),
+        };
+        let mut state = self.lock();
+        let cx = state.cx(session, caller);
+        state.add_grant(&cx, new, subject).map(Reply::Grant)
     }
 
     /// Checks a credential. The slow part runs without the state lock, so a
@@ -845,10 +871,58 @@ impl State {
             | Call::SetPassword(_)
             | Call::AnswerConsent(_)
             | Call::Export(_)
-            | Call::Import(_) => Err(Error::Internal(
+            | Call::Import(_)
+            | Call::AddGrant(_) => Err(Error::Internal(
                 "request routed to the wrong handler".into(),
             )),
         }
+    }
+
+    /// Whether the caller may hand out permissions at all.
+    fn may_assign(&self, cx: &Cx<'_>) -> Result<()> {
+        if cx.session.channel != Channel::Direct {
+            return Err(Error::Unsupported(
+                "a relaying connection cannot hand out permissions".into(),
+            ));
+        }
+        self.require_unlocked()?;
+        cx.require_fresh()
+    }
+
+    fn add_grant(
+        &mut self,
+        cx: &Cx<'_>,
+        new: AddGrant,
+        subject: SubjectMatch,
+    ) -> Result<GrantInfo> {
+        self.may_assign(cx)?;
+        if new.ops == Ops::default() {
+            return Err(Error::invalid("a permission allows at least one thing"));
+        }
+        let exists = match &new.object {
+            ObjectMatch::Item(id) => self.vault.db().item(id)?.is_some(),
+            ObjectMatch::Collection(id) => self.vault.db().collection(id)?.is_some(),
+        };
+        if !exists {
+            return Err(Error::NotFound(match new.object {
+                ObjectMatch::Item(_) => "item",
+                ObjectMatch::Collection(_) => "collection",
+            }));
+        }
+        let mut record = cx.record("AddGrant", "ok");
+        match new.object {
+            ObjectMatch::Item(item) => record.items.push(item),
+            ObjectMatch::Collection(collection) => record.collection = Some(collection),
+        }
+        note(&mut record, format!("for {}", new.exe));
+        self.atomically(|state| {
+            let grant = state
+                .grants
+                .assign(&state.vault, subject, new.object, new.ops)?;
+            record.grant = Some(grant.id);
+            state.record(record)?;
+            Ok(grant)
+        })
     }
 
     /// Deny rule, then grant, then the first matching rule.

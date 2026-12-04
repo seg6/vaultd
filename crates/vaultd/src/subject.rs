@@ -447,6 +447,47 @@ impl Inspector {
         }
     }
 
+    /// What a grant for the program in the file at `path` is keyed on: what
+    /// [`Subject::matcher`] gives for a process running it outside a
+    /// sandbox. `Ok(None)` for a program that never earns an identity,
+    /// because it runs whatever it is handed.
+    pub fn matcher_for(&self, path: &Path) -> io::Result<Option<SubjectMatch>> {
+        let refuse = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
+        // A process shows the file it runs, not the link that led to it.
+        let path = path.canonicalize()?;
+        let exe = path
+            .to_str()
+            .ok_or_else(|| refuse("its path is not valid UTF-8"))?
+            .to_owned();
+        let mut file = File::open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return Err(refuse("it is not an executable file"));
+        }
+        let mut start = [0u8; 2];
+        if file.read(&mut start)? == 2 && &start == b"#!" {
+            return Err(refuse(
+                "it is a script, and the process that runs it is its interpreter; \
+                 name the program the script starts",
+            ));
+        }
+        if is_generic_tool(&exe) {
+            return Ok(None);
+        }
+        if root_owned_chain(&path)
+            && let Some(name) = self.packages.owner(&exe)
+        {
+            return Ok(Some(SubjectMatch::Package { name, exe }));
+        }
+        let digest = self
+            .digest(File::open(&path)?, &meta)
+            .ok_or_else(|| refuse("it is too large to be told apart by its contents"))?;
+        Ok(Some(SubjectMatch::Digest {
+            sha256: hex::encode(&digest),
+            exe,
+        }))
+    }
+
     fn digest(&self, mut exe: File, meta: &std::fs::Metadata) -> Option<[u8; 32]> {
         if meta.size() > HASH_LIMIT {
             return None;
