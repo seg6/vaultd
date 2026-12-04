@@ -29,11 +29,21 @@ pub struct Client {
 impl Client {
     /// Connects and introduces the client on the direct channel.
     pub fn connect(path: &Path, name: &str) -> Result<(Self, HelloReply), ClientError> {
+        Client::connect_on(path, name, Channel::Direct)
+    }
+
+    /// Connects on a chosen channel. On [`Channel::Relayed`] each request
+    /// made for another process carries that process's pidfd.
+    pub fn connect_on(
+        path: &Path,
+        name: &str,
+        channel: Channel,
+    ) -> Result<(Self, HelloReply), ClientError> {
         let sock = UnixStream::connect(path)?;
         let mut client = Client { sock, next_id: 1 };
         let reply = client.call(Call::Hello(Hello {
             version: PROTOCOL_VERSION,
-            channel: Channel::Direct,
+            channel,
             client: name.to_owned(),
         }))?;
         match reply {
