@@ -18,7 +18,7 @@ use std::sync::Arc;
 use vaultd::consent::Settings;
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
-use vaultd::server;
+use vaultd::{agent, server};
 use vaultd_proto::{
     ById, Call, Client, ClientError, ConsentState, ConsentWhat, ErrorCode, Id, Lifetime, Ops,
     Reply, RequestAccess, StartConsent, frame,
@@ -51,8 +51,14 @@ impl Daemon {
             },
         )
         .unwrap();
+        let core = Arc::new(core);
         let listener = server::listen(&socket).unwrap();
-        std::thread::spawn(move || server::serve(listener, Arc::new(core)));
+        let agent = agent::listen(vaultd_proto::agent_socket_beside(&socket)).unwrap();
+        std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || server::serve(listener, core)
+        });
+        std::thread::spawn(move || agent::serve(agent, core));
         Daemon { dir, socket }
     }
 
@@ -572,6 +578,65 @@ fn a_store_is_checked_backed_up_and_restored() {
 }
 
 /// The id the line for `label` starts with in a listing.
+#[test]
+fn ssh_keys_are_made_listed_handed_over_and_removed() {
+    let daemon = Daemon::start("ssh");
+    daemon.init();
+    let agent = format!("{}.ssh-agent.sock", daemon.socket.display());
+    assert_eq!(daemon.run(&["ssh", "socket"], "").stdout.trim(), agent);
+
+    let made = daemon.with_password(&["ssh", "generate", "--label", "laptop"], "pw\n");
+    let line: Vec<&str> = made.split_whitespace().collect();
+    assert_eq!(line[0], "ssh-ed25519");
+    assert!(line[1].starts_with("AAAAC3NzaC1lZDI1NTE5AAAAI"), "{made}");
+    assert_eq!(line[2], "laptop");
+
+    let listed = daemon.with_password(&["ssh", "list"], "pw\n");
+    assert!(
+        listed.contains("laptop") && listed.contains("SHA256:"),
+        "{listed}"
+    );
+    let public = daemon.with_password(&["ssh", "list", "--public"], "pw\n");
+    assert_eq!(public, made);
+
+    // The key is an item like another, and its secret is not for reading.
+    let id = first_word(&listed, "laptop");
+    let read = daemon.run(&["--password-fd", "0", "item", "get", &id], "pw\n");
+    assert!(!read.ok);
+    assert!(read.stderr.contains("given to nobody"), "{}", read.stderr);
+    assert!(read.stdout.is_empty());
+
+    // A key in a file goes in through `ssh-add`, where there is one.
+    let have = |program: &str| {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+    };
+    let mut keys = 1;
+    if have("ssh-add") && have("ssh-keygen") {
+        let file = daemon.dir.join("from-a-file");
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-C", "from a file", "-N", "", "-f"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let added = daemon.run(&["ssh", "add", file.to_str().unwrap()], "");
+        assert!(added.ok, "{}", added.stderr);
+        let listed = daemon.with_password(&["ssh", "list"], "pw\n");
+        assert!(listed.contains("from a file"), "{listed}");
+        keys += 1;
+    } else {
+        eprintln!("ssh-add is not run: OpenSSH is not on this machine");
+    }
+
+    daemon.with_password(&["ssh", "rm", "laptop"], "pw\n");
+    let listed = daemon.with_password(&["ssh", "list", "--public"], "pw\n");
+    assert_eq!(listed.lines().count(), keys - 1, "{listed}");
+    assert!(!listed.contains("laptop"));
+    let again = daemon.run(&["--password-fd", "0", "ssh", "rm", "laptop"], "pw\n");
+    assert!(!again.ok);
+}
+
 fn first_word(listing: &str, label: &str) -> String {
     let line = listing
         .lines()

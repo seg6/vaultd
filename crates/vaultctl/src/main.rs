@@ -16,7 +16,7 @@ use vaultd_proto::{
     Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
     ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, Id, Init, ItemRef,
     Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret, SetAlias,
-    SetPassword, SetPolicy, StoreState,
+    SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState,
 };
 
 use crate::output::{fields, short, table, time, word};
@@ -72,6 +72,9 @@ enum Command {
     /// Store, find and read items
     #[command(subcommand)]
     Item(ItemCommand),
+    /// Keep SSH keys in the store and have the core sign with them
+    #[command(subcommand)]
+    Ssh(SshCommand),
     /// Answer programs that are waiting for consent
     #[command(subcommand)]
     Consent(ConsentCommand),
@@ -204,6 +207,36 @@ enum ItemCommand {
     },
     /// Delete an item
     Rm { item: String },
+}
+
+#[derive(Subcommand)]
+enum SshCommand {
+    /// List the keys
+    List {
+        /// Print only the public keys, one to a line, as a server's
+        /// `authorized_keys` takes them
+        #[arg(long)]
+        public: bool,
+    },
+    /// Make a new key in the core and print its public half
+    Generate {
+        /// What to call the key
+        #[arg(long)]
+        label: String,
+    },
+    /// Hand the keys in these files to the core, with `ssh-add`
+    Add {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Delete a key
+    Rm {
+        /// The key, by its id or its label
+        key: String,
+    },
+    /// Print where the core answers as an SSH agent: what SSH_AUTH_SOCK
+    /// is set to
+    Socket,
 }
 
 #[derive(Subcommand)]
@@ -414,6 +447,21 @@ fn run(cli: Cli) -> Result<()> {
             clap_complete::generate(*shell, &mut command, "vaultctl", &mut io::stdout());
             return Ok(());
         }
+        Command::Ssh(SshCommand::Socket) => {
+            println!("{}", vaultd_proto::agent_socket_beside(&socket).display());
+            return Ok(());
+        }
+        // The key goes from `ssh-add` to the core's agent socket and not
+        // through this program. A locked store is opened at the prompt.
+        Command::Ssh(SshCommand::Add { files }) => {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new("ssh-add")
+                .arg("--")
+                .args(files)
+                .env("SSH_AUTH_SOCK", vaultd_proto::agent_socket_beside(&socket))
+                .exec();
+            return Err(Failure(format!("cannot run ssh-add: {err}")));
+        }
         _ => {}
     }
     let mut session = Session::connect(&socket, cli.password_fd)?;
@@ -482,6 +530,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Collection(command) => collection(&mut session, command)?,
         Command::Item(command) => item(&mut session, command)?,
+        Command::Ssh(command) => ssh(&mut session, command)?,
         Command::Consent(command) => consent(&mut session, command)?,
         Command::Grant(command) => grant(&mut session, command)?,
         Command::Policy(command) => policy(&mut session, command)?,
@@ -712,6 +761,58 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
         ItemCommand::Rm { item } => {
             let id = item_id(session, &item)?;
             session.request(|| Call::DeleteItem(ById { id }))?;
+        }
+    }
+    Ok(())
+}
+
+fn ssh_keys(session: &mut Session) -> Result<Vec<SshKeyInfo>> {
+    match session.request(|| Call::SshList)? {
+        Reply::SshKeys(keys) => Ok(keys),
+        other => Err(unexpected(&other).into()),
+    }
+}
+
+fn ssh(session: &mut Session, command: SshCommand) -> Result<()> {
+    match command {
+        SshCommand::List { public: true } => {
+            for key in ssh_keys(session)? {
+                println!("{} {}", key.public, key.label);
+            }
+        }
+        SshCommand::List { public: false } => {
+            let rows: Vec<Vec<String>> = ssh_keys(session)?
+                .into_iter()
+                .map(|key| vec![short(key.id), word(key.access), key.label, key.fingerprint])
+                .collect();
+            table(&["KEY", "ACCESS", "LABEL", "FINGERPRINT"], &rows);
+        }
+        SshCommand::Generate { label } => {
+            let make = || {
+                Call::SshGenerate(SshGenerate {
+                    label: label.clone(),
+                })
+            };
+            match session.request(make)? {
+                Reply::SshKey(key) => println!("{} {}", key.public, key.label),
+                other => return Err(unexpected(&other).into()),
+            }
+        }
+        SshCommand::Rm { key } => {
+            let keys = ssh_keys(session)?;
+            let id = match keys.iter().filter(|known| known.label == key).count() {
+                1 => keys.iter().find(|known| known.label == key).map(|k| k.id),
+                0 => None,
+                _ => return Err(Failure(format!("more than one key is called {key}"))),
+            };
+            let id = match id {
+                Some(id) => id,
+                None => pick(&key, keys.iter().map(|known| known.id), "key")?,
+            };
+            session.request(|| Call::DeleteItem(ById { id }))?;
+        }
+        SshCommand::Add { .. } | SshCommand::Socket => {
+            unreachable!("handled before the core was reached")
         }
     }
     Ok(())
