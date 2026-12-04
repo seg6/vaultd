@@ -122,6 +122,25 @@ pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
         .map_err(|err| refuse(&err.to_string()))
 }
 
+/// Whether this bus says which process a caller is, tried on this
+/// service's own connection. Without that every call would have to be
+/// refused, so the name is better left to a keyring that can serve it.
+pub fn names_processes(bus: &Connection) -> Result<(), String> {
+    let me = bus
+        .unique_name()
+        .ok_or("the message bus gave this service no name of its own")?;
+    process_of(bus, me.as_str()).map(drop).map_err(|fault| {
+        let why = match fault {
+            Fault::AccessDenied(why) => why,
+            _ => "cannot tell who is calling".to_owned(),
+        };
+        format!(
+            "{why}; it takes dbus 1.15.8 or dbus-broker 34, or later. \
+             Not serving {NAME} on this bus"
+        )
+    })
+}
+
 /// The environment of the user's service manager, which a session keeps
 /// up to date with where it shows windows. `None` where there is no such
 /// manager on this bus.
