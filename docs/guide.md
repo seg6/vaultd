@@ -461,7 +461,7 @@ Edit `policy.toml`, then:
 vaultctl policy set policy.toml
 ```
 
-`policy set` prints the number of rules in force. It replaces the whole
+`policy set` prints the number of rules that now apply. It replaces the whole
 list. Start from what `policy show` printed and put new rules above the
 existing ones.
 
@@ -755,7 +755,7 @@ both needed.
 Without `sudo` the core answers:
 
 ```
-the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+this store is in system mode, so this must be run as root: sudo vaultctl --owner USER ...
 ```
 
 The store password is what a look-alike of the prompt collects. With

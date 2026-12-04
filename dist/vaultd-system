@@ -1,14 +1,17 @@
 #!/bin/sh
-# vaultd-system: has the system keep a user's store, or gives it back.
+# Usage: vaultd-system on USER
+#        vaultd-system off USER
+#        vaultd-system status [USER]
 #
-#     vaultd-system on USER       the store moves to /var/lib/vaultd/<uid>
-#                                 and a core that runs as a system user of
-#                                 its own keeps it from then on
-#     vaultd-system off USER      the store moves back into USER's home
-#     vaultd-system status [USER]
+# Turn system mode on or off for a user. Run as root.
 #
-# Run as root. The store is locked while it moves, and the user logs in
-# or runs `vaultctl unlock` afterwards as before.
+#   on USER        Move USER's store to /var/lib/vaultd/<uid> and run
+#                  vaultd for it as a separate system user
+#   off USER       Move the store back into USER's home directory
+#   status [USER]  Show who is in system mode
+#
+# The store is locked while it moves. Afterwards USER logs in again or
+# runs `vaultctl unlock`.
 set -eu
 
 me=vaultd-system
@@ -22,13 +25,13 @@ die() {
 }
 
 usage() {
-    sed -n '2,11s/^# \{0,1\}//p' "$0" >&2
+    sed -n '2,14s/^# \{0,1\}//p' "$0" >&2
     exit 2
 }
 
 # Sets user, uid, gid and home from the user database.
 account() {
-    entry=$(getent passwd -- "$1") || die "there is no user $1"
+    entry=$(getent passwd -- "$1") || die "no such user: $1"
     user=${entry%%:*}
     rest=${entry#*:*:}
     uid=${rest%%:*}
@@ -37,11 +40,11 @@ account() {
     rest=${rest#*:*:}
     home=${rest%%:*}
     case $uid in
-        '' | *[!0-9]*) die "the user database has no number for $1" ;;
-        0) die "root's programs can reach any core; there is nothing to keep apart" ;;
+        '' | *[!0-9]*) die "cannot find the uid of $1" ;;
+        0) die "system mode is not available for root" ;;
     esac
     case $user in
-        vaultd-*) die "$user is a user that a core runs as" ;;
+        vaultd-*) die "$user is a service account that vaultd runs as, not a user with a store" ;;
     esac
     # The core for this store runs as a user that is this store's alone:
     # a core then has nothing of another user's store, and no say over the
@@ -83,7 +86,7 @@ note_front_end() {
 }
 
 restart_front_end() {
-    [ "$front_end" != active ] || owner_manager restart vault-session.service
+    [ "$front_end" != yes ] || owner_manager restart vault-session.service
 }
 
 # Whether a directory, seen as `$1` sees it, holds a store.
@@ -97,16 +100,16 @@ holds_store() {
 copy_store() {
     "$1" find "$3" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | while IFS= read -r name; do
         case $name in
-            '' | .* | *[!A-Za-z0-9._-]*) die "an unexpected file in $3: $name" ;;
+            '' | .* | *[!A-Za-z0-9._-]*) die "unexpected file in $3: $name" ;;
         esac
         "$1" cat -- "$3/$name" | "$2" sh -c 'umask 077; cat > "$1"' sh "$4/$name" ||
-            die "could not copy $3/$name"
+            die "cannot copy $3/$name"
     done
-    "$2" test -f "$4/store.db" || die "the copy in $4 is not complete"
+    "$2" test -f "$4/store.db" || die "the copy in $4 is incomplete (store.db is missing)"
 }
 
 need_root() {
-    [ "$(id -u)" -eq 0 ] || die "this is for root to run"
+    [ "$(id -u)" -eq 0 ] || die "must be run as root"
 }
 
 # Makes the user the core runs as, if there is none yet. Written down
@@ -119,7 +122,7 @@ make_core_user() {
         > "/etc/sysusers.d/$service_user.conf"
     systemd-sysusers "$service_user.conf" || true
     getent passwd "$service_user" > /dev/null ||
-        die "systemd-sysusers did not make the user $service_user"
+        die "systemd-sysusers did not create the user $service_user"
 }
 
 # Takes it away again, once nothing is left that belongs to it.
@@ -127,7 +130,7 @@ remove_core_user() {
     rm -f -- "/etc/sysusers.d/$service_user.conf"
     getent passwd "$service_user" > /dev/null || return 0
     userdel -- "$service_user" 2> /dev/null ||
-        echo "$me: the user $service_user is still there; userdel removes it" >&2
+        echo "$me: could not remove the user $service_user. Remove it with: userdel $service_user" >&2
 }
 
 on() {
@@ -138,9 +141,9 @@ on() {
 
     if [ -d "$kept" ]; then
         if holds_store as_owner "$own"; then
-            die "there is a store in $kept and another in $own; one of them has to go first"
+            die "there is a store in both $kept and $own. Remove the one you do not want and run this again."
         fi
-        echo "$me: the store of $user is already in $kept"
+        echo "$me: $user's store is already in $kept"
     else
         owner_manager stop vaultd.socket vaultd.service
         if running=$(pgrep -u "$uid" -x vaultd); then
@@ -156,29 +159,29 @@ on() {
             copy_store as_owner as_core "$own" "$kept.new"
             mv -T -- "$kept.new" "$kept"
             as_owner rm -rf -- "$own"
-            echo "$me: moved the store of $user from $own to $kept"
+            echo "$me: moved $user's store from $own to $kept"
         else
             mv -T -- "$kept.new" "$kept"
-            echo "$me: $user has no store yet; it will be made in $kept"
+            echo "$me: $user has no store yet. \`vaultctl init\` will create it in $kept."
         fi
     fi
 
     systemctl enable --now "$unit.socket"
     restart_front_end
     if as_owner "$bindir/vaultctl" --socket "$run/$uid.sock" status > /dev/null; then
-        echo "$me: the system keeps the store of $user; \`vaultctl doctor\` as $user says the rest"
+        echo "$me: system mode is on for $user. Run \`vaultctl doctor\` as $user to check the setup."
     else
-        die "the core does not answer $user; journalctl -u $unit.service says why"
+        die "vaultd does not answer $user. Check: journalctl -u $unit.service"
     fi
 }
 
 off() {
     need_root
     account "$1"
-    [ -d "$kept" ] || die "the system does not keep a store for $user"
+    [ -d "$kept" ] || die "system mode is not on for $user"
     note_front_end
     if holds_store as_core "$kept" && holds_store as_owner "$own"; then
-        die "there is a store in $kept and another in $own; one of them has to go first"
+        die "there is a store in both $kept and $own. Remove the one you do not want and run this again."
     fi
 
     systemctl disable --now "$unit.socket"
@@ -189,7 +192,7 @@ off() {
     if holds_store as_core "$kept"; then
         as_owner mkdir -p -m 0700 -- "$own"
         copy_store as_core as_owner "$kept" "$own"
-        echo "$me: moved the store of $user from $kept to $own"
+        echo "$me: moved $user's store from $kept to $own"
     fi
     # Out of the way in one step: the directory is what says the system
     # keeps the store.
@@ -200,7 +203,7 @@ off() {
 
     owner_manager start vaultd.socket
     restart_front_end
-    echo "$me: $user keeps the store again; \`vaultctl doctor\` as $user says the rest"
+    echo "$me: system mode is off for $user. Run \`vaultctl doctor\` as $user to check the setup."
 }
 
 status_of() {
@@ -208,9 +211,9 @@ status_of() {
     if [ -d "$kept" ]; then
         socket=$(systemctl is-enabled "$unit.socket" 2> /dev/null || true)
         core=$(systemctl is-active "$unit.service" 2> /dev/null || true)
-        echo "$user: kept by the system in $kept (socket ${socket:-unknown}, core ${core:-unknown})"
+        echo "$user: system mode, store in $kept (socket ${socket:-unknown}, vaultd ${core:-unknown})"
     else
-        echo "$user: keeps their own store"
+        echo "$user: user mode"
     fi
 }
 
@@ -228,7 +231,7 @@ status() {
         found=yes
         status_of "$(id -nu -- "${dir##*/}" 2> /dev/null || echo "${dir##*/}")"
     done
-    [ -n "$found" ] || echo "the system keeps nobody's store"
+    [ -n "$found" ] || echo "system mode is not on for any user"
 }
 
 case ${1:-} in

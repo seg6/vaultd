@@ -20,10 +20,11 @@ use vaultd_proto::{
     frame,
 };
 
-use crate::output::count;
+use crate::output::{self, Paint, count};
 use crate::session::{Failure, Result};
 
-const GUIDE: &str = "/usr/share/doc/vaultd/switching.md says how to move over from another keyring";
+const GUIDE: &str =
+    "/usr/share/doc/vaultd/switching.md explains how to switch from another keyring.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Level {
@@ -32,61 +33,152 @@ enum Level {
     Problem,
 }
 
+/// A command that fixes a finding, and who runs it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Fix {
+    Run(String),
+    AsRoot(String),
+}
+
 struct Finding {
+    /// The heading it is printed under.
+    section: &'static str,
     level: Level,
+    /// One line that says what was found.
     text: String,
-    /// What to do about it.
-    hint: Option<String>,
+    /// What it means and what to do, in sentences.
+    detail: String,
+    fix: Option<Fix>,
 }
 
 #[derive(Default)]
-struct Report(Vec<Finding>);
+struct Report {
+    section: &'static str,
+    findings: Vec<Finding>,
+}
 
 impl Report {
+    /// Starts a group of findings.
+    fn section(&mut self, name: &'static str) {
+        self.section = name;
+    }
+
+    fn add(&mut self, level: Level, text: String, detail: &str, fix: Option<Fix>) {
+        self.findings.push(Finding {
+            section: self.section,
+            level,
+            text,
+            detail: detail.to_owned(),
+            fix,
+        });
+    }
+
     fn ok(&mut self, text: impl Into<String>) {
-        self.0.push(Finding {
-            level: Level::Ok,
-            text: text.into(),
-            hint: None,
-        });
+        self.add(Level::Ok, text.into(), "", None);
     }
 
-    fn note(&mut self, text: impl Into<String>, hint: &str) {
-        self.0.push(Finding {
-            level: Level::Note,
-            text: text.into(),
-            hint: Some(hint.to_owned()),
-        });
+    fn note(&mut self, text: impl Into<String>, detail: &str) {
+        self.add(Level::Note, text.into(), detail, None);
     }
 
-    fn problem(&mut self, text: impl Into<String>, hint: &str) {
-        self.0.push(Finding {
-            level: Level::Problem,
-            text: text.into(),
-            hint: Some(hint.to_owned()),
-        });
+    fn note_fix(&mut self, text: impl Into<String>, detail: &str, fix: Fix) {
+        self.add(Level::Note, text.into(), detail, Some(fix));
+    }
+
+    fn problem(&mut self, text: impl Into<String>, detail: &str) {
+        self.add(Level::Problem, text.into(), detail, None);
+    }
+
+    fn problem_fix(&mut self, text: impl Into<String>, detail: &str, fix: Fix) {
+        self.add(Level::Problem, text.into(), detail, Some(fix));
     }
 
     fn print(&self) {
-        for finding in &self.0 {
-            let level = match finding.level {
-                Level::Ok => "ok",
-                Level::Note => "note",
-                Level::Problem => "problem",
+        let mut section = "";
+        for finding in &self.findings {
+            if finding.section != section {
+                if !section.is_empty() {
+                    println!();
+                }
+                section = finding.section;
+                println!("{}", output::paint(Paint::Bold, section));
+            }
+            // The word is padded before it is coloured.
+            let mark = match finding.level {
+                Level::Ok => output::paint(Paint::Green, "ok     "),
+                Level::Note => output::paint(Paint::Yellow, "note   "),
+                Level::Problem => output::paint(Paint::Red, "problem"),
             };
-            println!("{level:<8} {}", finding.text);
-            if let Some(hint) = finding.hint.as_deref().filter(|hint| !hint.is_empty()) {
-                println!("{:<8} {hint}", "");
+            println!("  {mark}  {}", output::plain(&finding.text));
+            let indent = " ".repeat(11);
+            for line in wrap(&finding.detail, 66) {
+                println!(
+                    "{indent}{}",
+                    output::paint(Paint::Dim, &output::plain(&line))
+                );
+            }
+            match &finding.fix {
+                Some(Fix::Run(command)) => {
+                    println!("{indent}Run: {}", output::paint(Paint::Cyan, command));
+                }
+                Some(Fix::AsRoot(command)) => {
+                    println!(
+                        "{indent}Run as root: {}",
+                        output::paint(Paint::Cyan, command)
+                    );
+                }
+                None => {}
             }
         }
+        println!();
+        let (problems, notes) = (self.count(Level::Problem), self.count(Level::Note));
+        let summary = match (problems, notes) {
+            (0, 0) => "No problems found.".to_owned(),
+            (0, notes) => format!("No problems found, {}.", count(notes, "note")),
+            (problems, 0) => format!("{} found.", count(problems, "problem")),
+            (problems, notes) => format!(
+                "{} found, {}.",
+                count(problems, "problem"),
+                count(notes, "note")
+            ),
+        };
+        let colour = if problems == 0 {
+            Paint::Green
+        } else {
+            Paint::Red
+        };
+        println!("{}", output::paint(colour, &summary));
+    }
+
+    fn count(&self, level: Level) -> usize {
+        self.findings
+            .iter()
+            .filter(|finding| finding.level == level)
+            .count()
     }
 
     fn problems(&self) -> usize {
-        self.0
-            .iter()
-            .filter(|finding| finding.level == Level::Problem)
-            .count()
+        self.count(Level::Problem)
     }
+}
+
+/// Breaks sentences into lines of at most `width` characters.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// `major.minor` of a kernel release such as `6.12.38+deb13-amd64`.
@@ -122,17 +214,17 @@ fn kernel(report: &mut Report) {
         unsafe { libc::fstatfs(pidfd.as_raw_fd(), &mut fs) == 0 && fs.f_type == 0x5049_4446 }
     };
     if apart {
-        report.ok(format!(
-            "Linux {release} tells one process from the next by its descriptor"
-        ));
+        report.ok(format!("Linux {release} supports pidfds"));
     } else {
         let old = version(&release).is_some_and(|version| version < (6, 9));
         report.problem(
-            format!(
-                "Linux {release} does not tell one process from the next by its descriptor{}",
-                if old { "" } else { " (no pidfs)" }
-            ),
-            "the core needs Linux 6.9 or later and does not start without it",
+            if old {
+                format!("Linux {release} is too old")
+            } else {
+                format!("Linux {release} has no pidfd filesystem (pidfs)")
+            },
+            "vaultd identifies programs through pidfds and needs Linux 6.9 or later. \
+             It does not start on this kernel.",
         );
     }
 
@@ -141,12 +233,13 @@ fn kernel(report: &mut Report) {
     if secret >= 0 {
         // SAFETY: the descriptor was just returned to us.
         drop(unsafe { OwnedFd::from_raw_fd(secret as i32) });
-        report.ok("keys can be kept in memory the kernel itself cannot read (memfd_secret)");
+        report.ok("Keys are kept in memory that other processes cannot read (memfd_secret)");
     } else {
         report.note(
-            "memfd_secret is not available: keys are kept in locked ordinary memory",
-            "it is off by default before Linux 6.5 and with hibernation set up; \
-             secretmem.enable=1 on the kernel command line turns it on",
+            "memfd_secret is not available",
+            "Keys are kept in ordinary locked memory instead. memfd_secret is off by \
+             default before Linux 6.5 and when hibernation is set up. Booting with \
+             secretmem.enable=1 turns it on.",
         );
     }
 }
@@ -172,12 +265,12 @@ fn answer(socket: &Path) -> io::Result<(StoreState, Mode, Option<u32>)> {
     })?;
     frame::send(stream.as_fd(), &hello, None)?;
     let other = |what: &str| io::Error::other(what.to_owned());
-    let reply = frame::recv_reply(stream.as_fd())?.ok_or_else(|| other("it hung up"))?;
+    let reply = frame::recv_reply(stream.as_fd())?.ok_or_else(|| other("connection closed"))?;
     let writer = reply.sender.as_ref().filter(|_| told).and_then(pid_of);
     let response: Response = frame::decode(&reply.payload)?;
     match response.outcome {
         Outcome::Ok(Reply::Hello(hello)) => Ok((hello.state, hello.mode, writer)),
-        Outcome::Ok(_) => Err(other("it answered something else than a greeting")),
+        Outcome::Ok(_) => Err(other("unexpected reply to the greeting")),
         Outcome::Err(body) => Err(io::Error::other(body.msg)),
     }
 }
@@ -207,7 +300,7 @@ fn reachable(pid: u32) -> Vec<&'static str> {
     // kernel then hides this link from everyone but root. This is the one
     // attempt a ptrace restriction such as Yama's does not also refuse.
     if fs::read_link(format!("/proc/{pid}/exe")).is_ok() {
-        ways.push("its files in /proc can be read");
+        ways.push("its files in /proc are readable");
     }
     if fs::File::open(format!("/proc/{pid}/mem")).is_ok() {
         ways.push("its memory can be opened");
@@ -290,20 +383,18 @@ fn capability(report: &mut Report) {
     };
     if has_capability(&vaultd) {
         report.ok(format!(
-            "{} has its file capability: the core is closed from the moment it starts",
+            "{} has its file capabilities, so vaultd is protected from startup",
             vaultd.display()
         ));
     } else {
-        report.problem(
-            format!(
-                "{} has no file capability: until the core has closed itself, a moment \
-                 after it starts, a program of yours can attach to it",
+        report.problem_fix(
+            format!("{} has no file capabilities", vaultd.display()),
+            "Without them, other programs of your user can attach a debugger to \
+             vaultd for a moment while it starts.",
+            Fix::AsRoot(format!(
+                "setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' {}",
                 vaultd.display()
-            ),
-            &format!(
-                "setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' {} (as root)",
-                vaultd.display()
-            ),
+            )),
         );
     }
 }
@@ -318,103 +409,105 @@ fn system_unit(uid: u32) -> String {
     format!("vaultd@{uid}.socket")
 }
 
-/// Looks at the core. Says whether it is the system's, which it is asked
-/// itself; where nothing answers, what is on the disk has to do.
+/// Checks the running vaultd. Returns whether it is in system mode: that
+/// is what vaultd itself reports, or what the disk shows when nothing
+/// answers.
 fn core(report: &mut Report, socket: &Path) -> bool {
     let kept = vaultd_proto::kept_by_system(uid());
     let start = if kept {
-        format!("systemctl enable --now {} (as root)", system_unit(uid()))
+        Fix::AsRoot(format!("systemctl enable --now {}", system_unit(uid())))
     } else {
-        "systemctl --user enable --now vaultd.socket".to_owned()
+        Fix::Run("systemctl --user enable --now vaultd.socket".to_owned())
     };
     if let Err(err) = UnixStream::connect(socket) {
-        report.problem(
-            format!("the core does not answer at {}: {err}", socket.display()),
-            &start,
+        report.problem_fix(
+            "vaultd is not running",
+            &format!("Cannot connect to {}: {err}.", socket.display()),
+            start,
         );
         return kept;
     }
     let (state, mode, pid) = match answer(socket) {
         Ok(answer) => answer,
         Err(err) => {
-            report.problem(format!("the core does not answer properly: {err}"), &start);
+            report.problem_fix(
+                "vaultd does not answer correctly",
+                &format!(
+                    "The socket {} accepts connections, but: {err}.",
+                    socket.display()
+                ),
+                start,
+            );
             return kept;
         }
     };
     let system = mode == Mode::System;
-    let who = pid.map_or(String::new(), |pid| format!(" (process {pid})"));
+    let who = pid.map_or(String::new(), |pid| format!(" (pid {pid})"));
     match state {
-        StoreState::Uninitialised => report.note(
-            format!("the core answers{who}; there is no store yet"),
-            "vaultctl init",
+        StoreState::Uninitialised => report.note_fix(
+            format!("vaultd is running{who}, but there is no store yet"),
+            "",
+            Fix::Run("vaultctl init".to_owned()),
         ),
-        StoreState::Locked => report.ok(format!("the core answers{who}; the store is locked")),
-        _ => report.ok(format!("the core answers{who}; the store is open")),
+        StoreState::Locked => report.ok(format!("vaultd is running{who}, store locked")),
+        _ => report.ok(format!("vaultd is running{who}, store unlocked")),
     }
     if system {
-        report.ok("the system keeps the store: the core runs as a user of its own (system mode)");
+        report.ok("System mode: vaultd runs as a separate system user");
         files(report);
     } else {
-        report.ok("the core is one of your own programs (user mode)");
+        report.ok("User mode: vaultd runs as your user");
     }
     let Some(pid) = pid else {
         report.note(
-            "the kernel did not say which process answered: whether the core is \
-             closed to other programs was not tried",
-            "Linux 6.5 and later say it",
+            "Could not check whether other programs can read vaultd's memory",
+            "The kernel did not report which process answered. Linux 6.5 and later do.",
         );
         return system;
     };
     let ways = reachable(pid);
-    match (ways.is_empty(), system) {
-        (true, true) => report.ok(
-            "the core is closed to your programs: its memory cannot be opened or \
-             read, and nothing can attach to it",
-        ),
-        (true, false) => report.ok(
-            "the core is closed to other programs of yours: its memory cannot be \
-             opened or read, and nothing can attach to it",
-        ),
-        (false, true) => report.problem(
-            format!(
-                "the core is open to every program of yours: {}",
-                ways.join(", ")
-            ),
+    if ways.is_empty() {
+        report.ok("Your programs cannot read vaultd's memory or attach a debugger to it");
+        return system;
+    }
+    let found = format!("Found: {}.", ways.join(", "));
+    if system {
+        report.problem_fix(
+            "Your programs can get at the vaultd process",
             &format!(
-                "the system's core runs as the user vaultd-{0}; systemctl status \
-                 vaultd@{0}.service says what this one is",
+                "{found} In system mode vaultd runs as the user vaultd-{}, so this \
+                 process is not the one the system started.",
                 uid()
             ),
-        ),
-        (false, false) => report.problem(
-            format!(
-                "the core is open to every program of yours: {}",
-                ways.join(", ")
+            Fix::Run(format!("systemctl status vaultd@{}.service", uid())),
+        );
+    } else {
+        report.problem(
+            "Your programs can get at the vaultd process",
+            &format!(
+                "{found} vaultd protects itself when it starts, so this process is \
+                 not the vaultd of this installation."
             ),
-            "a core closes itself when it starts; this one is not the vaultd of this install",
-        ),
+        );
     }
     system
 }
 
-/// The store's files, where the system keeps them: no program of the
-/// user's is to get at them.
+/// The store's files in system mode: no program of the user may read
+/// them.
 fn files(report: &mut Report) {
     let store = vaultd_proto::system_store_path(uid());
     match fs::read_dir(&store) {
         Ok(_) => report.problem(
-            format!(
-                "the store's files in {} can be read by you",
-                store.display()
-            ),
-            "the directory belongs to the user the core runs as, with mode \
-             0700; vaultd-system on sets it up (as root)",
+            format!("Your user can read the store files in {}", store.display()),
+            "The directory must belong to the user vaultd runs as, with mode 0700. \
+             `vaultd-system on` sets that up.",
         ),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => report.ok(format!(
-            "the store's files are out of your programs' reach ({})",
+            "Your programs cannot read the store files ({})",
             store.display()
         )),
-        // Kept somewhere else, by a core somebody started by hand.
+        // Kept somewhere else, by a vaultd somebody started by hand.
         Err(_) => {}
     }
 }
@@ -489,34 +582,43 @@ fn bus(report: &mut Report, address: Option<&str>) {
         Ok(bus) => bus,
         Err(err) => {
             report.problem(
-                format!("there is no session bus to reach: {err}"),
-                "programs find their keyring on the session bus; run this inside your session",
+                "Cannot connect to the session bus",
+                &format!(
+                    "{err}. Apps find their keyring on the session bus. Run this \
+                     command inside your desktop session."
+                ),
             );
             return;
         }
     };
     match vault_session::bus::names_processes(&bus) {
-        Ok(()) => report.ok("the message bus says which process a caller is"),
-        Err(why) => report.problem(why, "vault-session does not take the name on such a bus"),
+        Ok(()) => report.ok("The bus identifies the process behind each caller"),
+        Err(why) => report.problem(
+            "The bus does not identify the process behind each caller",
+            &format!("{why}. vault-session does not run on a bus like this."),
+        ),
     }
     match vault_session::import::holder(&bus) {
         Some(holder) if holder.ours() => {
-            report.ok(format!("{NAME} belongs to {}", holder.name()));
+            report.ok(format!("{NAME} is provided by {}", holder.name()));
         }
         Some(holder) => report.problem(
-            format!(
-                "{NAME} belongs to {}: programs keep their secrets there, not in vaultd",
-                holder.name()
-            ),
-            GUIDE,
+            format!("{NAME} is provided by {}", holder.name()),
+            &format!("Apps store their secrets there and not in vaultd. {GUIDE}"),
         ),
-        None => report.problem(
-            format!("nothing has {NAME}: programs that keep secrets fail or start another keyring"),
-            "systemctl --user enable --now vault-session.service",
+        None => report.problem_fix(
+            format!("No program provides {NAME}"),
+            "vault-session is not running. Apps that store passwords will fail or \
+             start another keyring.",
+            // Only the session's own manager is known to have the unit.
+            Fix::Run(match unit_states(Manager::User, &[FRONT]).as_deref() {
+                Some([state]) if state == "enabled" => format!("systemctl --user start {FRONT}"),
+                _ => format!("systemctl --user enable --now {FRONT}"),
+            }),
         ),
     }
-    // Whom the bus would start is only known for the session's own bus:
-    // another bus has other files.
+    // What the bus would start is only known for the session's own bus:
+    // another bus reads other files.
     let dirs = match address {
         Some(_) => Vec::new(),
         None => service_dirs(),
@@ -535,19 +637,27 @@ fn bus(report: &mut Report, address: Option<&str>) {
     }
     match activation(&service_dirs(), NAME) {
         Some(found) if is_vault_session(&found.exec) => report.ok(format!(
-            "when nobody has the name the bus starts vault-session ({})",
+            "The bus starts vault-session on demand ({})",
             found.file.display()
         )),
-        Some(found) => report.problem(
+        Some(found) => report.problem_fix(
             format!(
-                "when nobody has the name the bus starts `{}` ({})",
+                "The bus starts `{}` on demand ({})",
                 found.exec,
                 found.file.display()
             ),
-            "install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
-             -t ~/.local/share/dbus-1/services, where the bus goes by it instead",
+            &format!(
+                "Whenever vault-session is not running, the next app that asks for \
+                 {NAME} starts that keyring instead. A service file in your home \
+                 directory takes priority over this one."
+            ),
+            Fix::Run(
+                "install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
+                 -t ~/.local/share/dbus-1/services"
+                    .to_owned(),
+            ),
         ),
-        None => report.ok("the bus starts nobody for the name when nobody has it"),
+        None => report.ok("The bus starts no other keyring on demand"),
     }
 }
 
@@ -559,19 +669,19 @@ struct KWalletName {
     started: Option<Activation>,
 }
 
-const KWALLET_HINT: &str = "to have vaultd answer them, /usr/share/vaultd/vault-session-kwallet.conf \
-                            says which files go where";
+const KWALLET_HINT: &str = "To have vaultd serve the KWallet API, see \
+                            /usr/share/vaultd/vault-session-kwallet.conf.";
 
-/// Who answers programs that speak to KWallet and not to the Secret
-/// Service. Nobody has to: this says where such a program's secrets go.
+/// Who serves apps that use the KWallet API and not the Secret Service.
+/// Nobody has to: this reports where such an app's secrets go.
 fn kwallet(report: &mut Report, names: &[KWalletName]) {
     let listed = |names: &[&KWalletName]| {
         let names: Vec<&str> = names.iter().map(|name| name.name).collect();
         names.join(" and ")
     };
-    let belong = |names: &[&KWalletName]| match names.len() {
-        1 => "belongs",
-        _ => "belong",
+    let are = |names: &[&KWalletName]| match names.len() {
+        1 => "is",
+        _ => "are",
     };
     let (held, free): (Vec<&KWalletName>, Vec<&KWalletName>) =
         names.iter().partition(|name| name.holder.is_some());
@@ -587,14 +697,10 @@ fn kwallet(report: &mut Report, names: &[KWalletName]) {
             .map(Provider::name)
             .unwrap_or_default();
         report.note(
-            format!(
-                "{} {} to {holder}: programs that speak to KWallet keep their \
-                 secrets where it keeps them",
-                listed(&theirs),
-                belong(&theirs)
-            ),
-            "from KDE Frameworks 6.14 that is the Secret Service, and so vaultd when \
-             vault-session has org.freedesktop.secrets",
+            format!("{} {} provided by {holder}", listed(&theirs), are(&theirs)),
+            "Apps that use the KWallet API store their secrets there. From KDE \
+             Frameworks 6.14, KWallet keeps them in the Secret Service, which is \
+             vaultd when vault-session provides org.freedesktop.secrets.",
         );
         return;
     }
@@ -605,13 +711,14 @@ fn kwallet(report: &mut Report, names: &[KWalletName]) {
             .map(Provider::name)
             .unwrap_or_default();
         report.ok(format!(
-            "{} {} to {holder}: programs that speak to KWallet are served by vaultd",
+            "{} {} provided by {holder}, so vaultd serves apps that use the KWallet API",
             listed(&held),
-            belong(&held)
+            are(&held)
         ));
         return;
     }
-    // Nobody has them now. What matters is who the bus would start.
+    // No program provides them now. What matters is what the bus would
+    // start.
     let other = free.iter().find_map(|name| {
         let started = name.started.as_ref()?;
         (!is_vault_session(&started.exec)).then_some((name.name, started))
@@ -620,28 +727,29 @@ fn kwallet(report: &mut Report, names: &[KWalletName]) {
     match other {
         Some((name, started)) => report.note(
             format!(
-                "nothing has {name} now, and the bus starts `{}` for it ({})",
+                "The bus starts `{}` on demand for {name} ({})",
                 started.exec,
                 started.file.display()
             ),
-            KWALLET_HINT,
+            &format!("No program provides the name right now. {KWALLET_HINT}"),
         ),
-        None if known => report.note(
-            format!(
-                "nothing has {} though the bus would start vault-session for them: \
-                 the service that is running was not told to answer",
+        None if known => report.note_fix(
+            "vault-session is running without KWallet support",
+            &format!(
+                "The bus would start vault-session for {}, but the running service \
+                 was started without --kwallet. Put vault-session-kwallet.conf in \
+                 place, then restart it.",
                 listed(&free)
             ),
-            "systemctl --user daemon-reload && systemctl --user restart \
-             vault-session.service, once vault-session-kwallet.conf is in place",
+            Fix::Run(format!(
+                "systemctl --user daemon-reload && systemctl --user restart {FRONT}"
+            )),
         ),
         None => report.note(
-            format!(
-                "nothing has {}: programs that only speak to KWallet have nowhere \
-                 to keep secrets",
-                listed(&free)
+            format!("No program provides the KWallet API ({})", listed(&free)),
+            &format!(
+                "Apps that only support KWallet have nowhere to store secrets. {KWALLET_HINT}"
             ),
-            KWALLET_HINT,
         ),
     }
 }
@@ -684,15 +792,15 @@ const THEIRS: [&str; 3] = [
 ];
 
 fn units(report: &mut Report, system: bool) {
-    // The user's own core does not start while the system keeps the
-    // store, enabled or not, so its unit says nothing then.
+    // The user's own vaultd does not start in system mode, enabled or
+    // not, so its unit is not looked at then.
     let ours: &[&str] = if system { &[FRONT] } else { &[CORE, FRONT] };
     let all: Vec<&str> = ours.iter().chain(&THEIRS).copied().collect();
     match unit_states(Manager::User, &all) {
         Some(states) => judge_units(report, Manager::User, ours, &all, &states),
         None => report.note(
-            "the user's service manager could not be asked about the units",
-            "",
+            "Could not ask your systemd user manager about the units",
+            "`systemctl --user is-enabled` gave no answer.",
         ),
     }
     if !system {
@@ -702,8 +810,8 @@ fn units(report: &mut Report, system: bool) {
     match unit_states(Manager::System, &[&unit]) {
         Some(states) => judge_units(report, Manager::System, &[&unit], &[&unit], &states),
         None => report.note(
-            "the system's service manager could not be asked about the units",
-            "",
+            "Could not ask systemd about the system units",
+            "`systemctl is-enabled` gave no answer.",
         ),
     }
 }
@@ -725,31 +833,37 @@ fn judge_units(
                 format!("{unit} is not installed"),
                 match manager {
                     Manager::User => {
-                        "the units go into /usr/lib/systemd/user; the README has the list"
+                        "The user units belong in /usr/lib/systemd/user. dist/install.sh \
+                         installs them."
                     }
                     Manager::System => {
-                        "vaultd@.socket and vaultd@.service go into /usr/lib/systemd/system"
+                        "vaultd@.socket and vaultd@.service belong in \
+                         /usr/lib/systemd/system. dist/install.sh installs them."
                     }
                 },
             ),
-            (true, state) => report.problem(
+            (true, state) => report.problem_fix(
                 format!("{unit} is {state}"),
-                &match manager {
-                    Manager::User => format!("systemctl --user enable --now {unit}"),
-                    Manager::System => format!("systemctl enable --now {unit} (as root)"),
+                "",
+                match manager {
+                    Manager::User => Fix::Run(format!("systemctl --user enable --now {unit}")),
+                    Manager::System => Fix::AsRoot(format!("systemctl enable --now {unit}")),
                 },
             ),
             (false, "not-found" | "") => {}
             (false, "masked" | "masked-runtime") => {
-                report.ok(format!("{unit} of another keyring is masked"));
+                report.ok(format!("{unit} (another keyring) is masked"));
             }
             (false, "enabled" | "enabled-runtime") => report.problem(
-                format!("{unit} is enabled: it starts another keyring, which takes the name when it is first"),
-                GUIDE,
+                format!("{unit} (another keyring) is enabled"),
+                &format!(
+                    "It starts another keyring, which can claim {NAME} before \
+                     vault-session does. {GUIDE}"
+                ),
             ),
             (false, state) => report.note(
-                format!("{unit} of another keyring is {state}: a desktop can still start it"),
-                GUIDE,
+                format!("{unit} (another keyring) is {state}"),
+                &format!("It is not masked, so the desktop can still start it. {GUIDE}"),
             ),
         }
     }
@@ -793,27 +907,28 @@ fn pam(report: &mut Report) {
     }
     let installed = places.iter().any(|dir| dir.join("pam_vaultd.so").is_file());
     let services = pam_services(&[PathBuf::from("/etc/pam.d"), PathBuf::from("/usr/lib/pam.d")]);
-    let hint =
-        "/usr/share/vaultd/vaultd.example has the lines for the PAM file of your login manager";
+    let hint = "/usr/share/vaultd/vaultd.example has the lines to add to the PAM file of \
+                your login manager. Without them you unlock the store at the first \
+                prompt or with `vaultctl unlock`.";
     match (installed, services.is_empty()) {
         (true, false) => report.ok(format!(
-            "logging in through {} opens the store",
+            "Logging in through {} unlocks the store",
             services.join(", ")
         )),
         (true, true) => report.note(
-            "pam_vaultd.so is installed and no PAM service uses it: logging in does not open the store",
-            hint,
+            "Logging in does not unlock the store",
+            &format!("pam_vaultd.so is installed, but no PAM service uses it. {hint}"),
         ),
         (false, false) => report.problem(
             format!(
-                "{} use pam_vaultd.so, which is not installed",
+                "PAM is set up to use pam_vaultd.so ({}), but the module is not installed",
                 services.join(", ")
             ),
-            "the module goes where the other PAM modules are, as pam_vaultd.so",
+            "Install it as pam_vaultd.so in the directory of the other PAM modules.",
         ),
         (false, true) => report.note(
-            "pam_vaultd.so is not installed: logging in does not open the store",
-            hint,
+            "Logging in does not unlock the store",
+            &format!("pam_vaultd.so is not installed. {hint}"),
         ),
     }
 }
@@ -824,21 +939,20 @@ fn prompter(report: &mut Report) {
         .and_then(|exe| Some(exe.parent()?.join("vault-prompt")));
     match next_to {
         Some(path) if path.is_file() => {
-            report.ok(format!("the prompt is installed ({})", path.display()));
+            report.ok(format!("vault-prompt is installed ({})", path.display()));
         }
         Some(path) => report.note(
-            format!(
-                "there is no {}: programs can only be answered with `vaultctl consent`",
-                path.display()
-            ),
-            "vault-prompt is installed next to vaultd",
+            format!("vault-prompt is not installed ({})", path.display()),
+            "Without it there is no prompt window. Consent requests can only be \
+             answered with `vaultctl consent`.",
         ),
         None => {}
     }
     if env_path("WAYLAND_DISPLAY").is_none() && env_path("DISPLAY").is_none() {
         report.note(
-            "nothing here says where windows are shown (no WAYLAND_DISPLAY or DISPLAY)",
-            "inside a graphical session the prompt finds its display through the service manager",
+            "This shell has no display (WAYLAND_DISPLAY and DISPLAY are not set)",
+            "Inside a graphical session the prompt gets its display from the \
+             systemd user manager, so this only matters outside one.",
         );
     }
 }
@@ -886,14 +1000,16 @@ fn portal(report: &mut Report) {
         dirs.extend(env_paths("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
         dirs
     };
-    let hint = "the line to add is in /usr/share/vaultd/vaultd-portals.conf, with where it goes";
+    let hint = "To use vaultd, add the line from /usr/share/vaultd/vaultd-portals.conf. \
+                The file says where it goes.";
     if !data.iter().any(|dir| {
         dir.join("xdg-desktop-portal/portals/vaultd.portal")
             .is_file()
     }) {
         report.note(
-            "vaultd.portal is not installed: sandboxed programs cannot get their keys from vaultd",
-            "it goes into /usr/share/xdg-desktop-portal/portals",
+            "vaultd.portal is not installed",
+            "Sandboxed apps (Flatpak) cannot get their keys from vaultd. The file \
+             belongs in /usr/share/xdg-desktop-portal/portals.",
         );
         return;
     }
@@ -914,13 +1030,13 @@ fn portal(report: &mut Report) {
     match secret_portal(&dirs, &desktops) {
         Some((file, names)) if names.first().is_some_and(|name| name == "vaultd") => {
             report.ok(format!(
-                "sandboxed programs get their keys from vaultd ({})",
+                "Sandboxed apps get their keys from vaultd ({})",
                 file.display()
             ));
         }
         Some((file, names)) => report.note(
             format!(
-                "sandboxed programs get their keys from {} ({})",
+                "Sandboxed apps get their keys from {} ({})",
                 match names.first() {
                     Some(name) => format!("the portal backend `{name}`"),
                     None => "whichever portal backend the desktop picks".to_owned(),
@@ -930,7 +1046,7 @@ fn portal(report: &mut Report) {
             hint,
         ),
         None => report.note(
-            "no portals.conf says where sandboxed programs get their keys from",
+            "No portals.conf selects where sandboxed apps get their keys from",
             hint,
         ),
     }
@@ -939,22 +1055,30 @@ fn portal(report: &mut Report) {
 /// `doctor`.
 pub fn run(socket: &Path, address: Option<&str>) -> Result<()> {
     let mut report = Report::default();
+    report.section("Kernel");
     kernel(&mut report);
+    report.section("vaultd");
     // Before anything that starts a thread: one check forks.
     let system = core(&mut report, socket);
-    // What closes the system's core is that it is another user's.
+    // What protects vaultd in system mode is that it is another user's.
     if !system {
         capability(&mut report);
     }
+    report.section("Secret Service");
     bus(&mut report, address);
+    report.section("Services");
     units(&mut report, system);
+    report.section("Login");
     pam(&mut report);
+    report.section("Prompt");
     prompter(&mut report);
+    report.section("Sandboxed apps");
     portal(&mut report);
     report.print();
     match report.problems() {
         0 => Ok(()),
-        problems => Err(Failure::new(count(problems, "problem"))),
+        // The report has said how many.
+        _ => Err(Failure::new("")),
     }
 }
 
@@ -1053,8 +1177,8 @@ mod tests {
                 .collect();
             let mut report = Report::default();
             kwallet(&mut report, &names);
-            assert_eq!(report.0.len(), 1, "one line for the two names");
-            let finding = report.0.remove(0);
+            assert_eq!(report.findings.len(), 1, "one line for the two names");
+            let finding = report.findings.remove(0);
             (finding.level, finding.text)
         };
         let ours = || program("/usr/bin/vault-session");
@@ -1065,8 +1189,8 @@ mod tests {
         assert_eq!(level, Level::Ok);
         assert_eq!(
             text,
-            "org.kde.kwalletd6 and org.kde.kwalletd5 belong to vault-session (process 7): \
-             programs that speak to KWallet are served by vaultd"
+            "org.kde.kwalletd6 and org.kde.kwalletd5 are provided by vault-session \
+             (pid 7), so vaultd serves apps that use the KWallet API"
         );
 
         // KDE's own daemon has them, which is how its desktop is meant
@@ -1075,7 +1199,7 @@ mod tests {
         assert_eq!(level, Level::Note);
         assert!(
             text.starts_with(
-                "org.kde.kwalletd6 and org.kde.kwalletd5 belong to kwalletd6 (process 7)"
+                "org.kde.kwalletd6 and org.kde.kwalletd5 are provided by kwalletd6 (pid 7)"
             ),
             "{text}"
         );
@@ -1083,7 +1207,7 @@ mod tests {
         let (level, text) = judge([kde(), ours()], [None, None]);
         assert_eq!(level, Level::Note);
         assert!(
-            text.starts_with("org.kde.kwalletd6 belongs to kwalletd6"),
+            text.starts_with("org.kde.kwalletd6 is provided by kwalletd6"),
             "{text}"
         );
 
@@ -1091,19 +1215,17 @@ mod tests {
         let (level, text) = judge([None, None], [started("/usr/bin/kwalletd6"), None]);
         assert_eq!(level, Level::Note);
         assert!(
-            text.starts_with(
-                "nothing has org.kde.kwalletd6 now, and the bus starts `/usr/bin/kwalletd6`"
-            ),
+            text.starts_with("The bus starts `/usr/bin/kwalletd6` on demand for org.kde.kwalletd6"),
             "{text}"
         );
         let ours_file = || started("/usr/bin/vault-session --kwallet");
         let (level, text) = judge([None, None], [ours_file(), ours_file()]);
         assert_eq!(level, Level::Note);
-        assert!(text.contains("was not told to answer"), "{text}");
+        assert!(text.contains("without KWallet support"), "{text}");
         let (level, text) = judge([None, None], [None, None]);
         assert_eq!(level, Level::Note);
         assert!(
-            text.starts_with("nothing has org.kde.kwalletd6 and org.kde.kwalletd5: "),
+            text.starts_with("No program provides the KWallet API (org.kde.kwalletd6 and "),
             "{text}"
         );
         assert_eq!(Report::default().problems(), 0);
@@ -1189,7 +1311,7 @@ mod tests {
                 &states.map(str::to_owned),
             );
             report
-                .0
+                .findings
                 .iter()
                 .map(|finding| (finding.level, finding.text.clone()))
                 .collect::<Vec<_>>()
@@ -1224,11 +1346,13 @@ mod tests {
         let mut report = Report::default();
         let states = ["disabled".to_owned()];
         judge_units(&mut report, Manager::System, &[&unit], &[&unit], &states);
-        let finding = &report.0[0];
+        let finding = &report.findings[0];
         assert_eq!(finding.level, Level::Problem);
         assert_eq!(
-            finding.hint.as_deref(),
-            Some("systemctl enable --now vaultd@1000.socket (as root)")
+            finding.fix,
+            Some(Fix::AsRoot(
+                "systemctl enable --now vaultd@1000.socket".to_owned()
+            ))
         );
     }
 
@@ -1246,7 +1370,10 @@ mod tests {
         let ways = reachable(child.id());
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(ways.contains(&"its files in /proc can be read"), "{ways:?}");
+        assert!(
+            ways.contains(&"its files in /proc are readable"),
+            "{ways:?}"
+        );
         assert!(ways.contains(&"its memory can be opened"), "{ways:?}");
     }
 

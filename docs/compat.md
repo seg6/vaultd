@@ -183,8 +183,8 @@ What to expect:
 - A program that calls the backend directly gets a separate key and
   never the key the portal holds. Test:
   `a_sandboxed_programs_key_is_kept_for_the_portal`.
-- The portal turns down a program outside a sandbox ("the portal keeps
-  keys for sandboxed programs, which have a name").
+- The portal turns down a program outside a sandbox ("the portal
+  only provides keys to sandboxed programs with an app ID").
 
 The client in these tests was the `secret` example from this repository,
 which makes the call libsecret makes. A program on `org.gnome.Platform`
@@ -581,8 +581,8 @@ Moving over from KWallet:
   that form.
 - After `apiEnabled false` and the service file for the bus,
   vault-session cannot take the name in the running session. It reports
-  the owner: `another service owns org.freedesktop.secrets
-  (/usr/bin/kwalletd6, process 1133); stop it first`.
+  the owner: `another program provides org.freedesktop.secrets
+  (/usr/bin/kwalletd6, pid 1133). Stop it and run this again.`
 - After logging out and in through SDDM, vault-session has the name.
   `kwalletd6` runs beside it without the name. `vaultctl doctor` reports
   only the note about the portal.

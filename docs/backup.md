@@ -91,7 +91,7 @@ both needed. The file belongs to root.
 Without root the core answers:
 
 ```
-the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+this store is in system mode, so this must be run as root: sudo vaultctl --owner USER ...
 ```
 
 The store password is what a look-alike of the prompt collects. A backup
@@ -119,14 +119,14 @@ User mode is unchanged. You make backups as yourself.
 it, `import` asks for the backup's passphrase. `--passphrase` makes it
 ask for the passphrase right away.
 
-`import` prints what it added and what it left alone, for example:
+`import` prints what it added and what it skipped, for example:
 
 ```
-Added 2 collections, 41 items and 12 standing permissions.
+Imported 2 collections, 41 items and 12 grants.
 ```
 
-When the store already has everything, it prints `Nothing to add: the
-store already has everything in the backup.`
+When the store already has everything, it prints `Nothing to import:
+the store already has everything in the backup.`
 
 ### What import changes
 
@@ -190,7 +190,7 @@ nothing.
 When everything holds, `check` prints a count and this line:
 
 ```
-everything reads back and the audit log is intact
+Every item decrypts and the audit log is intact.
 ```
 
 Otherwise it prints one line for each thing that does not hold up, and

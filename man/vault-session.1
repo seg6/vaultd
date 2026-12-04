@@ -100,8 +100,8 @@ files beside it go.
 .SH EXIT STATUS
 .TP
 .B 0
-The service ended because the message bus went away, because another
-service took the name, or because it was told to stop.
+The service exited because the message bus connection closed, because
+another program took the name, or because it was told to stop.
 .TP
 .B 1
 The service could not start or failed. The reason is on standard error.

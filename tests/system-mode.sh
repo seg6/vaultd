@@ -122,7 +122,7 @@ refused "nothing is left in the owner's home" test -e "$own"
 has "the socket is the owner's to use" "600 $owner" stat -c '%a %U' "$socket"
 has "and root's to make" "755 root" stat -c '%a %U' /run/vaultd
 has "so is the socket it serves SSH keys on" "600 $owner" stat -c '%a %U' "/run/vaultd/$uid.ssh-agent.sock"
-has "root is told who is kept" "kept by the system" vaultd-system status "$owner"
+has "root is told who is kept" "system mode, store in" vaultd-system status "$owner"
 
 say "$owner uses it as before"
 has "clients find the system's core by themselves" "mode:        system" as "$owner" vaultctl status
@@ -216,14 +216,14 @@ say "doctor, as $owner"
 report=$(as "$owner" vaultctl doctor 2>&1)
 printf '%s\n' "$report" | sed 's/^/    /'
 for line in \
-    "the system keeps the store" \
-    "the store's files are out of your programs' reach" \
-    "the core is closed to your programs" \
+    "System mode: vaultd runs as a separate system user" \
+    "Your programs cannot read the store files" \
+    "Your programs cannot read vaultd's memory" \
     "vaultd@$uid.socket is enabled"; do
     has "doctor: $line" "$line" printf '%s\n' "$report"
 done
 core_faults() {
-    printf '%s\n' "$report" | grep -E '^problem .*(core|store)'
+    printf '%s\n' "$report" | grep -E '^ *problem .*(vaultd is not|vaultd does not|vaultd process|store files)'
 }
 refused "doctor finds no fault with the core" core_faults
 
@@ -233,7 +233,7 @@ refused "the system keeps nothing of theirs" test -e "$kept"
 refused "and listens for nobody" test -e "$socket"
 refused "on either socket" test -e "/run/vaultd/$uid.ssh-agent.sock"
 has "the store is the owner's again" "700 $owner" stat -c '%a %U' "$own"
-has "root is told so" "keeps their own store" vaultd-system status "$owner"
+has "root is told so" "user mode" vaultd-system status "$owner"
 refused "the core's user is gone" getent passwd "$core_user"
 own_core
 has "what was in it is still there" "s3cret" \

@@ -70,7 +70,7 @@ fn read_line(fd: i32) -> io::Result<Vec<u8>> {
             line.zeroize();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "the line is longer than a password",
+                "the password line is too long",
             ));
         }
         line.push(byte[0]);
@@ -88,13 +88,14 @@ impl Session {
         if let Some(fd) = password_fd {
             // SAFETY: F_GETFD only reports whether the descriptor is open.
             if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-                return Err(Failure(format!("descriptor {fd} is not open")));
+                return Err(Failure(format!("file descriptor {fd} is not open")));
             }
         }
         let (client, hello) = Client::connect(socket, "vaultctl").map_err(|err| match err {
-            ClientError::Io(io) => {
-                Failure(format!("cannot reach vaultd at {}: {io}", socket.display()))
-            }
+            ClientError::Io(io) => Failure(format!(
+                "cannot connect to vaultd at {}: {io}. Run `vaultctl doctor` for details.",
+                socket.display()
+            )),
             other => other.into(),
         })?;
         Ok(Session {
@@ -111,10 +112,10 @@ impl Session {
     pub fn password(&mut self, prompt: &str) -> Result<Secret> {
         if let Some(fd) = self.password_fd {
             let line = read_line(fd)
-                .map_err(|err| Failure(format!("cannot read descriptor {fd}: {err}")))?;
+                .map_err(|err| Failure(format!("cannot read file descriptor {fd}: {err}")))?;
             if line.is_empty() {
                 return Err(Failure(format!(
-                    "expected the {} on descriptor {fd}",
+                    "file descriptor {fd} has no {} on it",
                     prompt.to_lowercase()
                 )));
             }
@@ -129,13 +130,13 @@ impl Session {
     pub fn new_password(&mut self, prompt: &str) -> Result<Secret> {
         let first = self.password(prompt)?;
         if self.password_fd.is_none() {
-            let second = self.password("Again")?;
+            let second = self.password("Repeat it")?;
             if first.expose() != second.expose() {
-                return Err(Failure::new("the two entries differ"));
+                return Err(Failure::new("the two entries do not match"));
             }
         }
         if first.is_empty() {
-            return Err(Failure::new("the password is empty"));
+            return Err(Failure::new("the password cannot be empty"));
         }
         Ok(first)
     }
@@ -162,7 +163,7 @@ impl Session {
         }
         if len == bytes.len() {
             bytes.zeroize();
-            return Err(Failure("the secret is larger than the store takes".into()));
+            return Err(Failure("the secret is too large to store".into()));
         }
         bytes.truncate(len);
         if bytes.last() == Some(&b'\n') {

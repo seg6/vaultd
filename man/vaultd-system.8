@@ -108,8 +108,8 @@ sudo vaultctl \-\-owner alice export /root/alice.vaultd
 sudo vaultctl \-\-owner alice policy set policy.toml
 .EE
 .PP
-Without root the core answers "the system keeps this store, and this is
-done as root: sudo vaultctl \-\-owner USER ...".
+Without root the core answers "this store is in system mode, so this
+must be run as root: sudo vaultctl \-\-owner USER ...".
 .SH STORE PASSWORD
 The recommended setup in system mode is a store password that differs
 from the user's login password. Programs that steal passwords ask for

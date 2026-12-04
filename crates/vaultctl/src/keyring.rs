@@ -14,7 +14,7 @@ use vaultd_proto::{
 };
 
 use crate::backup::memory_file;
-use crate::output::{count, object_match, subject_match};
+use crate::output::{self, count, object_match, subject_match};
 use crate::session::{Failure, Result, Session};
 
 /// A program whose items are recognised by what is written into them.
@@ -191,12 +191,12 @@ fn list(ops: Ops) -> String {
 }
 
 fn granted(grant: &GrantInfo) {
-    println!(
-        "{} may {} {} without being asked.",
+    output::done(&format!(
+        "{} can now {} {} without asking.",
         subject_match(&grant.subject),
         list(grant.ops),
         object_match(&grant.object),
-    );
+    ));
 }
 
 /// `grant add`.
@@ -259,8 +259,9 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
         let agreed = allow || {
             asking
                 && yes(&format!(
-                    "{name} ({}) will ask before it reads {}.\n\
-                     These are keys to what it encrypted, and it may not wait for an answer.\n\
+                    "{name} ({}) needs {} to decrypt its own data.\n\
+                     By default vaultd asks you each time, and the program may not wait \
+                     for the answer.\n\
                      Let it read them without asking?",
                     program.display(),
                     labels.join(", "),
@@ -276,7 +277,7 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
                 )?);
             } else if !asking {
                 println!(
-                    "{name} will ask before it reads {:?}. To let it read without asking:\n    \
+                    "vaultd will ask before {name} reads {:?}. To allow it without asking:\n    \
                      vaultctl grant add --exe {} --item {}",
                     owned.label,
                     program.display(),
@@ -290,23 +291,23 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
 
 fn report(done: &Imported, superseded: usize) {
     if done.collections_added + done.items_added == 0 {
-        println!("Nothing to add: the store already has everything that was read.");
+        println!("Nothing to import: the store already has every item of that keyring.");
     } else {
-        println!(
-            "Added {} and {}.",
+        output::done(&format!(
+            "Imported {} and {}.",
             count(done.items_added as usize, "item"),
             count(done.collections_added as usize, "collection"),
-        );
+        ));
     }
     if done.items_kept > 0 {
         println!(
-            "Left alone {} the store already had from this keyring.",
+            "Skipped {} that the store already had from this keyring.",
             count(done.items_kept as usize, "item"),
         );
     }
     if superseded > 0 {
         println!(
-            "Left out {}: the store has an item with the same attributes, stored since.",
+            "Skipped {}: the store has a newer item with the same attributes.",
             count(superseded, "item"),
         );
     }
@@ -328,10 +329,10 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
 
     let source = import::read_bus(bus, &mut |progress| match progress {
         Progress::Unlocking(label) => eprintln!(
-            "{label} is locked. The keyring asks for its password in a window of its own."
+            "{label} is locked. The other keyring is asking for its password in its own window."
         ),
         Progress::UnlockingItems(label, items) => eprintln!(
-            "{} in {label} are locked on their own. The keyring asks in a window of its own.",
+            "{} in {label} are locked separately. The other keyring is asking in its own window.",
             count(items, "item"),
         ),
     })
@@ -390,15 +391,15 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
     if left.is_empty() {
         return Ok(());
     }
-    eprintln!("Not brought over:");
+    eprintln!("Not imported:");
     for unread in &left {
         eprintln!("  {}: {}: {}", unread.collection, unread.what, unread.why);
     }
     Err(Failure(format!(
-        "{} not brought over; the rest is in the store",
+        "{} could not be imported. Everything else is in the store.",
         match left.len() {
-            1 => "one thing was".to_owned(),
-            n => format!("{n} things were"),
+            1 => "1 entry".to_owned(),
+            n => format!("{n} entries"),
         }
     )))
 }

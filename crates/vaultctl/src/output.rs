@@ -1,6 +1,8 @@
-//! Plain-text rendering of what the core returns.
+//! Rendering of what vaultd returns: tables, fields, colour.
 
 use std::fmt::Debug;
+use std::io::IsTerminal;
+use std::sync::OnceLock;
 
 use vaultd_proto::{
     AuditEntry, ConsentInfo, GrantInfo, KeyUse, Lifetime, ObjectMatch, SubjectMatch, SubjectSummary,
@@ -66,8 +68,85 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
-/// Prints rows under headers, padding every column but the last.
-pub fn table(headers: &[&str], rows: &[Vec<String>]) {
+/// The few styles the output uses. Each is applied only on a terminal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Paint {
+    Bold,
+    Dim,
+    Green,
+    Yellow,
+    Red,
+    Cyan,
+}
+
+/// Whether a stream gets colour: it is a terminal, `NO_COLOR` is not set
+/// and the terminal is not a dumb one.
+fn wants_colour(terminal: bool) -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    terminal && !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
+}
+
+fn colour_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wants_colour(std::io::stdout().is_terminal()))
+}
+
+fn colour_err() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wants_colour(std::io::stderr().is_terminal()))
+}
+
+fn styled(on: bool, paint: Paint, text: &str) -> String {
+    if !on || text.is_empty() {
+        return text.to_owned();
+    }
+    let code = match paint {
+        Paint::Bold => "1",
+        Paint::Dim => "2",
+        Paint::Green => "32",
+        Paint::Yellow => "33",
+        Paint::Red => "31",
+        Paint::Cyan => "36",
+    };
+    format!("\x1b[{code}m{text}\x1b[0m")
+}
+
+/// `text` in a style, for standard output.
+pub fn paint(paint: Paint, text: &str) -> String {
+    styled(colour_out(), paint, text)
+}
+
+/// Prints an error the way every command does: `vaultctl: message`.
+pub fn error(message: &str) {
+    let on = colour_err();
+    eprintln!(
+        "{} {}",
+        styled(on, Paint::Red, &styled(on, Paint::Bold, "vaultctl:")),
+        plain(message)
+    );
+}
+
+/// The colour of a word in a column that holds a state.
+fn tint(header: &str, cell: &str) -> Option<Paint> {
+    if !matches!(header, "ACCESS" | "OUTCOME") {
+        return None;
+    }
+    match cell {
+        "granted" | "ok" | "released" => Some(Paint::Green),
+        "ask" | "needs-consent" => Some(Paint::Yellow),
+        "denied" | "failed" | "refused" => Some(Paint::Red),
+        "locked" => Some(Paint::Dim),
+        _ => None,
+    }
+}
+
+/// Prints rows under headers, padding every column but the last. With no
+/// rows it prints `none`, a sentence, and no headers.
+pub fn table(headers: &[&str], rows: &[Vec<String>], none: &str) {
+    if rows.is_empty() {
+        println!("{none}");
+        return;
+    }
     let rows: Vec<Vec<String>> = rows
         .iter()
         .map(|row| row.iter().map(|cell| plain(cell)).collect())
@@ -79,20 +158,40 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) {
             *width = (*width).max(cell.chars().count());
         }
     }
-    let line = |cells: Vec<&str>| {
+    // Padding is counted on the bare text and the style goes on after.
+    let line = |cells: Vec<&str>, style: &dyn Fn(usize, &str) -> Option<Paint>| {
         let mut out = String::new();
         for (index, cell) in cells.iter().enumerate() {
-            if index + 1 == cells.len() {
-                out.push_str(cell);
-            } else {
-                out.push_str(&format!("{cell:<width$}  ", width = widths[index]));
+            let shown = match style(index, cell) {
+                Some(style) => paint(style, cell),
+                None => (*cell).to_owned(),
+            };
+            out.push_str(&shown);
+            if index + 1 < cells.len() {
+                let pad = widths[index] - cell.chars().count() + 2;
+                out.push_str(&" ".repeat(pad));
             }
         }
         println!("{}", out.trim_end());
     };
-    line(headers.to_vec());
+    line(headers.to_vec(), &|_, _| Some(Paint::Bold));
     for row in rows {
-        line(row.iter().map(String::as_str).collect());
+        line(row.iter().map(String::as_str).collect(), &|index, cell| {
+            tint(headers.get(index).copied().unwrap_or(""), cell)
+        });
+    }
+}
+
+/// Prints a line that says a command did what it was asked, in green.
+pub fn done(message: &str) {
+    println!("{}", paint(Paint::Green, &plain(message)));
+}
+
+/// The same, on a terminal only. For commands that scripts run and that
+/// have nothing to print but that they worked.
+pub fn quiet_done(message: &str) {
+    if std::io::stdout().is_terminal() {
+        done(message);
     }
 }
 
@@ -100,7 +199,8 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) {
 pub fn fields(pairs: &[(&str, String)]) {
     let width = pairs.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
     for (name, value) in pairs {
-        println!("{:<width$} {}", format!("{name}:"), plain(value));
+        let name = format!("{:<width$}", format!("{name}:"));
+        println!("{} {}", paint(Paint::Dim, &name), plain(value));
     }
 }
 
@@ -140,7 +240,7 @@ pub fn subject(subject: &SubjectSummary) {
         pairs.push(("unit", unit.clone()));
     }
     if !subject.ancestry.is_empty() {
-        pairs.push(("started by", subject.ancestry.join(" ← ")));
+        pairs.push(("started by", subject.ancestry.join(" < ")));
     }
     if !subject.flags.is_empty() {
         pairs.push(("flags", subject.flags.join(", ")));
@@ -159,7 +259,7 @@ pub fn count(n: usize, what: &str) -> String {
 /// How long access of a lifetime lasts, to end a sentence with.
 pub fn lasting(lifetime: Lifetime) -> &'static str {
     match lifetime {
-        Lifetime::Once => "for one read",
+        Lifetime::Once => "for one use",
         Lifetime::Process => "until the program exits",
         Lifetime::Session => "until the store locks",
         Lifetime::Persistent => "until revoked",
@@ -176,7 +276,7 @@ fn requester(info: &ConsentInfo) -> String {
         (None, None) => format!("{} ({})", subject.exe, subject.class),
     };
     match &info.relayer {
-        Some(relayer) => format!("{name}, asking through {relayer}"),
+        Some(relayer) => format!("{name}, through {relayer}"),
         None => name,
     }
 }
@@ -209,7 +309,11 @@ pub fn consents(waiting: &[ConsentInfo]) {
             ]
         })
         .collect();
-    table(&["REQUEST", "WAITING", "WANTS TO", "PROGRAM"], &rows);
+    table(
+        &["REQUEST", "WAITING", "WANTS TO", "PROGRAM"],
+        &rows,
+        "No pending requests.",
+    );
 }
 
 /// One request in full, as shown before it is allowed.
@@ -220,7 +324,7 @@ pub fn consent(info: &ConsentInfo) {
         ("wants to", wanted(info)),
     ];
     if !info.subject.ancestry.is_empty() {
-        pairs.push(("started by", info.subject.ancestry.join(" ← ")));
+        pairs.push(("started by", info.subject.ancestry.join(" < ")));
     }
     if !info.lifetimes.is_empty() {
         let offered: Vec<String> = info.lifetimes.iter().map(|l| word(*l)).collect();
@@ -263,6 +367,7 @@ pub fn grants(grants: &[GrantInfo]) {
             "SUBJECT",
         ],
         &rows,
+        "No grants.",
     );
 }
 
@@ -291,6 +396,7 @@ pub fn audit(entries: &[AuditEntry]) {
     table(
         &["SEQ", "TIME", "EVENT", "OUTCOME", "SUBJECT", "DETAIL"],
         &rows,
+        "No audit records.",
     );
 }
 

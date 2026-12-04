@@ -19,26 +19,49 @@ use vaultd_proto::{
     SetAlias, SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState,
 };
 
-use crate::output::{fields, short, table, time, word};
+use crate::output::{Paint, fields, short, table, time, word};
 use crate::session::{Failure, Result, Session};
+
+/// How help and usage errors look on a terminal.
+const STYLES: clap::builder::Styles = {
+    use clap::builder::styling::{AnsiColor, Style};
+    clap::builder::Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(AnsiColor::Cyan.on_default())
+        .placeholder(AnsiColor::Green.on_default())
+        .error(AnsiColor::Red.on_default().bold())
+        .valid(AnsiColor::Green.on_default())
+        .invalid(AnsiColor::Yellow.on_default())
+};
+
+/// The heading of the options every command takes.
+const GLOBAL: &str = "Global options";
 
 #[derive(Parser)]
 #[command(
     name = "vaultctl",
     version,
-    about = "Command-line client for the vaultd secret store"
+    about = "Command-line client for the vaultd secret store",
+    styles = STYLES,
+    after_help = "Run `vaultctl doctor` to check the installation.\n\
+                  Run `vaultctl <COMMAND> --help` for the options of a command.",
+    term_width = 80,
+    subcommand_required = true,
+    arg_required_else_help = true
 )]
 struct Cli {
-    /// Socket of the core
-    #[arg(long, global = true, value_name = "PATH")]
+    /// Path of the vaultd socket
+    #[arg(long, global = true, value_name = "PATH", help_heading = GLOBAL)]
     socket: Option<PathBuf>,
 
-    /// As root: act on the store the system keeps for USER (name or number)
-    #[arg(long, global = true, value_name = "USER")]
+    /// As root, manage USER's store in system mode (user name or uid)
+    #[arg(long, global = true, value_name = "USER", help_heading = GLOBAL)]
     owner: Option<String>,
 
-    /// Read the store password from this descriptor instead of the terminal
-    #[arg(long, global = true, value_name = "FD")]
+    /// Read the store password from this file descriptor instead of the
+    /// terminal
+    #[arg(long, global = true, value_name = "FD", help_heading = GLOBAL)]
     password_fd: Option<i32>,
 
     #[command(subcommand)]
@@ -49,110 +72,112 @@ struct Cli {
 enum Command {
     /// Create the store and print its recovery code
     Init,
-    /// Show whether the store is unlocked and how much it holds
+    /// Show the store's state and how many items it holds
     Status,
-    /// Show how the core sees this process
+    /// Show how vaultd identifies this program
     Whoami,
     /// Unlock the store
     Unlock {
         /// Use the recovery code instead of the password
         #[arg(long)]
         recovery: bool,
-        /// Do nothing, and read no password, unless the store is locked
+        /// Do nothing unless the store is locked (no password is read)
         #[arg(long)]
         if_locked: bool,
     },
-    /// Drop every key from the core's memory
+    /// Lock the store
     Lock,
     /// Change the store password
     Passwd {
-        /// Prove ownership with the recovery code instead of the old password
+        /// Use the recovery code instead of the old password
         #[arg(long)]
         recovery: bool,
     },
     /// Manage collections
     #[command(subcommand)]
     Collection(CollectionCommand),
-    /// Store, find and read items
+    /// Add, find, read and delete items
     #[command(subcommand)]
     Item(ItemCommand),
-    /// Keep SSH keys in the store and have the core sign with them
+    /// Manage the SSH keys that vaultd signs with
     #[command(subcommand)]
     Ssh(SshCommand),
-    /// Answer programs that are waiting for consent
+    /// Answer pending consent requests
     #[command(subcommand)]
     Consent(ConsentCommand),
-    /// Inspect and revoke standing permissions
+    /// List, add and revoke grants (standing permissions)
     #[command(subcommand)]
     Grant(GrantCommand),
     /// Show or replace the access policy
     #[command(subcommand)]
     Policy(PolicyCommand),
-    /// Read the decision log
+    /// Read and verify the audit log
     #[command(subcommand)]
     Audit(AuditCommand),
-    /// Start a command with secrets in its environment
+    /// Run a command with secrets in its environment
     ///
-    /// The password is asked for every time. For a job that runs with
-    /// nobody there, this is the wrong tool.
+    /// Asks for the store password every time, so it does not suit
+    /// unattended jobs.
     Run {
-        /// A variable and the item whose secret it gets: NAME=ITEM, where
-        /// ITEM is an id or attributes as key=value,key=value
+        /// Set the variable NAME to the secret of ITEM. ITEM is an item id,
+        /// or attributes as key=value,key=value
         #[arg(long = "env", short = 'e', value_name = "NAME=ITEM", value_parser = parse_env, required = true)]
         env: Vec<(String, String)>,
         /// The command and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// Read everything back and say what does not hold up
+    /// Verify that every item and the audit log can be read
     Check,
-    /// Print the completion script for a shell
+    /// Print a shell completion script
     Completions {
-        /// bash, zsh, fish, elvish or powershell
+        /// The shell to write completions for
         shell: clap_complete::Shell,
     },
-    /// Look over this install and say what is wrong with it
+    /// Check the installation and report problems
     Doctor {
-        /// Look at the bus at this address instead of the session's own
+        /// Check the D-Bus at this address instead of the session bus
         #[arg(long, value_name = "ADDRESS")]
         bus: Option<String>,
     },
-    /// Write an encrypted backup, or everything in the clear with --plain
+    /// Write an encrypted backup, or unencrypted JSON with --plain
     Export {
-        /// Where to write. With --plain, `-` is standard output
+        /// Output file. With --plain, `-` means standard output
         file: PathBuf,
-        /// Write readable JSON with every secret in the clear, for leaving
-        /// vaultd or looking at what the store holds
+        /// Write readable JSON with every secret unencrypted, to move to
+        /// another tool or to inspect the store
         #[arg(long)]
         plain: bool,
-        /// Encrypt the backup under a passphrase of its own instead of the
+        /// Encrypt the backup with a separate passphrase instead of the
         /// store password
         #[arg(long, conflicts_with = "plain")]
         passphrase: bool,
     },
-    /// Add what a backup holds and the store does not, or what another
-    /// keyring holds with --from-secret-service
+    /// Import a backup, or another keyring with --from-secret-service
+    ///
+    /// Only what the store does not have yet is added. Nothing is
+    /// overwritten.
     Import {
-        /// The backup to read
+        /// The backup file
         #[arg(required_unless_present = "from_secret_service")]
         file: Option<PathBuf>,
-        /// Ask for the passphrase of the backup without trying the store
+        /// Ask for the backup's passphrase without trying the store
         /// password first
         #[arg(long)]
         passphrase: bool,
-        /// Leave out the standing permissions, so every program asks again
+        /// Do not import grants, so every program has to ask again
         #[arg(long)]
         no_permissions: bool,
-        /// Read the keyring that answers the Secret Service (GNOME Keyring,
-        /// KWallet, KeePassXC and others) instead of a backup
+        /// Import from the keyring that currently provides the Secret
+        /// Service (GNOME Keyring, KWallet, KeePassXC and others)
         #[arg(long, conflicts_with_all = ["file", "passphrase", "no_permissions"])]
         from_secret_service: bool,
-        /// The message bus that keyring is on, when it is not the session
+        /// D-Bus address of that keyring's bus, if it is not the session
         /// bus
         #[arg(long, value_name = "ADDRESS", requires = "from_secret_service")]
         bus: Option<String>,
-        /// Let the browsers whose keys come over read them without asking,
-        /// instead of being asked about each on a terminal
+        /// Grant known browsers access to their own imported keys without
+        /// asking about each one
         #[arg(long, requires = "from_secret_service")]
         allow_known: bool,
     },
@@ -164,21 +189,29 @@ enum CollectionCommand {
     List,
     /// Create a collection
     Create {
+        /// Display name of the collection
         label: String,
-        /// Let every program of this user read labels and attributes
+        /// Let all your programs read item labels and attributes (never
+        /// secrets) without asking
         #[arg(long)]
         open: bool,
-        /// Name the collection can be referred to by
+        /// Short name to refer to the collection by
         #[arg(long)]
         alias: Option<String>,
     },
     /// Delete a collection and everything in it
-    Delete { collection: String },
+    Delete {
+        /// Collection alias or id
+        collection: String,
+    },
     /// Point an alias at a collection, or remove it with --remove
     Alias {
+        /// The alias
         name: String,
+        /// Collection alias or id
         #[arg(required_unless_present = "remove")]
         collection: Option<String>,
+        /// Remove the alias
         #[arg(long, conflicts_with = "collection")]
         remove: bool,
     },
@@ -186,98 +219,114 @@ enum CollectionCommand {
 
 #[derive(Subcommand)]
 enum ItemCommand {
-    /// Store a secret read from standard input or typed at the prompt
+    /// Add an item
+    ///
+    /// The secret is read from standard input. On a terminal it is typed
+    /// at a prompt and not shown.
     Add {
+        /// Display name of the item
         #[arg(long)]
         label: String,
-        /// Attribute to find the item by, as key=value
+        /// Attribute to find the item by (repeatable)
         #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
         attrs: Vec<(String, String)>,
+        /// Collection alias or id
         #[arg(short, long, default_value = "default")]
         collection: String,
-        /// Overwrite the item that has exactly these attributes
+        /// Replace the item that has exactly these attributes
         #[arg(long)]
         replace: bool,
+        /// Content type of the secret
         #[arg(long = "type", value_name = "MIME", default_value = "text/plain")]
         content_type: String,
     },
-    /// Find items carrying every given attribute
+    /// Find items that have all the given attributes
     Search {
+        /// Attribute the item must have (repeatable)
         #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
         attrs: Vec<(String, String)>,
+        /// Search only this collection (alias or id)
         #[arg(short, long)]
         collection: Option<String>,
     },
-    /// List the items of a collection
+    /// List the items in a collection
     List {
+        /// Collection alias or id
         #[arg(short, long, default_value = "default")]
         collection: String,
     },
     /// Show an item's label and attributes
-    Show { item: String },
+    Show {
+        /// Item id
+        item: String,
+    },
     /// Print an item's secret
     Get {
-        /// Item id, or leave out and select with --attr
+        /// Item id. Leave it out to select the item with --attr
         item: Option<String>,
+        /// Attribute the item must have (repeatable)
         #[arg(short, long = "attr", value_name = "KEY=VALUE", value_parser = parse_attr)]
         attrs: Vec<(String, String)>,
     },
     /// Delete an item
-    Rm { item: String },
+    Rm {
+        /// Item id
+        item: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum SshCommand {
-    /// List the keys
+    /// List SSH keys
     List {
-        /// Print only the public keys, one to a line, as a server's
-        /// `authorized_keys` takes them
+        /// Print only the public keys, one per line, in the format of
+        /// `authorized_keys`
         #[arg(long)]
         public: bool,
     },
-    /// Make a new key in the core and print its public half
+    /// Generate a new key inside vaultd and print the public key
     Generate {
-        /// What to call the key
+        /// Name for the key
         #[arg(long)]
         label: String,
     },
-    /// Hand the keys in these files to the core, with `ssh-add`
+    /// Add existing private key files to vaultd (runs `ssh-add`)
     Add {
+        /// Private key files
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
     /// Delete a key
     Rm {
-        /// The key, by its id or its label
+        /// Key id or label
         key: String,
     },
-    /// Print where the core answers as an SSH agent: what SSH_AUTH_SOCK
-    /// is set to
+    /// Print the path of the SSH agent socket, the value for SSH_AUTH_SOCK
     Socket,
 }
 
 #[derive(Subcommand)]
 enum ConsentCommand {
-    /// List the requests waiting for an answer
+    /// List pending requests
     List,
-    /// Allow a request, with the store password
+    /// Allow a request (asks for the store password)
     Allow {
-        /// Request id; not needed while only one request is waiting
+        /// Request id. Not needed when only one request is pending
         request: Option<String>,
-        /// How long the access lasts; the shortest on offer if left out
+        /// How long the access lasts [default: the shortest offered]
         #[arg(long = "for", value_name = "LIFETIME")]
         lifetime: Option<LifetimeArg>,
     },
-    /// Turn a request down
+    /// Deny a request
     Deny {
-        /// Request id; not needed while only one request is waiting
+        /// Request id. Not needed when only one request is pending
         request: Option<String>,
     },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum LifetimeArg {
-    /// One read
+    /// For one use
     Once,
     /// Until the program exits
     Process,
@@ -300,23 +349,26 @@ impl From<LifetimeArg> for Lifetime {
 
 #[derive(Subcommand)]
 enum GrantCommand {
-    /// List every grant
+    /// List grants
     List,
     /// Revoke a grant
-    Revoke { grant: String },
-    /// Let a program use an item, or everything in a collection, without
-    /// being asked
+    Revoke {
+        /// Grant id
+        grant: String,
+    },
+    /// Give a program access to an item, or to a whole collection, without
+    /// asking each time
     Add {
-        /// The program, by the path of its executable
+        /// Path of the program's executable
         #[arg(long, value_name = "PATH")]
         exe: PathBuf,
-        /// The item, by id
+        /// Item id
         #[arg(long, required_unless_present = "collection")]
         item: Option<String>,
-        /// The collection, by alias or id
+        /// Collection alias or id
         #[arg(long, conflicts_with = "item")]
         collection: Option<String>,
-        /// What it may do
+        /// Operations to allow
         #[arg(
             long,
             value_enum,
@@ -340,9 +392,10 @@ enum PolicyCommand {
     Show,
     /// Replace the policy with the rules in a TOML file
     Set {
+        /// TOML file with the new rules
         file: PathBuf,
-        /// Accept a file without rules, which leaves only the built-in
-        /// fallback: ask for the password every time and remember nothing
+        /// Accept a file with no rules. vaultd then asks for the password
+        /// on every access and remembers nothing
         #[arg(long)]
         allow_empty: bool,
     },
@@ -352,10 +405,11 @@ enum PolicyCommand {
 enum AuditCommand {
     /// Show the newest records
     Tail {
+        /// Number of records to show
         #[arg(short = 'n', long, default_value_t = 20)]
         count: u32,
     },
-    /// Check the log's chain for edits and gaps
+    /// Verify that no record was changed or removed
     Verify,
 }
 
@@ -372,7 +426,7 @@ fn parse_env(text: &str) -> std::result::Result<(String, String), String> {
         .filter(|(name, item)| !name.is_empty() && !item.is_empty())
         .ok_or_else(|| format!("expected NAME=ITEM, got {text:?}"))?;
     if name.contains('\0') {
-        return Err("a variable's name has no NUL in it".into());
+        return Err("a variable name cannot contain a NUL byte".into());
     }
     Ok((name.to_owned(), item.to_owned()))
 }
@@ -412,10 +466,10 @@ fn run_with(
             }))?)?;
             match found.as_slice() {
                 [one] => one.id,
-                [] => return Err(Failure(format!("{name}: no item has these attributes"))),
+                [] => return Err(Failure(format!("{name}: no item matches these attributes"))),
                 many => {
                     return Err(Failure(format!(
-                        "{name}: {} items have these attributes; name one by id",
+                        "{name}: {} items match these attributes. Use an item id instead.",
                         many.len()
                     )));
                 }
@@ -441,7 +495,7 @@ fn run_with(
         };
         if reply.secret.expose().contains(&0) {
             return Err(Failure(format!(
-                "{name}: the secret has a NUL in it and cannot be in an environment"
+                "{name}: the secret contains a NUL byte and cannot be an environment variable"
             )));
         }
         child.env(
@@ -473,9 +527,11 @@ fn pick(text: &str, known: impl Iterator<Item = Id>, what: &str) -> Result<Id> {
     let mut matches = known.filter(|id| id.to_string().starts_with(&text));
     match (matches.next(), matches.next()) {
         (Some(id), None) if text.len() >= 4 => Ok(id),
-        (Some(_), None) => Err(Failure(format!("give at least 4 digits of the {what} id"))),
-        (Some(_), Some(_)) => Err(Failure(format!("more than one {what} starts with {text}"))),
-        (None, _) => Err(Failure(format!("no {what} starts with {text}"))),
+        (Some(_), None) => Err(Failure(format!(
+            "{text} is too short: give at least 4 characters of the {what} id"
+        ))),
+        (Some(_), Some(_)) => Err(Failure(format!("{text} matches more than one {what}"))),
+        (None, _) => Err(Failure(format!("no {what} matches {text}"))),
     }
 }
 
@@ -538,14 +594,19 @@ fn print_items(found: &[ItemRef]) {
             vec![short(item.id), word(item.access), label, attrs]
         })
         .collect();
-    table(&["ITEM", "ACCESS", "LABEL", "ATTRIBUTES"], &rows);
+    table(
+        &["ITEM", "ACCESS", "LABEL", "ATTRIBUTES"],
+        &rows,
+        "No items.",
+    );
 }
 
 fn run(cli: Cli) -> Result<()> {
     let socket = match &cli.owner {
         // Where a core that keeps a store for someone else answers root.
         Some(owner) => {
-            let uid = uid_of(owner).ok_or_else(|| Failure::new(format!("no user {owner}")))?;
+            let uid =
+                uid_of(owner).ok_or_else(|| Failure::new(format!("no such user: {owner}")))?;
             let core = cli
                 .socket
                 .unwrap_or_else(|| vaultd_proto::system_socket_path(uid));
@@ -583,18 +644,20 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init => {
             if session.hello.state != StoreState::Uninitialised {
-                return Err(Failure::new("the store already exists"));
+                return Err(Failure::new("a store already exists"));
             }
             let password = session.new_password("New password")?;
             match session.call(Call::Init(Init { password }))? {
                 Reply::Init(init) => {
-                    println!("The store is ready and unlocked.");
-                    println!();
-                    println!("Recovery code: {}", init.recovery_code);
+                    output::done("Store created and unlocked.");
                     println!();
                     println!(
-                        "It unlocks the store if the password is lost, and is not shown again."
+                        "Recovery code: {}",
+                        output::paint(Paint::Bold, &init.recovery_code)
                     );
+                    println!();
+                    println!("Write it down and keep it somewhere safe. It unlocks the store");
+                    println!("if you forget the password, and it is not shown again.");
                 }
                 other => return Err(unexpected(&other).into()),
             }
@@ -626,11 +689,14 @@ fn run(cli: Cli) -> Result<()> {
             };
             session.unlock(credential)?;
             if recovery {
-                println!("Unlocked. Set a new password with `vaultctl passwd --recovery`.");
+                println!("Store unlocked. Set a new password with `vaultctl passwd --recovery`.");
+            } else {
+                output::quiet_done("Store unlocked.");
             }
         }
         Command::Lock => {
             session.call(Call::Lock)?;
+            output::quiet_done("Store locked.");
         }
         Command::Passwd { recovery } => {
             if recovery {
@@ -641,6 +707,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             let password = session.new_password("New password")?;
             session.call(Call::SetPassword(SetPassword { password }))?;
+            output::quiet_done("Password changed.");
         }
         Command::Collection(command) => collection(&mut session, command)?,
         Command::Item(command) => item(&mut session, command)?,
@@ -656,16 +723,18 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Audit(AuditCommand::Verify) => match session.call(Call::AuditVerify)? {
             Reply::AuditVerify(verdict) if verdict.ok => {
-                println!("{} records, chain intact", verdict.records);
-                println!(
-                    "This shows that no record in the store was changed or taken out of \
-                     the middle. Records removed from the end do not show here: the \
-                     journal has a copy of each (`journalctl --user -t vaultd`)."
-                );
+                output::done(&format!(
+                    "Audit log verified: {}, chain intact.",
+                    output::count(verdict.records as usize, "record")
+                ));
+                println!();
+                println!("No record was changed, and none was removed from the middle of the");
+                println!("log. Records removed from the end cannot be detected here. The");
+                println!("journal keeps a copy of every record (`journalctl -t vaultd`).");
             }
             Reply::AuditVerify(verdict) => {
                 return Err(Failure(format!(
-                    "the chain breaks at record {} ({} records before it are intact)",
+                    "the audit log is broken at record {} (the {} records before it are intact)",
                     verdict.first_bad.unwrap_or(0),
                     verdict.records
                 )));
@@ -716,6 +785,7 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
             table(
                 &["COLLECTION", "LABEL", "ITEMS", "METADATA", "ALIASES"],
                 &rows,
+                "No collections.",
             );
         }
         CollectionCommand::Create { label, open, alias } => {
@@ -738,11 +808,12 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
         CollectionCommand::Delete { collection } => {
             let id = collection_id(session, &collection)?;
             session.request(|| Call::DeleteCollection(ById { id }))?;
+            output::quiet_done("Collection deleted.");
         }
         CollectionCommand::Alias {
             name,
             collection,
-            remove: _,
+            remove,
         } => {
             let target = match collection {
                 Some(text) => Some(collection_id(session, &text)?),
@@ -754,6 +825,11 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
                     collection: target,
                 })
             })?;
+            output::quiet_done(if remove {
+                "Alias removed."
+            } else {
+                "Alias set."
+            });
         }
     }
     Ok(())
@@ -850,16 +926,16 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
                     })?)?;
                     match found.as_slice() {
                         [one] => one.id,
-                        [] => return Err(Failure::new("no item has these attributes")),
+                        [] => return Err(Failure::new("no item matches these attributes")),
                         many => {
                             return Err(Failure(format!(
-                                "{} items have these attributes; name one by id",
+                                "{} items match these attributes. Use an item id instead.",
                                 many.len()
                             )));
                         }
                     }
                 }
-                _ => return Err(Failure::new("name an item by id or by --attr, not both")),
+                _ => return Err(Failure::new("give either an item id or --attr")),
             };
             match session.request(|| Call::GetSecret(ById { id }))? {
                 Reply::Secret(reply) => {
@@ -876,6 +952,7 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
         ItemCommand::Rm { item } => {
             let id = item_id(session, &item)?;
             session.request(|| Call::DeleteItem(ById { id }))?;
+            output::quiet_done("Item deleted.");
         }
     }
     Ok(())
@@ -900,7 +977,11 @@ fn ssh(session: &mut Session, command: SshCommand) -> Result<()> {
                 .into_iter()
                 .map(|key| vec![short(key.id), word(key.access), key.label, key.fingerprint])
                 .collect();
-            table(&["KEY", "ACCESS", "LABEL", "FINGERPRINT"], &rows);
+            table(
+                &["KEY", "ACCESS", "LABEL", "FINGERPRINT"],
+                &rows,
+                "No SSH keys.",
+            );
         }
         SshCommand::Generate { label } => {
             let make = || {
@@ -918,13 +999,18 @@ fn ssh(session: &mut Session, command: SshCommand) -> Result<()> {
             let id = match keys.iter().filter(|known| known.label == key).count() {
                 1 => keys.iter().find(|known| known.label == key).map(|k| k.id),
                 0 => None,
-                _ => return Err(Failure(format!("more than one key is called {key}"))),
+                _ => {
+                    return Err(Failure(format!(
+                        "more than one key is labelled {key}. Use the key id instead."
+                    )));
+                }
             };
             let id = match id {
                 Some(id) => id,
                 None => pick(&key, keys.iter().map(|known| known.id), "key")?,
             };
             session.request(|| Call::DeleteItem(ById { id }))?;
+            output::quiet_done("Key deleted.");
         }
         SshCommand::Add { .. } | SshCommand::Socket => {
             unreachable!("handled before the core was reached")
@@ -942,12 +1028,12 @@ fn waiting_request(waiting: &[ConsentInfo], named: Option<&str>) -> Result<Conse
                 .iter()
                 .find(|info| info.id == id)
                 .cloned()
-                .ok_or_else(|| Failure::new("that request is not waiting any more"))
+                .ok_or_else(|| Failure::new("that request is no longer pending"))
         }
         (None, [only]) => Ok(only.clone()),
-        (None, []) => Err(Failure::new("no request is waiting")),
+        (None, []) => Err(Failure::new("no request is pending")),
         (None, _) => Err(Failure::new(
-            "several requests are waiting; name one of those `vaultctl consent list` shows",
+            "several requests are pending. Give a request id from `vaultctl consent list`.",
         )),
     }
 }
@@ -959,11 +1045,7 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
     };
     let (request, answer, lifetime) = match command {
         ConsentCommand::List => {
-            if waiting.is_empty() {
-                println!("No request is waiting.");
-            } else {
-                output::consents(&waiting);
-            }
+            output::consents(&waiting);
             return Ok(());
         }
         ConsentCommand::Allow { request, lifetime } => {
@@ -978,7 +1060,7 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
     {
         let offered: Vec<String> = info.lifetimes.iter().map(|l| word(*l)).collect();
         return Err(Failure(format!(
-            "this request can be allowed for: {}",
+            "this request can only be allowed for: {}",
             offered.join(", ")
         )));
     }
@@ -998,19 +1080,23 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
         other => return Err(unexpected(&other).into()),
     };
     match (done.state, answer) {
-        (ConsentState::Granted, _) if done.unlock => println!("Unlocked."),
-        (ConsentState::Granted, _) => println!(
+        (ConsentState::Granted, _) if done.unlock => output::done("Store unlocked."),
+        (ConsentState::Granted, _) => output::done(&format!(
             "Allowed {} {}.",
             output::count(done.granted.len(), "item"),
             done.lifetime.map_or("", output::lasting)
-        ),
-        (ConsentState::Dismissed, false) => println!("Turned down."),
+        )),
+        (ConsentState::Dismissed, false) => output::done("Request denied."),
         (ConsentState::Denied, _) => {
             return Err(Failure::new(
-                "not allowed: policy denies the request, or the program changed since it asked",
+                "request denied: the policy forbids it, or the program changed after it asked",
             ));
         }
-        _ => return Err(Failure::new("the request ended without being allowed")),
+        _ => {
+            return Err(Failure::new(
+                "the request was closed before it could be allowed",
+            ));
+        }
     }
     Ok(())
 }
@@ -1026,6 +1112,7 @@ fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
             let known = list(session)?;
             let id = pick(&grant, known.iter().map(|g| g.id), "grant")?;
             session.request(|| Call::RevokeGrant(ById { id }))?;
+            output::quiet_done("Grant revoked.");
         }
         GrantCommand::Add {
             exe,
@@ -1039,7 +1126,7 @@ fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
                 (None, Some(collection)) => {
                     ObjectMatch::Collection(collection_id(session, &collection)?)
                 }
-                (None, None) => return Err(Failure::new("name an item or a collection")),
+                (None, None) => return Err(Failure::new("give --item or --collection")),
             };
             let ops = Ops {
                 read: ops.contains(&OpArg::Read),
@@ -1070,7 +1157,7 @@ fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
             let rules = policy.rules.len();
             if rules == 0 && !allow_empty {
                 return Err(Failure(format!(
-                    "{} has no rules; pass --allow-empty if that is intended",
+                    "{} has no rules. Pass --allow-empty if that is intended.",
                     file.display()
                 )));
             }
@@ -1079,7 +1166,10 @@ fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
                     policy: policy.clone(),
                 })
             })?;
-            println!("{rules} rules in force");
+            output::done(&format!(
+                "Policy replaced: {} now apply.",
+                output::count(rules, "rule")
+            ));
         }
     }
     Ok(())
@@ -1089,7 +1179,10 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure(msg)) => {
-            eprintln!("vaultctl: {}", output::plain(&msg));
+            // A command that printed its own report has nothing to add.
+            if !msg.is_empty() {
+                output::error(&msg);
+            }
             ExitCode::FAILURE
         }
     }

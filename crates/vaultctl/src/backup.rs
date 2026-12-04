@@ -15,7 +15,7 @@ use vaultd_proto::{
     SubjectMatch, frame,
 };
 
-use crate::output::count;
+use crate::output::{self, count};
 use crate::session::{Failure, Result, Session};
 
 /// The version of the JSON that `export --plain` writes.
@@ -28,19 +28,23 @@ pub fn check(session: &mut Session) -> Result<()> {
         other => return Err(unexpected(&other).into()),
     };
     println!(
-        "store format {}: {}, {}, {}, {}",
+        "Store format {}: {}, {}, {}, {}",
         found.format,
         count(found.collections as usize, "collection"),
         count(found.items as usize, "item"),
-        count(found.grants as usize, "standing permission"),
+        count(found.grants as usize, "grant"),
         count(found.audit_records as usize, "audit record"),
     );
     if found.ok {
-        println!("everything reads back and the audit log is intact");
+        output::done("Every item decrypts and the audit log is intact.");
         return Ok(());
     }
     for problem in &found.problems {
-        println!("  {problem}");
+        println!(
+            "  {}  {}",
+            output::paint(output::Paint::Red, "problem"),
+            output::plain(problem)
+        );
     }
     Err(Failure(format!(
         "{} found",
@@ -61,7 +65,7 @@ impl Pending {
         let mut name = OsString::from(".");
         name.push(
             path.file_name()
-                .ok_or_else(|| Failure(format!("{} is not the name of a file", path.display())))?,
+                .ok_or_else(|| Failure(format!("{} is not a file name", path.display())))?,
         );
         name.push(format!(".{}.part", std::process::id()));
         let temporary = path.with_file_name(name);
@@ -127,7 +131,7 @@ fn summary(wrote: &Exported) -> String {
         "{}, {} and {}",
         count(wrote.collections as usize, "collection"),
         count(wrote.items as usize, "item"),
-        count(wrote.grants as usize, "standing permission"),
+        count(wrote.grants as usize, "grant"),
     )
 }
 
@@ -135,7 +139,7 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
     let to_stdout = path == Path::new("-");
     if to_stdout && !plain {
         return Err(Failure::new(
-            "a backup goes into a file; only --plain can be written to standard output",
+            "an encrypted backup must go to a file. Only --plain can go to standard output.",
         ));
     }
     let password = session.store_password()?;
@@ -145,13 +149,16 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
             session.call_with_file(|| Call::Export(Export { passphrase: None }), memory.as_fd())?,
         )?;
         let contents = zeroing(everything(&memory)?);
-        let backup: Backup = frame::decode(&contents.0)
-            .map_err(|err| Failure(format!("the core's export does not parse: {err}")))?;
+        let backup: Backup = frame::decode(&contents.0).map_err(|err| {
+            Failure(format!(
+                "vaultd returned an export that cannot be read: {err}"
+            ))
+        })?;
         if to_stdout {
             let mut out = io::stdout().lock();
             write_plain(&mut out, &backup)?;
             out.flush()?;
-            eprintln!("vaultctl: wrote {} in the clear", summary(&wrote));
+            eprintln!("vaultctl: wrote {}, unencrypted", summary(&wrote));
             return Ok(());
         }
         let pending = Pending::create(path)?;
@@ -163,16 +170,16 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
             return Err(err);
         }
         pending.keep()?;
-        println!(
-            "Wrote {} to {}, in the clear.",
+        output::done(&format!(
+            "Wrote {} to {}, unencrypted.",
             summary(&wrote),
             path.display()
-        );
+        ));
         return Ok(());
     }
 
     let passphrase = if passphrase {
-        session.new_password("Passphrase for the backup")?
+        session.new_password("Backup passphrase")?
     } else {
         password
     };
@@ -193,7 +200,7 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
         }
     };
     pending.keep()?;
-    println!("Wrote {} to {}.", summary(&wrote), path.display());
+    output::done(&format!("Wrote {} to {}.", summary(&wrote), path.display()));
     Ok(())
 }
 
@@ -218,14 +225,14 @@ pub fn import(
         )
     };
     let reply = if ask_passphrase {
-        let passphrase = session.password("Passphrase of the backup")?;
+        let passphrase = session.password("Backup passphrase")?;
         attempt(session, &passphrase)
     } else {
         // Most backups are under the password the store has now. One that
         // is not says so, and only then is there something to ask.
         match attempt(session, &password) {
             Err(ClientError::Server(body)) if body.code == ErrorCode::Denied => {
-                let passphrase = session.password("Passphrase of the backup")?;
+                let passphrase = session.password("Backup passphrase")?;
                 attempt(session, &passphrase)
             }
             other => other,
@@ -242,33 +249,33 @@ pub fn import(
 fn report(done: &Imported) {
     let added = done.collections_added + done.items_added + done.grants_added;
     if added == 0 && !done.policy_restored && done.collections_removed == 0 {
-        println!("Nothing to add: the store already has everything in the backup.");
+        println!("Nothing to import: the store already has everything in the backup.");
         return;
     }
-    println!(
-        "Added {}, {} and {}.",
+    output::done(&format!(
+        "Imported {}, {} and {}.",
         count(done.collections_added as usize, "collection"),
         count(done.items_added as usize, "item"),
-        count(done.grants_added as usize, "standing permission"),
-    );
+        count(done.grants_added as usize, "grant"),
+    ));
     if done.collections_kept + done.items_kept > 0 {
         println!(
-            "Left alone {} and {} the store already had.",
+            "Skipped {} and {} that the store already had.",
             count(done.collections_kept as usize, "collection"),
             count(done.items_kept as usize, "item"),
         );
     }
     if done.collections_removed > 0 {
         println!(
-            "Removed {} that the backup's aliases left empty and without a name.",
+            "Removed {} that the import left empty and without an alias.",
             count(done.collections_removed as usize, "collection"),
         );
     }
     if done.policy_restored {
-        println!("The policy of the backup is in force.");
+        println!("Restored the policy from the backup.");
     }
     if done.grants_added > 0 {
-        println!("`vaultctl grant list` shows which programs may read what without asking.");
+        println!("Run `vaultctl grant list` to see which programs have access without asking.");
     }
 }
 

@@ -1742,7 +1742,7 @@ Anywhere else the core answers these requests with `denied` and this
 message:
 
 ```
-the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+this store is in system mode, so this must be run as root: sudo vaultctl --owner USER ...
 ```
 
 User mode has no such socket, and the password is enough there.

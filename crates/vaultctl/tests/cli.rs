@@ -355,7 +355,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
         daemon
             .run(&["consent", "list"], "")
             .stdout
-            .contains("No request")
+            .contains("No pending requests")
     );
     assert!(!daemon.run(&["consent", "deny"], "").ok);
 
@@ -417,7 +417,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
     let ticket = ask(&mut program);
     let denied = daemon.run(&["consent", "deny"], "");
     assert!(
-        denied.ok && denied.stdout.contains("Turned down."),
+        denied.ok && denied.stdout.contains("Request denied."),
         "{}",
         denied.stderr
     );
@@ -452,10 +452,10 @@ fn a_store_is_checked_backed_up_and_restored() {
 
     let checked = source.with_password(&["check"], "pw\n");
     assert!(
-        checked.contains("store format 1: 1 collection, 2 items"),
+        checked.contains("Store format 1: 1 collection, 2 items"),
         "{checked}"
     );
-    assert!(checked.contains("everything reads back"), "{checked}");
+    assert!(checked.contains("Every item decrypts"), "{checked}");
 
     // The backup: encrypted under the store password, readable by its
     // owner only, and nothing else left lying around.
@@ -465,7 +465,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     let path = |file: &std::path::Path| file.to_str().unwrap().to_owned();
     let wrote = source.with_password(&["export", &path(&backup)], "pw\n");
     assert!(
-        wrote.starts_with("Wrote 1 collection, 2 items and 0 standing permissions to "),
+        wrote.starts_with("Wrote 1 collection, 2 items and 0 grants to "),
         "{wrote}"
     );
     let bytes = std::fs::read(&backup).unwrap();
@@ -480,7 +480,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     // Everything in the clear, as a file and on standard output.
     let plain = dir.join("everything.json");
     let wrote = source.with_password(&["export", "--plain", &path(&plain)], "pw\n");
-    assert!(wrote.contains("in the clear"), "{wrote}");
+    assert!(wrote.contains("unencrypted"), "{wrote}");
     assert_eq!(mode(&plain), 0o600);
     let text = std::fs::read_to_string(&plain).unwrap();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -521,7 +521,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     target.init_as("other");
     let done = target.with_password(&["import", &path(&backup)], "other\npw\n");
     assert!(
-        done.contains("Added 1 collection, 2 items and 0 standing permissions."),
+        done.contains("Imported 1 collection, 2 items and 0 grants."),
         "{done}"
     );
     assert!(done.contains("Removed 1 collection"), "{done}");
@@ -535,7 +535,7 @@ fn a_store_is_checked_backed_up_and_restored() {
         "{listed}"
     );
     let again = target.with_password(&["import", "--passphrase", &path(&own)], "other\nphrase\n");
-    assert!(again.contains("Nothing to add"), "{again}");
+    assert!(again.contains("Nothing to import"), "{again}");
 
     let wrong = target.run(
         &["--password-fd", "0", "import", &path(&backup)],
@@ -543,7 +543,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     );
     assert!(!wrong.ok);
     assert!(
-        wrong.stderr.contains("passphrase is wrong"),
+        wrong.stderr.contains("wrong passphrase"),
         "{}",
         wrong.stderr
     );
@@ -566,7 +566,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     let checked = target.run(&["--password-fd", "0", "check"], "other\n");
     assert!(!checked.ok);
     assert!(
-        checked.stdout.contains("its secret does not decrypt"),
+        checked.stdout.contains("its secret cannot be decrypted"),
         "{}",
         checked.stdout
     );
@@ -603,7 +603,7 @@ fn ssh_keys_are_made_listed_handed_over_and_removed() {
     let id = first_word(&listed, "laptop");
     let read = daemon.run(&["--password-fd", "0", "item", "get", &id], "pw\n");
     assert!(!read.ok);
-    assert!(read.stderr.contains("given to nobody"), "{}", read.stderr);
+    assert!(read.stderr.contains("never releases it"), "{}", read.stderr);
     assert!(read.stdout.is_empty());
 
     // A key in a file goes in through `ssh-add`, where there is one.
@@ -692,7 +692,7 @@ fn a_command_is_started_with_secrets_in_its_environment() {
     // Nor does an item that is not there, or one of several.
     let none = run("pw\n", &["-e", "DB=service=nowhere"]);
     assert!(!none.status.success() && none.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&none.stderr).contains("no item has these attributes"));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("no item matches these attributes"));
 
     // The log says what each secret was read for.
     let log = daemon.with_password(&["audit", "tail"], "pw\n");
@@ -764,9 +764,9 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     let me = me.file_name().unwrap().to_str().unwrap();
     assert!(
         ran.stdout.starts_with(&format!(
-            "Read 4 items in 2 collections from {me} (process {}).\n\
-             Added 3 items and 1 collection.\n\
-             Left out 1 item: the store has an item with the same attributes, stored since.\n",
+            "Read 4 items in 2 collections from {me} (pid {}).\n\
+             Imported 3 items and 1 collection.\n\
+             Skipped 1 item: the store has a newer item with the same attributes.\n",
             std::process::id()
         )),
         "{}",
@@ -774,10 +774,10 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     );
     assert_eq!(
         ran.stderr,
-        "Login is locked. The keyring asks for its password in a window of its own.\n\
-         Not brought over:\n  \
+        "Login is locked. The other keyring is asking for its password in its own window.\n\
+         Not imported:\n  \
          Login: Refused: org.freedesktop.Secret.Error.IsLocked: this one is not given out\n\
-         vaultctl: one thing was not brought over; the rest is in the store\n"
+         vaultctl: 1 entry could not be imported. Everything else is in the store.\n"
     );
     assert!(
         !ran.ok,
@@ -806,7 +806,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "{mail}"
     );
     let check = daemon.with_password(&["check"], "pw\n");
-    assert!(check.contains("everything reads back"), "{check}");
+    assert!(check.contains("Every item decrypts"), "{check}");
 
     // A browser's key is spotted where the browser is installed, and the
     // command that lets the browser in is printed for a run that has
@@ -827,13 +827,13 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(ran.ok, "{}", ran.stderr);
     assert!(
         ran.stdout
-            .contains("Nothing to add: the store already has everything that was read.\n"),
+            .contains("Nothing to import: the store already has every item of that keyring.\n"),
         "{}",
         ran.stdout
     );
     assert!(
         ran.stdout
-            .contains("Left alone 3 items the store already had from this keyring.\n"),
+            .contains("Skipped 3 items that the store already had from this keyring.\n"),
         "{}",
         ran.stdout
     );
@@ -841,7 +841,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert_eq!(grants.contains(chromium), installed, "{grants}");
     if installed {
         assert!(
-            ran.stdout.contains("may read, write and delete item"),
+            ran.stdout.contains("can now read, write and delete item"),
             "{}",
             ran.stdout
         );
@@ -853,15 +853,14 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(!looked.ok, "{}", looked.stdout);
     assert!(
         looked.stdout.contains(&format!(
-            "problem  org.freedesktop.secrets belongs to {me} (process {}): \
-             programs keep their secrets there, not in vaultd",
+            "problem  org.freedesktop.secrets is provided by {me} (pid {})",
             std::process::id()
         )),
         "{}",
         looked.stdout
     );
     assert!(
-        looked.stdout.contains("the core answers") && looked.stdout.contains("the store is open"),
+        looked.stdout.contains("vaultd is running") && looked.stdout.contains("store unlocked"),
         "{}",
         looked.stdout
     );
@@ -869,7 +868,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(
         looked
             .stdout
-            .contains("problem  the core is open to every program of yours"),
+            .contains("problem  Your programs can get at the vaultd process"),
         "{}",
         looked.stdout
     );
@@ -878,7 +877,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "pw\n");
     assert!(ran.ok, "{}", ran.stderr);
     assert!(
-        !ran.stdout.contains("grant add") && !ran.stdout.contains("without being asked"),
+        !ran.stdout.contains("grant add") && !ran.stdout.contains("without asking."),
         "{}",
         ran.stdout
     );
@@ -894,7 +893,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "pw\n",
     );
     assert!(
-        out.starts_with(&format!("{program} (sha256 ")) && out.contains(") may read item "),
+        out.starts_with(&format!("{program} (sha256 ")) && out.contains(") can now read item "),
         "{out}"
     );
     let out = daemon.with_password(
@@ -902,7 +901,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "pw\n",
     );
     assert!(
-        out.contains("may read, write and delete collection "),
+        out.contains("can now read, write and delete collection "),
         "{out}"
     );
     let grants = daemon.with_password(&["grant", "list"], "pw\n");
@@ -998,10 +997,9 @@ fn doctor_tries_the_process_that_answers_and_not_the_one_that_made_the_socket() 
     bus.kill().unwrap();
     bus.wait().unwrap();
     assert!(
-        looked.stdout.contains(&format!(
-            "the core answers (process {})",
-            std::process::id()
-        )),
+        looked
+            .stdout
+            .contains(&format!("vaultd is running (pid {})", std::process::id())),
         "it should name this process, not {}:\n{}",
         maker.id(),
         looked.stdout
