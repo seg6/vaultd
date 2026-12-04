@@ -1,8 +1,9 @@
 //! A stand-in for the core, for looking at the prompt and for tests.
 //!
-//! `vault-prompt --demo KIND[:CLASS] [LABEL...]` shows a prompt for a made-up
-//! request and accepts the password `demo`. What happened is reported on
-//! standard error, one line, never including the password.
+//! `vault-prompt --demo KIND[:CLASS] [--creator NAME] [--script PATH]
+//! [--collection LABEL] [LABEL...]` shows a prompt for a made-up request and accepts the password
+//! `demo`. What happened is reported on standard error, one line, never
+//! including the password.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -18,7 +19,13 @@ use vaultd_proto::{Class, KeyUse, Lifetime, Ops};
 
 const PASSWORD: &[u8] = b"demo";
 
-pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String> {
+pub const KINDS: &str = "unlock, access, key or locked";
+const CLASSES: &str = "package, system, sandboxed, user-binary, interpreter or opaque";
+
+/// The made-up request for `spec`, from the arguments after it: labels,
+/// and `--creator NAME`, `--script PATH` and `--collection LABEL` to set
+/// those facts. An empty value leaves the fact out.
+pub fn request(spec: &str, args: Vec<String>) -> Result<PromptRequest, String> {
     let (kind, class) = spec.split_once(':').unwrap_or((spec, "package"));
     let class = match class {
         "package" => Class::Package,
@@ -27,25 +34,72 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
         "user-binary" => Class::UserBinary,
         "interpreter" => Class::Interpreter,
         "opaque" => Class::Opaque,
-        other => {
-            return Err(format!(
-                "unknown class {other:?} (expected package, system, sandboxed, user-binary, \
-                 interpreter or opaque)"
-            ));
-        }
+        other => return Err(format!("unknown class {other:?} (expected {CLASSES})")),
     };
-    let (name, exe, ancestry) = match class {
-        Class::Package => ("chromium", "/usr/lib/chromium/chromium", vec![]),
-        Class::System => ("backup-agent", "/usr/local/bin/backup-agent", vec![]),
-        Class::Sandboxed => ("org.mozilla.firefox", "/app/lib/firefox/firefox", vec![]),
-        Class::UserBinary => ("sync", "/home/user/.local/bin/sync", vec![]),
-        Class::Interpreter => (
-            "python3.13",
-            "/usr/bin/python3.13",
-            vec!["bash".to_owned(), "foot".to_owned()],
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".to_owned());
+    let (name, exe, ancestry, script) = match class {
+        Class::Package => (
+            "git-credential-vaultd",
+            "/usr/bin/git-credential-vaultd".to_owned(),
+            vec!["git".to_owned(), "fish".to_owned()],
+            None,
         ),
-        Class::Opaque => ("unknown", "(not readable)", vec![]),
+        Class::System => (
+            "backup-agent",
+            "/usr/local/bin/backup-agent".to_owned(),
+            vec!["systemd".to_owned()],
+            None,
+        ),
+        Class::Sandboxed => (
+            "app.ilo.browser",
+            "/app/bin/ilo".to_owned(),
+            vec!["flatpak".to_owned()],
+            None,
+        ),
+        Class::UserBinary => (
+            "sync",
+            format!("{home}/.local/bin/sync"),
+            vec!["fish".to_owned()],
+            None,
+        ),
+        Class::Interpreter => (
+            "python3",
+            "/usr/bin/python3.14".to_owned(),
+            vec!["fish".to_owned(), "foot".to_owned()],
+            Some(format!("{home}/bin/cookies.py")),
+        ),
+        Class::Opaque => ("unknown", "(not readable)".to_owned(), vec![], None),
     };
+
+    // Keys are asked for by ssh.
+    let (name, exe) = match (kind, class) {
+        ("key", Class::Package) => ("ssh", "/usr/bin/ssh".to_owned()),
+        _ => (name, exe),
+    };
+
+    let mut labels = Vec::new();
+    let mut creator = None;
+    let mut collection = Some("Default".to_owned());
+    let mut default_collection = true;
+    let mut script = script;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .map(|value| Some(value).filter(|value| !value.is_empty()))
+                .ok_or_else(|| format!("{arg} requires a value"))
+        };
+        match arg.as_str() {
+            "--creator" => creator = value()?,
+            "--script" => script = value()?,
+            "--collection" => {
+                collection = value()?;
+                default_collection = false;
+            }
+            _ => labels.push(arg),
+        }
+    }
+
     let lifetimes = match class {
         Class::Opaque => vec![Lifetime::Once],
         Class::Interpreter => vec![Lifetime::Once, Lifetime::Process],
@@ -56,6 +110,11 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             Lifetime::Persistent,
         ],
     };
+    // What the core picks before the user does.
+    let lifetime = match class {
+        Class::Package | Class::System | Class::Sandboxed => Lifetime::Session,
+        Class::UserBinary | Class::Interpreter | Class::Opaque => Lifetime::Once,
+    };
     let what = match kind {
         "unlock" => PromptWhat::Unlock,
         "access" => {
@@ -65,13 +124,14 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
                 labels
             };
             PromptWhat::Access(PromptAccess {
-                collection: Some("Login".to_owned()),
+                collection,
                 count: labels.len() as u32,
                 labels: labels.into_iter().take(3).collect(),
                 ops: Ops::READ,
                 locked: false,
                 key_use: None,
-                creator: None,
+                creator,
+                default: default_collection,
             })
         }
         // A program that wants a signature made with a key.
@@ -84,7 +144,8 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             key_use: Some(KeyUse::Login {
                 user: "git".to_owned(),
             }),
-            creator: None,
+            creator,
+            default: false,
         }),
         // A request made while the store is locked: nothing has a name yet.
         "locked" => PromptWhat::Access(PromptAccess {
@@ -95,11 +156,12 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             locked: true,
             key_use: None,
             creator: None,
+            default: false,
         }),
         other => {
             return Err(format!(
-                "unknown prompt kind {other:?} (expected unlock or access, or KIND:CLASS with \
-                 CLASS one of package, system, sandboxed, user-binary, interpreter, opaque)"
+                "unknown prompt kind {other:?} (expected {KINDS}, or KIND:CLASS with CLASS \
+                 one of {CLASSES})"
             ));
         }
     };
@@ -109,14 +171,14 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
         subject: PromptSubject {
             class,
             name: name.to_owned(),
-            exe: exe.to_owned(),
+            exe,
             pid: 4242,
             ancestry,
-            script: None,
+            script,
         },
-        relayer: (class == Class::Sandboxed).then(|| "the Secret Service bridge".to_owned()),
+        relayer: Some("/usr/lib/vaultd/vault-session".to_owned()),
         lifetimes: if unlock { Vec::new() } else { lifetimes },
-        lifetime: Lifetime::Once,
+        lifetime: if unlock { Lifetime::Once } else { lifetime },
         timeout: 120,
     })
 }

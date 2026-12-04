@@ -91,7 +91,6 @@ use zeroize::Zeroizing;
 use crate::dialog::Dialog;
 use crate::field;
 use crate::keys;
-use crate::theme::WIDTH;
 
 /// How long the compositor is given to answer while setting up.
 const SETUP: Duration = Duration::from_secs(2);
@@ -1035,7 +1034,7 @@ pub struct Overlay {
 }
 
 /// Sets the overlay up, as far as it goes without showing anything.
-pub fn open(height: f32) -> Result<Overlay, Unavailable> {
+pub fn open(size: egui::Vec2) -> Result<Overlay, Unavailable> {
     let conn = Connection::connect_to_env().map_err(|_| Unavailable::Absent)?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)
         .map_err(|err| failed("cannot list the compositor's globals", err))?;
@@ -1048,7 +1047,7 @@ pub fn open(height: f32) -> Result<Overlay, Unavailable> {
         EventLoop::try_new().map_err(|err| failed("cannot set up the event loop", err))?;
     let (wake, woken) = make_ping().map_err(|err| failed("cannot set up the event loop", err))?;
 
-    let size = (WIDTH.round() as u32, height.ceil() as u32);
+    let size = (size.x.round() as u32, size.y.ceil() as u32);
     let surface = compositor.create_surface(&qh);
     // Scales that are not whole numbers take both of these.
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();

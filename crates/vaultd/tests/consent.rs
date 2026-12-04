@@ -1552,6 +1552,8 @@ fn a_prompt_names_programs_by_what_they_run() {
         panic!("not about items: {request:?}");
     };
     assert_eq!(access.creator, Some(file_name(&own)));
+    // The item is in the collection the default alias points to.
+    assert!(access.default);
 
     // The log names the relay the same way as every other record does.
     let log = consent_log(&mut admin);

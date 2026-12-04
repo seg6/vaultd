@@ -64,6 +64,10 @@ pub struct PromptAccess {
     /// names one, when the request is about one item and that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator: Option<String>,
+    /// The collection is the one the `default` alias points to, where items
+    /// usually are.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,14 +180,48 @@ mod tests {
             locked: false,
             key_use: None,
             creator: Some("git-credential-vaultd".into()),
+            default: true,
         };
         let back: PromptAccess = frame::decode(&frame::encode(&access).unwrap()).unwrap();
         assert_eq!(back, access);
         let none = PromptAccess {
             creator: None,
+            default: false,
             ..access
         };
         let encoded = frame::encode(&none).unwrap();
         assert!(!encoded.windows(7).any(|bytes| bytes == b"creator"));
+        assert!(!encoded.windows(7).any(|bytes| bytes == b"default"));
+    }
+
+    /// [`PromptAccess`] as prompters before `creator` and `default` knew it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct OldAccess {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        collection: Option<String>,
+        labels: Vec<String>,
+        count: u32,
+        ops: Ops,
+    }
+
+    #[test]
+    fn old_prompters_ignore_the_default_collection_and_new_ones_read_it() {
+        let access = PromptAccess {
+            collection: Some("Default".into()),
+            labels: vec!["mail".into()],
+            count: 1,
+            ops: Ops::READ,
+            locked: false,
+            key_use: None,
+            creator: None,
+            default: true,
+        };
+        let new = frame::encode(&access).unwrap();
+        let old: OldAccess = frame::decode(&new).unwrap();
+        assert_eq!(old.collection.as_deref(), Some("Default"));
+        assert_eq!(frame::decode::<PromptAccess>(&new).unwrap(), access);
+        // What an old core sends reads as not the default collection.
+        let from_old = frame::encode(&old).unwrap();
+        assert!(!frame::decode::<PromptAccess>(&from_old).unwrap().default);
     }
 }

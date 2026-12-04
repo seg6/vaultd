@@ -36,7 +36,8 @@ use window::Window;
 const USAGE: &str = "\
 Usage: vault-prompt [OPTIONS] --fd N
        vault-prompt [OPTIONS] --attach SOCKET
-       vault-prompt [OPTIONS] --demo KIND[:CLASS] [LABEL...]
+       vault-prompt [OPTIONS] --demo KIND[:CLASS] [--creator NAME] [--script PATH]
+                    [--collection LABEL] [LABEL...]
 
 Show one consent prompt for vaultd.
 
@@ -50,10 +51,14 @@ Options:
                            grabs the keyboard. Must come first. Setting
                            VAULT_PROMPT_WINDOW in vaultd's environment has the
                            same effect
-      --demo KIND[:CLASS]  Show a sample request without vaultd. KIND is unlock
-                           or access. CLASS is package, system, sandboxed,
-                           user-binary, interpreter or opaque. The password is
-                           \"demo\"
+      --demo KIND[:CLASS]  Show a sample request without vaultd. KIND is unlock,
+                           access, key or locked. CLASS is package, system,
+                           sandboxed, user-binary, interpreter or opaque.
+                           LABEL names the items asked for. After KIND,
+                           --creator NAME, --script PATH and --collection
+                           LABEL set the program that created the items, the
+                           script an interpreter runs and the collection the
+                           items are in. The password is \"demo\"
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -130,7 +135,7 @@ fn run() -> Result<ExitCode, String> {
         Some("--demo") => {
             let spec = args
                 .next()
-                .ok_or_else(|| usage("--demo requires a prompt kind (unlock or access)"))?;
+                .ok_or_else(|| usage(format!("--demo requires a prompt kind ({})", demo::KINDS)))?;
             let request = demo::request(&spec, args.collect()).map_err(usage)?;
             let (sock, core) = demo::start(request).map_err(|e| e.to_string())?;
             (sock, Some(core))
@@ -156,14 +161,14 @@ fn run() -> Result<ExitCode, String> {
     let name = known
         .name
         .unwrap_or_else(|| text::fallback_name(&request.subject));
-    let height = view::measure(&request, &fonts, &name);
+    let size = view::measure(&request, &fonts, &name);
 
     // Where the compositor lets it, the prompt is an overlay that keeps the
     // keyboard. Everywhere else, and when asked to, it is a window.
     let overlay = if window {
         Err(Unavailable::Absent)
     } else {
-        overlay::open(height)
+        overlay::open(size)
     };
     let overlay = match overlay {
         Ok(overlay) => overlay,
@@ -171,7 +176,7 @@ fn run() -> Result<ExitCode, String> {
             if let Unavailable::Failed(why) = why {
                 eprintln!("vault-prompt: cannot show an overlay, using a window instead: {why}");
             }
-            let code = show_window(request, fonts, known.icon, &name, height, sock);
+            let code = show_window(request, fonts, known.icon, &name, size, sock);
             // The window owned the socket; it is closed by now, which ends
             // a demo core.
             if let Some(core) = core {
@@ -189,7 +194,7 @@ fn run() -> Result<ExitCode, String> {
     let ctx = overlay.ctx().clone();
     fonts.install(&ctx);
     let face = face_of(&ctx, known.icon, request.subject.class, &name);
-    let view = View::new(request, fonts.strong, name, face, true);
+    let view = View::new(request, fonts.strong, name, face, true, size.x);
     let mut dialog = Dialog::new(view, sock, overlay.waker());
     let shown = overlay.run(&mut dialog);
     if shown.is_err() {
@@ -249,7 +254,7 @@ fn show_window(
     fonts: theme::Fonts,
     icon: Option<ColorImage>,
     name: &str,
-    height: f32,
+    size: egui::Vec2,
     sock: OwnedFd,
 ) -> ExitCode {
     // The prompt has no title bar or frame on any desktop: it draws its own
@@ -266,7 +271,7 @@ fn show_window(
             .with_decorations(false)
             .with_transparent(round)
             .with_app_id("vault-prompt")
-            .with_inner_size([theme::WIDTH, height])
+            .with_inner_size(size)
             .with_resizable(false)
             .with_minimize_button(false)
             .with_maximize_button(false)
@@ -288,7 +293,7 @@ fn show_window(
                 let ctx = cc.egui_ctx.clone();
                 fonts.install(&ctx);
                 let face = face_of(&ctx, icon, request.subject.class, &name);
-                let view = View::new(request, fonts.strong, name, face, round);
+                let view = View::new(request, fonts.strong, name, face, round, size.x);
                 let wake = move || ctx.request_repaint();
                 Ok(Box::new(Window::new(Dialog::new(view, sock, wake), ending)))
             }),

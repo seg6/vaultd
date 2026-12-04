@@ -934,6 +934,7 @@ impl State {
                 }
                 let mut labels = Vec::new();
                 let mut collection = None;
+                let mut default = false;
                 if !locked {
                     labels = items
                         .iter()
@@ -953,6 +954,7 @@ impl State {
                             .ok()
                             .and_then(|info| info.label)
                             .map(|label| shown(&label, MAX_LABEL_CHARS));
+                        default = self.vault.alias("default").ok().flatten() == Some(first);
                     }
                 }
                 let count = items.len() as u32;
@@ -969,6 +971,7 @@ impl State {
                     locked,
                     key_use: pending.key_use.clone(),
                     creator,
+                    default,
                 })
             }
         };

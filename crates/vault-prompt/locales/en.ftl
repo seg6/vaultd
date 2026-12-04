@@ -4,34 +4,49 @@
 #
 # The format is Fluent: https://projectfluent.org/fluent/guide/
 
-app-title = Vault
-window-unlock = Unlock the vault
-window-access = Allow access to the vault
+app-title = vaultd
+window-unlock = Unlock the store
+window-access = Allow access to the store
 
-# The label of the password field, read out by screen readers.
-password = Vault password
+# The label of the password field, read out by screen readers and shown in
+# the empty field.
+password = Store password
 cancel = Cancel
 deny = Deny
 allow = Allow
 unlock = Unlock
 checking = Checking…
 wrong-password = Incorrect password.
-# Heading above the choice of how long access lasts.
-how-long = Allow
 
-title-unlock = Unlock the vault
-# $name is the program, $what one of the ops-* messages below.
-title-access =
+# The heading. For a request about one item it is the item's label and
+# needs no message. For several, or for items without a name here:
+heading-unlock = Unlock the store
+heading-items =
     { $count ->
-        [one] { $name } wants to { $what } a secret
-       *[other] { $name } wants to { $what } { $count } secrets
+        [one] One item
+       *[other] { $count } items
     }
-# The program wants a signature made with an SSH key. $user is the name
-# it logs in with on the other machine; $namespace says what kind of
-# thing is signed, such as "git".
-title-key-login = { $name } wants to log in as { $user } with an SSH key
-title-key-signature = { $name } wants to sign for { $namespace } with an SSH key
-title-key-other = { $name } wants to sign something with an SSH key
+# The store is locked, so the items have no names to show yet.
+heading-locked =
+    { $count ->
+        [one] An item in the store
+       *[other] { $count } items in the store
+    }
+
+# The line under the heading: who asks, and for what. $name is the program,
+# $what one of the ops-* messages below.
+asks-unlock = { $name } needs the store to be unlocked
+asks-access =
+    { $count ->
+        [one] { $name } wants to { $what } it
+       *[other] { $name } wants to { $what } them
+    }
+# The program wants a signature made with an SSH key, the one in the
+# heading. $user is the name it logs in with on the other machine;
+# $namespace says what kind of thing is signed, such as "git".
+asks-key-login = { $name } wants to log in as { $user } with it
+asks-key-signature = { $name } wants to sign for { $namespace } with it
+asks-key-other = { $name } wants to sign something with it
 ops-none = use
 ops-read = read
 ops-write = change
@@ -41,19 +56,17 @@ ops-read-delete = read and delete
 ops-write-delete = change and delete
 ops-read-write-delete = read, change and delete
 
-unlock-reason = { $name } asked for a secret, and the vault is locked.
+# Said once, under the line, when the request finds the store locked.
+locked-note = The store is locked. Your password also unlocks it.
+
+# The name used for a process nothing is known about.
 unidentified = An unidentified process
 
-# Rows for secrets that are not listed by name.
+# Rows for items that are not listed by name.
 unnamed-hidden =
     { $count ->
-        [one] One secret, name hidden from this program
-       *[other] { $count } secrets, names hidden from this program
-    }
-unnamed-locked =
-    { $count ->
-        [one] One secret, hidden while the vault is locked
-       *[other] { $count } secrets, hidden while the vault is locked
+        [one] Name hidden from this program
+       *[other] Names hidden from this program
     }
 unnamed-more =
     { $count ->
@@ -61,25 +74,29 @@ unnamed-more =
        *[other] and { $count } more
     }
 
-# What is known about the program. The parts are joined with a middle dot.
-from-package = Package { $name }
-from-system = System program outside any package
-from-sandbox = Sandboxed app { $name }
-from-user-binary = From your own files
-from-interpreter = Script runner
-from-opaque = Not identified
-started-by = started by { $parent }
-asked-through = asked through { $relayer }
+# The labels of the rows in the box of details about the request.
+detail-program = Program
+detail-started-by = Started by
+# Another program created the items asked for.
+detail-created-by = Created by
+detail-collection = Collection
+# A program that asked on behalf of the one in the Program row.
+detail-relayed-by = Relayed by
+# The Program row for a process whose executable could not be read.
+program-unknown = unknown, process { $pid }
 
-caution-sandboxed = This name comes from the app’s sandbox and is not verified. A program outside a sandbox can create one with the same name.
-caution-user-binary = This program was not installed by the system, and anything running as you can replace it. Access ends if the file changes.
-caution-interpreter = This name identifies the script runner, not the script it is running. Access is limited to this one running process.
-caution-opaque = This process could not be identified. Access can only be given for this one request.
+# Said about the program when its name alone proves little. $name is the
+# program.
+caution-sandboxed = The name { $name } comes from the app’s sandbox and is not verified. A program outside a sandbox can use the same name.
+caution-user-binary = { $name } was not installed with the system, and anything running as you can replace it. Access ends if the file changes.
+caution-script = Any script { $name } runs gets this access. Access ends when this process exits.
+caution-runner = Any program can run { $name }, so this does not show who is really asking. Access ends when this process exits.
+caution-opaque = Nothing could be found out about this process, so access can only be given for this one request.
 
 # How long access lasts: in full, for screen readers, and short, for buttons.
 lifetime-once = Allow this time only
 lifetime-process = Allow until this program exits
-lifetime-session = Allow until the vault is locked
+lifetime-session = Allow until the store is locked
 lifetime-persistent = Always allow, until revoked
 short-once = Once
 short-process = While it runs
@@ -87,5 +104,13 @@ short-session = Until locked
 short-persistent = Always
 
 throttled-moment = Too many wrong passwords. Wait a moment.
-throttled = Too many wrong passwords. Try again in { $seconds } seconds.
-closes-in = This request closes in { $seconds } s
+throttled =
+    { $seconds ->
+        [one] Too many wrong passwords. Try again in 1 second.
+       *[other] Too many wrong passwords. Try again in { $seconds } seconds.
+    }
+closes-in =
+    { $seconds ->
+        [one] This request closes in 1 second
+       *[other] This request closes in { $seconds } seconds
+    }

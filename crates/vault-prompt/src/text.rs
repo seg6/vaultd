@@ -141,10 +141,6 @@ pub fn wrong_password() -> String {
     plain("wrong-password")
 }
 
-pub fn how_long() -> String {
-    plain("how-long")
-}
-
 pub fn window_title(request: &PromptRequest) -> String {
     plain(match request.what {
         PromptWhat::Unlock => "window-unlock",
@@ -152,30 +148,58 @@ pub fn window_title(request: &PromptRequest) -> String {
     })
 }
 
-/// The one sentence that says what is being asked. `name` is the requesting
-/// program as the user knows it.
-pub fn title(request: &PromptRequest, name: &str) -> String {
+/// The label of the one item a request is about, when it is about one item
+/// that has a name here. That label is then the heading, and the items are
+/// not listed.
+pub fn single_label(access: &PromptAccess) -> Option<&str> {
+    match access.labels.as_slice() {
+        [label] if !access.locked && access.count <= 1 => Some(label),
+        _ => None,
+    }
+}
+
+/// The heading: the item asked for, else how many.
+pub fn heading(request: &PromptRequest) -> String {
     match &request.what {
-        PromptWhat::Unlock => plain("title-unlock"),
+        PromptWhat::Unlock => plain("heading-unlock"),
+        PromptWhat::Access(access) => match single_label(access) {
+            Some(label) => label.to_owned(),
+            None => with(
+                if access.locked {
+                    "heading-locked"
+                } else {
+                    "heading-items"
+                },
+                [("count", access.count.max(1).into())],
+            ),
+        },
+    }
+}
+
+/// The line under the heading: who asks, and what for. `name` is the
+/// requesting program as the user knows it.
+pub fn asks(request: &PromptRequest, name: &str) -> String {
+    match &request.what {
+        PromptWhat::Unlock => with("asks-unlock", [("name", name.into())]),
         PromptWhat::Access(PromptAccess {
             key_use: Some(key_use),
             ..
         }) => match key_use {
             KeyUse::Login { user } => with(
-                "title-key-login",
+                "asks-key-login",
                 [("name", name.into()), ("user", user.as_str().into())],
             ),
             KeyUse::Signature { namespace } => with(
-                "title-key-signature",
+                "asks-key-signature",
                 [
                     ("name", name.into()),
                     ("namespace", namespace.as_str().into()),
                 ],
             ),
-            KeyUse::Other => with("title-key-other", [("name", name.into())]),
+            KeyUse::Other => with("asks-key-other", [("name", name.into())]),
         },
         PromptWhat::Access(access) => with(
-            "title-access",
+            "asks-access",
             [
                 ("name", name.into()),
                 ("what", plain(ops(access.ops)).into()),
@@ -185,9 +209,12 @@ pub fn title(request: &PromptRequest, name: &str) -> String {
     }
 }
 
-/// For an unlock, why the prompt appeared.
-pub fn unlock_reason(name: &str) -> String {
-    with("unlock-reason", [("name", name.into())])
+/// For a request that finds the store locked, that the password opens it.
+pub fn locked_note(request: &PromptRequest) -> Option<String> {
+    match &request.what {
+        PromptWhat::Access(access) if access.locked => Some(plain("locked-note")),
+        _ => None,
+    }
 }
 
 /// The name used for a subject nothing better is known about.
@@ -196,6 +223,16 @@ pub fn fallback_name(subject: &PromptSubject) -> String {
         Class::Opaque => plain("unidentified"),
         _ => subject.name.clone(),
     }
+}
+
+/// The script an interpreter runs, as the request names it.
+pub fn script(subject: &PromptSubject) -> Option<&str> {
+    subject.script.as_deref()
+}
+
+/// The program that created the items, where the core knows it.
+pub fn creator(access: &PromptAccess) -> Option<&str> {
+    access.creator.as_deref()
 }
 
 fn ops(ops: Ops) -> &'static str {
@@ -211,51 +248,123 @@ fn ops(ops: Ops) -> &'static str {
     }
 }
 
-/// The line for items the request covers beyond those named.
+/// The row for items the request covers beyond those named. A locked
+/// store has no rows: the heading counts its items.
 pub fn unnamed_items(access: &PromptAccess) -> Option<String> {
     let named = access.labels.len() as u32;
     let rest = access.count.checked_sub(named).filter(|rest| *rest > 0)?;
     let id = match named {
-        0 if access.locked => "unnamed-locked",
         0 => "unnamed-hidden",
         _ => "unnamed-more",
     };
     Some(with(id, [("count", rest.into())]))
 }
 
-/// What is established about the subject, each fact in a few words.
-pub fn provenance(request: &PromptRequest) -> Vec<String> {
-    let subject = &request.subject;
-    let name = || [("name", subject.name.as_str().into())];
-    let mut parts = vec![match subject.class {
-        Class::Package => with("from-package", name()),
-        Class::System => plain("from-system"),
-        Class::Sandboxed => with("from-sandbox", name()),
-        Class::UserBinary => plain("from-user-binary"),
-        Class::Interpreter => plain("from-interpreter"),
-        Class::Opaque => plain("from-opaque"),
-    }];
-    if let Some(parent) = subject.ancestry.first() {
-        parts.push(with("started-by", [("parent", parent.as_str().into())]));
-    }
-    if let Some(relayer) = &request.relayer {
-        parts.push(with(
-            "asked-through",
-            [("relayer", relayer.as_str().into())],
-        ));
-    }
-    parts
+/// Front ends of vaultd's own that ask on behalf of others, by the path of
+/// their executable. Saying so adds nothing.
+fn own_front_end(relayer: &str) -> bool {
+    let file = relayer.rsplit('/').next().unwrap_or(relayer);
+    file == "vault-session" || file == "vaultd"
 }
 
-/// A caution for subjects whose name proves little; `None` when there is none.
-pub fn caution(subject: &PromptSubject) -> Option<String> {
-    match subject.class {
-        Class::Package | Class::System => None,
-        Class::Sandboxed => Some(plain("caution-sandboxed")),
-        Class::UserBinary => Some(plain("caution-user-binary")),
-        Class::Interpreter => Some(plain("caution-interpreter")),
-        Class::Opaque => Some(plain("caution-opaque")),
+/// What the details box says, a row each.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Detail {
+    /// The program's path, with the script after it if there is one.
+    Program {
+        exe: String,
+        script: Option<String>,
+    },
+    /// A process nothing could be read about, by its process id.
+    Unknown(u32),
+    StartedBy(String),
+    /// Another program created the items.
+    CreatedBy(String),
+    Collection(String),
+    /// The path of the program that asked on behalf of this one.
+    RelayedBy(String),
+}
+
+/// The rows of the details box, leaving out what is the usual case: the
+/// default collection, items the asking program created itself, and a
+/// request that came through vaultd's own front end. `name` is the
+/// program as the user knows it.
+pub fn details(request: &PromptRequest, name: &str) -> Vec<Detail> {
+    let subject = &request.subject;
+    let mut rows = vec![match subject.class {
+        Class::Opaque => Detail::Unknown(subject.pid),
+        _ => Detail::Program {
+            exe: subject.exe.clone(),
+            script: script(subject).map(str::to_owned),
+        },
+    }];
+    if let Some(parent) = subject.ancestry.first() {
+        rows.push(Detail::StartedBy(parent.clone()));
     }
+    if let PromptWhat::Access(access) = &request.what {
+        if let Some(creator) = creator(access)
+            && creator != subject.name
+            && creator != name
+        {
+            rows.push(Detail::CreatedBy(creator.to_owned()));
+        }
+        if let Some(collection) = &access.collection
+            && !access.default
+        {
+            rows.push(Detail::Collection(collection.clone()));
+        }
+    }
+    if let Some(relayer) = &request.relayer
+        && !own_front_end(relayer)
+    {
+        rows.push(Detail::RelayedBy(relayer.clone()));
+    }
+    rows
+}
+
+/// The label of a row in the details box.
+pub fn detail_label(detail: &Detail) -> String {
+    plain(match detail {
+        Detail::Program { .. } | Detail::Unknown(_) => "detail-program",
+        Detail::StartedBy(_) => "detail-started-by",
+        Detail::CreatedBy(_) => "detail-created-by",
+        Detail::Collection(_) => "detail-collection",
+        Detail::RelayedBy(_) => "detail-relayed-by",
+    })
+}
+
+/// The value of a row in the details box as words, for what is not a path.
+pub fn detail_value(detail: &Detail) -> String {
+    match detail {
+        Detail::Program { exe, script } => match script {
+            Some(script) => format!("{exe} {script}"),
+            None => exe.clone(),
+        },
+        Detail::Unknown(pid) => with("program-unknown", [("pid", (*pid).into())]),
+        Detail::StartedBy(value)
+        | Detail::CreatedBy(value)
+        | Detail::Collection(value)
+        | Detail::RelayedBy(value) => value.clone(),
+    }
+}
+
+/// A caution for subjects whose name proves little; `None` when there is
+/// none. `name` is the program as the user knows it. An unlock gives the
+/// program nothing of its own, so it has none.
+pub fn caution(request: &PromptRequest, name: &str) -> Option<String> {
+    if matches!(request.what, PromptWhat::Unlock) {
+        return None;
+    }
+    let subject = &request.subject;
+    let id = match subject.class {
+        Class::Package | Class::System => return None,
+        Class::Sandboxed => "caution-sandboxed",
+        Class::UserBinary => "caution-user-binary",
+        Class::Interpreter if script(subject).is_some() => "caution-script",
+        Class::Interpreter => "caution-runner",
+        Class::Opaque => "caution-opaque",
+    };
+    Some(with(id, [("name", name.into())]))
 }
 
 /// How a lifetime is read out and described in full.
@@ -320,49 +429,78 @@ mod tests {
             locked: false,
             key_use: None,
             creator: None,
+            default: false,
         }
     }
 
     #[test]
-    fn a_request_to_sign_says_what_for() {
-        let title_for = |key_use| {
-            let mut access = access(&["work laptop"], 1, Ops::READ);
-            access.key_use = Some(key_use);
-            title(&request(PromptWhat::Access(access), Class::Package), "ssh")
-        };
-        assert_eq!(
-            title_for(KeyUse::Login { user: "git".into() }),
-            "ssh wants to log in as git with an SSH key"
+    fn one_item_is_the_heading_and_the_program_wants_it() {
+        let one = request(
+            PromptWhat::Access(access(&["GitHub token"], 1, Ops::READ)),
+            Class::Package,
         );
-        assert_eq!(
-            title_for(KeyUse::Signature {
-                namespace: "git".into()
-            }),
-            "ssh wants to sign for git with an SSH key"
+        assert_eq!(heading(&one), "GitHub token");
+        assert_eq!(asks(&one, "git"), "git wants to read it");
+        let many = request(
+            PromptWhat::Access(access(&["a", "b", "c"], 4, Ops::ALL)),
+            Class::Package,
         );
+        assert_eq!(heading(&many), "4 items");
         assert_eq!(
-            title_for(KeyUse::Other),
-            "ssh wants to sign something with an SSH key"
+            asks(&many, "Chromium"),
+            "Chromium wants to read, change and delete them"
         );
+        assert_eq!(single_label(&access(&["a", "b"], 2, Ops::READ)), None);
     }
 
     #[test]
-    fn the_title_says_who_and_how_many() {
-        let one = request(
-            PromptWhat::Access(access(&["a"], 1, Ops::READ)),
-            Class::Package,
-        );
-        assert_eq!(title(&one, "Chromium"), "Chromium wants to read a secret");
-        let many = request(
-            PromptWhat::Access(access(&["a"], 4, Ops::ALL)),
-            Class::Package,
+    fn a_request_to_sign_says_what_for() {
+        let ask = |key_use| {
+            let mut access = access(&["work laptop"], 1, Ops::READ);
+            access.key_use = Some(key_use);
+            let request = request(PromptWhat::Access(access), Class::Package);
+            (heading(&request), asks(&request, "ssh"))
+        };
+        assert_eq!(
+            ask(KeyUse::Login { user: "git".into() }),
+            (
+                "work laptop".to_owned(),
+                "ssh wants to log in as git with it".to_owned()
+            )
         );
         assert_eq!(
-            title(&many, "Chromium"),
-            "Chromium wants to read, change and delete 4 secrets"
+            ask(KeyUse::Signature {
+                namespace: "git".into()
+            })
+            .1,
+            "ssh wants to sign for git with it"
         );
+        assert_eq!(ask(KeyUse::Other).1, "ssh wants to sign something with it");
+    }
+
+    #[test]
+    fn an_unlock_says_who_needs_it_and_not_what_for() {
         let unlock = request(PromptWhat::Unlock, Class::Package);
-        assert_eq!(title(&unlock, "Chromium"), "Unlock the vault");
+        assert_eq!(heading(&unlock), "Unlock the store");
+        assert_eq!(asks(&unlock, "git"), "git needs the store to be unlocked");
+        assert_eq!(window_title(&unlock), "Unlock the store");
+        assert_eq!(locked_note(&unlock), None);
+    }
+
+    #[test]
+    fn a_locked_store_is_said_once_to_open_with_the_password() {
+        let mut what = access(&[], 2, Ops::READ);
+        what.locked = true;
+        let locked = request(PromptWhat::Access(what.clone()), Class::Package);
+        assert_eq!(heading(&locked), "2 items in the store");
+        assert_eq!(
+            locked_note(&locked).as_deref(),
+            Some("The store is locked. Your password also unlocks it.")
+        );
+        // The heading counts them; there is no row saying so again.
+        what.count = 1;
+        let locked = request(PromptWhat::Access(what), Class::Package);
+        assert_eq!(heading(&locked), "An item in the store");
     }
 
     #[test]
@@ -374,47 +512,100 @@ mod tests {
         );
         assert_eq!(
             unnamed_items(&access(&[], 5, Ops::READ)).as_deref(),
-            Some("5 secrets, names hidden from this program")
-        );
-        let mut locked = access(&[], 2, Ops::READ);
-        locked.locked = true;
-        assert_eq!(
-            unnamed_items(&locked).as_deref(),
-            Some("2 secrets, hidden while the vault is locked")
+            Some("Names hidden from this program")
         );
         // A count below the number of labels is the core's mistake, not a panic.
         assert_eq!(unnamed_items(&access(&["a", "b"], 1, Ops::READ)), None);
     }
 
     #[test]
-    fn provenance_lists_what_is_known() {
-        let mut request = request(PromptWhat::Unlock, Class::Interpreter);
-        request.subject.ancestry = vec!["bash".to_owned(), "foot".to_owned()];
-        request.relayer = Some("the bridge".to_owned());
+    fn details_leave_out_the_usual_case() {
+        let mut what = access(&["GitHub token"], 1, Ops::READ);
+        what.collection = Some("Login".to_owned());
+        what.default = true;
+        what.creator = Some("chromium".to_owned());
+        let mut request = request(PromptWhat::Access(what), Class::Package);
+        request.subject.ancestry = vec!["git".to_owned(), "fish".to_owned()];
+        request.relayer = Some("/usr/lib/vaultd/vault-session".to_owned());
+        // The program made the item, in the default collection, and asked
+        // through vaultd's own front end.
         assert_eq!(
-            provenance(&request),
+            details(&request, "Chromium"),
             [
-                "Script runner",
-                "started by bash",
-                "asked through the bridge"
+                Detail::Program {
+                    exe: "/usr/lib/chromium/chromium".to_owned(),
+                    script: None
+                },
+                Detail::StartedBy("git".to_owned()),
+            ]
+        );
+        request.relayer = Some("/usr/bin/vaultd".to_owned());
+        assert_eq!(details(&request, "Chromium").len(), 2);
+
+        // Not the default collection, though its label says Default.
+        let PromptWhat::Access(what) = &mut request.what else {
+            unreachable!()
+        };
+        what.collection = Some("Default".to_owned());
+        what.default = false;
+        what.creator = Some("firefox".to_owned());
+        request.relayer = Some("/usr/bin/kwalletd-shim".to_owned());
+        let rows = details(&request, "Chromium");
+        assert_eq!(
+            rows[2..],
+            [
+                Detail::CreatedBy("firefox".to_owned()),
+                Detail::Collection("Default".to_owned()),
+                Detail::RelayedBy("/usr/bin/kwalletd-shim".to_owned()),
+            ]
+        );
+        let labels: Vec<String> = rows.iter().map(detail_label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Program",
+                "Started by",
+                "Created by",
+                "Collection",
+                "Relayed by"
             ]
         );
     }
 
     #[test]
-    fn only_weakly_named_subjects_carry_a_caution() {
+    fn an_unidentified_process_is_given_by_its_pid() {
+        let request = request(PromptWhat::Unlock, Class::Opaque);
+        let rows = details(&request, "x");
+        assert_eq!(rows, [Detail::Unknown(7)]);
+        assert_eq!(detail_value(&rows[0]), "unknown, process 7");
+    }
+
+    #[test]
+    fn cautions_name_the_program_and_never_a_category() {
+        let one = || PromptWhat::Access(access(&["a"], 1, Ops::READ));
         for class in [Class::Package, Class::System] {
-            assert!(caution(&request(PromptWhat::Unlock, class).subject).is_none());
+            assert!(caution(&request(one(), class), "x").is_none());
         }
-        // A sandbox's name is the sandbox's own word for itself.
-        for class in [
-            Class::Sandboxed,
-            Class::UserBinary,
-            Class::Interpreter,
-            Class::Opaque,
-        ] {
-            assert!(caution(&request(PromptWhat::Unlock, class).subject).is_some());
+        // An unlock gives the program nothing to be cautious about.
+        assert!(caution(&request(PromptWhat::Unlock, Class::Opaque), "x").is_none());
+        let mut asked = request(one(), Class::Interpreter);
+        assert_eq!(
+            caution(&asked, "secret-tool").as_deref(),
+            Some(
+                "Any program can run secret-tool, so this does not show who is really \
+                 asking. Access ends when this process exits."
+            )
+        );
+        asked.subject.script = Some("/home/user/ss.py".to_owned());
+        assert_eq!(
+            caution(&asked, "python3").as_deref(),
+            Some("Any script python3 runs gets this access. Access ends when this process exits.")
+        );
+        for class in [Class::Sandboxed, Class::UserBinary] {
+            let said = caution(&request(one(), class), "sync").unwrap();
+            assert!(said.contains("sync"), "{said}");
         }
+        assert!(caution(&request(one(), Class::Opaque), "x").is_some());
     }
 
     #[test]
@@ -430,10 +621,10 @@ mod tests {
             unlock(),
             checking(),
             wrong_password(),
-            how_long(),
-            unlock_reason("x"),
             throttled(1),
+            throttled(2),
             throttled(30),
+            closes_in(1),
             closes_in(9),
         ];
         for lifetime in [
@@ -455,13 +646,21 @@ mod tests {
             let mut request = request(PromptWhat::Unlock, class);
             request.subject.ancestry = vec!["bash".to_owned()];
             request.relayer = Some("relay".to_owned());
-            texts.extend(provenance(&request));
+            texts.extend(
+                details(&request, "x")
+                    .iter()
+                    .flat_map(|row| [detail_label(row), detail_value(row)]),
+            );
             texts.extend([
                 fallback_name(&request.subject),
                 window_title(&request),
-                title(&request, "x"),
+                heading(&request),
+                asks(&request, "x"),
             ]);
-            texts.extend(caution(&request.subject));
+            request.what = PromptWhat::Access(access(&["a"], 1, Ops::READ));
+            texts.extend(caution(&request, "x"));
+            request.subject.script = Some("a.py".to_owned());
+            texts.extend(caution(&request, "x"));
         }
         for bits in 0..8u8 {
             let ops = Ops {
@@ -471,11 +670,20 @@ mod tests {
             };
             for count in [1, 5] {
                 let mut what = access(&[], count, ops);
+                what.collection = Some("Login".to_owned());
+                what.creator = Some("git".to_owned());
                 let ask = request(PromptWhat::Access(what.clone()), Class::Package);
-                texts.extend([title(&ask, "x"), window_title(&ask)]);
+                texts.extend([heading(&ask), asks(&ask, "x"), window_title(&ask)]);
+                texts.extend(
+                    details(&ask, "x")
+                        .iter()
+                        .flat_map(|row| [detail_label(row), detail_value(row)]),
+                );
                 texts.extend(unnamed_items(&what));
                 what.locked = true;
-                texts.extend(unnamed_items(&what));
+                let ask = request(PromptWhat::Access(what.clone()), Class::Package);
+                texts.extend([heading(&ask)]);
+                texts.extend(locked_note(&ask));
                 what.labels = vec!["a".to_owned()];
                 what.count += 1;
                 texts.extend(unnamed_items(&what));
@@ -486,6 +694,14 @@ mod tests {
             throttled(30),
             "Too many wrong passwords. Try again in 30 seconds."
         );
+        assert_eq!(closes_in(1), "This request closes in 1 second");
+        assert_eq!(closes_in(25), "This request closes in 25 seconds");
+        // The prompt calls it the store, as vaultctl does.
+        for text in &texts {
+            assert!(!text.to_lowercase().contains("vault "), "{text}");
+            assert!(!text.contains("secret "), "{text}");
+            assert!(!text.contains('\u{00b7}'), "{text}");
+        }
     }
 
     #[test]

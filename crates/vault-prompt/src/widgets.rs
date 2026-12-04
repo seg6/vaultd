@@ -100,10 +100,39 @@ pub fn button(
     response
 }
 
+/// Room around a lifetime's label in its segment, on each side.
+const SEGMENT_PADDING: f32 = 10.0;
+/// The size of the lifetimes' labels.
+const SEGMENT_TEXT: f32 = SMALL + 0.5;
+
+/// How wide each lifetime's label is, in the weight of the selected one, so
+/// a label that fits keeps fitting when it is picked.
+fn segment_widths(ui: &Ui, look: &Look, options: &[Lifetime]) -> Vec<f32> {
+    options
+        .iter()
+        .map(|option| {
+            let label = look
+                .strong
+                .text(text::lifetime_short(*option), SEGMENT_TEXT);
+            line(ui, label, f32::INFINITY).size().x
+        })
+        .collect()
+}
+
+/// The narrowest the choice of lifetimes can be with every label on one
+/// line and room around it.
+pub fn lifetimes_width(ui: &Ui, look: &Look, options: &[Lifetime]) -> f32 {
+    let widest = segment_widths(ui, look, options)
+        .into_iter()
+        .fold(0.0, f32::max);
+    (widest + 2.0 * SEGMENT_PADDING) * options.len() as f32 + 6.0
+}
+
 /// One choice out of a few, shown side by side.
 ///
-/// Each segment is as wide as its label plus an equal share of the spare
-/// room, so the gaps between labels are even whatever their lengths.
+/// The segments are all as wide, so none looks more important than
+/// another: an equal share of the room, which [`lifetimes_width`] makes
+/// sure the widest label fits in.
 pub fn lifetimes(
     ui: &mut Ui,
     look: &Look,
@@ -111,7 +140,7 @@ pub fn lifetimes(
     options: &[Lifetime],
     enabled: bool,
 ) {
-    const SIZE: f32 = SMALL + 0.5;
+    const SIZE: f32 = SEGMENT_TEXT;
     let palette = look.palette;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
     ui.painter().rect(
@@ -123,16 +152,7 @@ pub fn lifetimes(
     );
     let inner = rect.shrink(3.0);
 
-    // Measured in the heavier weight, so a segment keeps its width when it
-    // becomes the selected one.
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|option| {
-            let label = look.strong.text(text::lifetime_short(*option), SIZE);
-            line(ui, label, f32::INFINITY).size().x
-        })
-        .collect();
-    let spare = (inner.width() - widths.iter().sum::<f32>()).max(0.0) / options.len() as f32;
+    let each = inner.width() / options.len() as f32;
 
     let sense = if enabled {
         Sense::click()
@@ -142,10 +162,7 @@ pub fn lifetimes(
     let mut left = inner.left();
     let mut previous_selected = false;
     for (index, option) in options.iter().enumerate() {
-        let segment = Rect::from_min_size(
-            pos2(left, inner.top()),
-            vec2(widths[index] + spare, inner.height()),
-        );
+        let segment = Rect::from_min_size(pos2(left, inner.top()), vec2(each, inner.height()));
         left = segment.right();
         let id = ui.scope_id().with(("lifetime", index));
         let response = ui.interact(segment, id, sense);
@@ -328,7 +345,6 @@ pub struct Row<'a> {
     pub label: &'a str,
     /// A row that stands for items without a name here.
     pub quiet: bool,
-    pub aside: Option<&'a str>,
 }
 
 /// The list of what is asked for.
@@ -360,17 +376,7 @@ pub fn rows(ui: &mut Ui, look: &Look, rows: &[Row<'_>]) {
                 Stroke::new(1.0, palette.border),
             );
         }
-        let mut right = area.right() - 14.0;
-        if let Some(aside) = row.aside {
-            let galley = line(ui, RichText::new(aside).size(SMALL), area.width() * 0.35);
-            right -= galley.size().x;
-            ui.painter().galley(
-                pos2(right, area.center().y - galley.size().y / 2.0),
-                galley,
-                palette.faint,
-            );
-            right -= 12.0;
-        }
+        let right = area.right() - 14.0;
         let mut left = area.left() + 14.0;
         if !row.quiet {
             key(ui.painter(), pos2(left, area.center().y), palette.muted);

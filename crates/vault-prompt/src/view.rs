@@ -6,14 +6,14 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Key, Label, Margin, RichText, TextStyle, TextWrapMode, Ui, WidgetText, vec2,
+    self, Key, Label, Margin, RichText, TextStyle, TextWrapMode, Ui, Vec2, WidgetText, vec2,
 };
 use vaultd_proto::Lifetime;
 use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptWhat};
 
 use crate::field::PasswordField;
 use crate::text;
-use crate::theme::{BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
+use crate::theme::{self, BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
 use crate::widgets::{self, Face, Look, Row};
 
 /// How round the corners of the window are, where they can be.
@@ -51,6 +51,9 @@ pub struct View {
     /// a frame from anybody: the prompt draws its own edge and is moved by
     /// its background.
     round: bool,
+    /// How wide the prompt is: [`WIDTH`], or wider where the choice of
+    /// lifetimes needs it.
+    width: f32,
 }
 
 impl View {
@@ -60,6 +63,7 @@ impl View {
         name: String,
         face: Face,
         round: bool,
+        width: f32,
     ) -> View {
         View {
             field: PasswordField::new(),
@@ -72,20 +76,41 @@ impl View {
             name,
             face,
             round,
+            width,
             request,
         }
     }
 
-    /// The request in one breath, for a screen reader: what the headline,
-    /// the program's path, the items and the caution say on screen.
+    /// The request in one breath, for a screen reader: what the heading,
+    /// the line under it, the program's path, the items and the caution
+    /// say on screen.
     fn spoken(&self) -> String {
-        let mut parts = vec![text::title(&self.request, &self.name)];
-        parts.push(self.request.subject.exe.clone());
-        if let PromptWhat::Access(access) = &self.request.what {
+        let request = &self.request;
+        let mut parts = vec![text::heading(request), text::asks(request, &self.name)];
+        if let PromptWhat::Access(access) = &request.what
+            && text::single_label(access).is_none()
+            && !access.locked
+        {
             parts.extend(access.labels.iter().cloned());
             parts.extend(text::unnamed_items(access));
         }
-        parts.extend(text::caution(&self.request.subject));
+        for row in text::details(request, &self.name) {
+            let value = match &row {
+                text::Detail::Program { exe, script } => {
+                    let mut path = home_as_tilde(exe);
+                    if let Some(script) = script {
+                        path.push(' ');
+                        path.push_str(&home_as_tilde(script));
+                    }
+                    path
+                }
+                text::Detail::RelayedBy(path) => home_as_tilde(path),
+                row => text::detail_value(row),
+            };
+            parts.push(format!("{}: {value}", text::detail_label(&row)));
+        }
+        parts.extend(text::locked_note(request));
+        parts.extend(text::caution(request, &self.name));
         parts.join(". ")
     }
 
@@ -145,7 +170,7 @@ impl View {
                 bottom: MARGIN as i8 - 2,
             })
             .show(ui, |ui| {
-                ui.set_width(WIDTH - 2.0 * MARGIN);
+                ui.set_width(self.width - 2.0 * MARGIN);
                 action = self.body(ui, &look);
             });
         if ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -156,42 +181,109 @@ impl View {
 
     fn header(&self, ui: &mut Ui, look: &Look) {
         let palette = look.palette;
+        let request = &self.request;
         ui.vertical_centered(|ui| {
             widgets::face(ui, look, &self.face, &self.name);
             ui.add_space(16.0);
-            let title = text::title(&self.request, &self.name);
+            let heading = text::heading(request);
             let strong = |line: String| look.strong.text(line, TITLE).color(palette.text);
-            for line in balanced(ui, &title, strong) {
+            for line in balanced(ui, &heading, strong) {
                 ui.add(Label::new(strong(line)).wrap());
             }
-            if matches!(self.request.what, PromptWhat::Unlock) {
-                ui.add_space(8.0);
-                let reason = text::unlock_reason(&self.name);
-                ui.add(Label::new(RichText::new(reason).size(BODY).color(palette.muted)).wrap());
-            }
-            ui.add_space(8.0);
-            let exe = shorten_path(ui, &self.request.subject.exe);
-            ui.add(
-                Label::new(
-                    RichText::new(exe)
-                        .text_style(TextStyle::Monospace)
-                        .color(palette.muted),
-                )
-                .truncate(),
-            );
-            ui.add_space(4.0);
-            for line in whole_facts(ui, &text::provenance(&self.request)) {
-                ui.add(Label::new(RichText::new(line).size(SMALL).color(palette.faint)).wrap());
+            ui.add_space(5.0);
+            let asks = text::asks(request, &self.name);
+            let muted = |line: String| RichText::new(line).size(BODY).color(palette.muted);
+            for line in balanced(ui, &asks, muted) {
+                ui.add(Label::new(muted(line)).wrap());
             }
         });
+    }
+
+    /// The box of labelled rows that says which program asks, and what
+    /// else is unusual about the request.
+    fn details(&self, ui: &mut Ui, look: &Look) {
+        let palette = look.palette;
+        let rows = text::details(&self.request, &self.name);
+        egui::Frame::new()
+            .fill(palette.card)
+            .stroke(egui::Stroke::new(1.0, palette.border))
+            .corner_radius(theme::RADIUS)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let labels: Vec<String> = rows.iter().map(text::detail_label).collect();
+                let column = labels
+                    .iter()
+                    .map(|label| width_of(ui, RichText::new(label).size(SMALL)))
+                    .fold(0.0, f32::max)
+                    + 14.0;
+                for (row, label) in rows.iter().zip(labels) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(column, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(column);
+                                ui.add(Label::new(
+                                    RichText::new(label).size(SMALL).color(palette.faint),
+                                ));
+                            },
+                        );
+                        ui.vertical(|ui| match row {
+                            text::Detail::Program { exe, script } => {
+                                let exe = home_as_tilde(exe);
+                                let script = script.as_deref().map(home_as_tilde);
+                                for line in path_lines(ui, &exe, script.as_deref()) {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(line)
+                                                .font(path_font())
+                                                .color(palette.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                            text::Detail::RelayedBy(path) => {
+                                for line in path_lines(ui, &home_as_tilde(path), None) {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(line)
+                                                .font(path_font())
+                                                .color(palette.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                            row => {
+                                let color = match row {
+                                    text::Detail::CreatedBy(_) => palette.caution,
+                                    _ => palette.text,
+                                };
+                                let value = text::detail_value(row);
+                                ui.add(
+                                    Label::new(RichText::new(value).size(SMALL).color(color))
+                                        .wrap(),
+                                );
+                            }
+                        });
+                    });
+                }
+            });
     }
 
     fn body(&mut self, ui: &mut Ui, look: &Look) -> Action {
         let palette = look.palette;
         self.header(ui, look);
 
-        if let PromptWhat::Access(access) = &self.request.what {
-            ui.add_space(20.0);
+        if let PromptWhat::Access(access) = &self.request.what
+            && text::single_label(access).is_none()
+            && !access.locked
+        {
+            ui.add_space(18.0);
             let rest = text::unnamed_items(access);
             let mut rows: Vec<Row<'_>> = access
                 .labels
@@ -199,33 +291,39 @@ impl View {
                 .map(|label| Row {
                     label,
                     quiet: false,
-                    aside: access.collection.as_deref(),
                 })
                 .collect();
             if let Some(rest) = &rest {
                 rows.push(Row {
                     label: rest,
                     quiet: true,
-                    aside: None,
                 });
             }
             widgets::rows(ui, look, &rows);
         }
 
-        if let Some(caution) = text::caution(&self.request.subject) {
-            ui.add_space(10.0);
+        ui.add_space(16.0);
+        self.details(ui, look);
+
+        if let Some(note) = text::locked_note(&self.request) {
+            ui.add_space(14.0);
+            ui.vertical_centered(|ui| {
+                ui.add(Label::new(RichText::new(note).size(BODY).color(palette.text)).wrap());
+            });
+        }
+
+        if let Some(caution) = text::caution(&self.request, &self.name) {
+            ui.add_space(16.0);
             widgets::caution(ui, look, &caution);
         }
 
         let editing = matches!(self.state, State::Editing);
         if self.request.lifetimes.len() > 1 {
-            ui.add_space(16.0);
-            ui.label(
-                RichText::new(text::how_long())
-                    .size(SMALL)
-                    .color(palette.muted),
-            );
-            ui.add_space(6.0);
+            ui.add_space(if text::caution(&self.request, &self.name).is_some() {
+                10.0
+            } else {
+                18.0
+            });
             widgets::lifetimes(
                 ui,
                 look,
@@ -238,7 +336,7 @@ impl View {
         ui.add_space(if self.request.lifetimes.len() > 1 {
             10.0
         } else {
-            18.0
+            16.0
         });
         let field = self.field.show(ui, look, editing, &text::password());
         // The window opens with the field focused, and the field is all a
@@ -303,32 +401,53 @@ impl View {
     }
 }
 
-/// Lays the prompt out without a window and returns the height it needs.
+/// Lays the prompt out without a window and returns the size it needs.
 ///
 /// The window is created at exactly this size and never resized: a Wayland
 /// client that changes its own size right after appearing races with the
 /// compositor placing it, and a fixed size is also what makes tiling
 /// compositors float the window.
-pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> f32 {
+///
+/// The width is [`WIDTH`] unless the choice of lifetimes needs more to keep
+/// each of its labels on one line.
+pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> Vec2 {
     let ctx = egui::Context::default();
     fonts.install(&ctx);
-    let face = Face::Letter('a');
-    let mut view = View::new(request.clone(), fonts.strong, name.to_owned(), face, false);
-    let input = || egui::RawInput {
+    let input = |width: f32| egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
-            vec2(WIDTH, 4096.0),
+            vec2(width, 4096.0),
         )),
         ..Default::default()
     };
+    let mut width = WIDTH;
     let mut height = 0.0;
-    // Wrapped, centred text settles on the second pass.
-    for _ in 0..2 {
-        let mut output = ctx.run_ui(input(), |ui| height = view.show(ui).1);
+    // The first pass loads the fonts the widths are measured in. Wrapped,
+    // centred text settles on the second pass after the width is known.
+    for pass in 0..3 {
+        let mut view = View::new(
+            request.clone(),
+            fonts.strong,
+            name.to_owned(),
+            Face::Letter('a'),
+            false,
+            width,
+        );
+        let mut output = ctx.run_ui(input(width), |ui| {
+            if pass == 0 && request.lifetimes.len() > 1 {
+                let look = Look {
+                    palette: Palette::of(ui),
+                    strong: fonts.strong,
+                };
+                let needed = widgets::lifetimes_width(ui, &look, &request.lifetimes);
+                width = width.max((needed + 2.0 * MARGIN).ceil());
+            }
+            height = view.show(ui).1;
+        });
         // Nothing is drawn from this context, so its textures go unused.
         output.textures_delta.clear();
     }
-    height.ceil() + 1.0
+    vec2(width, height.ceil() + 1.0)
 }
 
 /// How wide a text is when it is all on one line.
@@ -342,26 +461,6 @@ fn width_of(ui: &Ui, text: RichText) -> f32 {
         )
         .size()
         .x
-}
-
-/// Puts facts on as few lines as they fit on whole, with a dot between two
-/// on the same line. Left to wrap as one text, a line that is a little too
-/// long ends up with the last word of a fact on a line by itself.
-fn whole_facts(ui: &Ui, facts: &[String]) -> Vec<String> {
-    const BETWEEN: &str = " \u{00b7} ";
-    let room = ui.available_width();
-    let fits = |text: String| width_of(ui, RichText::new(text).size(SMALL)) <= room;
-    let mut lines: Vec<String> = Vec::new();
-    for fact in facts {
-        match lines.last_mut() {
-            Some(line) if fits(format!("{line}{BETWEEN}{fact}")) => {
-                line.push_str(BETWEEN);
-                line.push_str(fact);
-            }
-            _ => lines.push(fact.clone()),
-        }
-    }
-    lines
 }
 
 /// Breaks a text that needs two lines where the two come out most alike in
@@ -391,24 +490,57 @@ fn balanced(ui: &Ui, text: &str, styled: impl Fn(String) -> RichText) -> Vec<Str
         )
 }
 
+/// A path under the user's home directory, written from `~`.
+fn home_as_tilde(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// The program's path with the script after it on one line where both fit
+/// whole, else each on a line of its own, shortened to fit.
+fn path_lines(ui: &Ui, exe: &str, script: Option<&str>) -> Vec<String> {
+    let Some(script) = script else {
+        return vec![shorten_path(ui, exe)];
+    };
+    let both = format!("{exe} {script}");
+    if fits_monospace(ui, &both) {
+        return vec![both];
+    }
+    vec![shorten_path(ui, exe), shorten_path(ui, script)]
+}
+
+/// Paths are set in monospace, the size of the text beside them.
+fn path_font() -> egui::FontId {
+    egui::FontId::monospace(SMALL)
+}
+
+fn fits_monospace(ui: &Ui, text: &str) -> bool {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), path_font(), egui::Color32::PLACEHOLDER);
+    galley.size().x <= ui.available_width()
+}
+
 /// Fits a path on one line by leaving out directories in the middle. Where a
 /// program lives and what it is called both say more than the way between.
 fn shorten_path(ui: &Ui, path: &str) -> String {
-    let font = TextStyle::Monospace.resolve(ui.style());
-    let room = ui.available_width();
-    let fits = |text: &str| {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER);
-        galley.size().x <= room
-    };
+    let fits = |text: &str| fits_monospace(ui, text);
     if fits(path) {
         return path.to_owned();
     }
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    // What the path starts from: the root, `~` or a directory of its own.
+    let (root, rest) = match path.strip_prefix('/') {
+        Some(rest) => ("", rest),
+        None => path.split_once('/').unwrap_or(("", path)),
+    };
+    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
     for head in (0..=2usize).rev() {
         for tail in (1..parts.len().saturating_sub(head)).rev() {
-            let mut short = String::new();
+            let mut short = root.to_owned();
             for part in &parts[..head] {
                 short.push('/');
                 short.push_str(part);
