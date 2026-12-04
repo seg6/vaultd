@@ -1,0 +1,11 @@
+[Unit]
+Description=vaultd secret store socket
+Documentation=https://github.com/seg6/vaultd
+
+[Socket]
+ListenStream=%t/vaultd/core.sock
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=vaultd secret store
+Documentation=https://github.com/seg6/vaultd
+Requires=vaultd.socket
+
+[Service]
+ExecStart=/usr/bin/vaultd --require-secure-exec
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+
+# No sandboxing directives on purpose. In a user manager most of them
+# (ProtectSystem=, PrivateTmp=, MemoryDenyWriteExecute=, ...) imply
+# NoNewPrivileges=, and with that set the kernel ignores the file capability
+# on the binary. The core would then start as an ordinary dumpable process and
+# --require-secure-exec would refuse to run.
