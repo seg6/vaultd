@@ -345,22 +345,38 @@ impl Vault {
         let (code, recovery_slot) = Self::recovery_slot(&store_id, &master)?;
 
         let service = self.write_service_key()?;
-        self.db.transaction(|db| {
-            db.meta_set("format", &[db::FORMAT_VERSION])?;
-            db.meta_set("store_id", &store_id)?;
-            db.keyslot_insert(&password_slot)?;
-            db.keyslot_insert(&recovery_slot)
-        })?;
-
         self.store_id = Some(store_id);
         self.service = Some(ServiceKeys {
             index: crypto::derive(&service, "index", &[]),
             audit: crypto::derive(&service, "audit", &[]),
         });
-        self.install_master(master)?;
+        // One change to the file: a store that exists has its keyslots and
+        // its default collection, and the recovery code was handed out.
+        let created = self.atomic(|vault| {
+            vault.db.meta_set("format", &[db::FORMAT_VERSION])?;
+            vault.db.meta_set("store_id", &store_id)?;
+            vault.db.keyslot_insert(&password_slot)?;
+            vault.db.keyslot_insert(&recovery_slot)?;
+            vault.install_master(master)?;
+            vault.create_collection("Default", MetadataMode::Private, Some("default"))
+        });
+        match created {
+            Ok(default) => Ok((code, default.id)),
+            Err(err) => {
+                self.store_id = None;
+                self.service = None;
+                self.open = None;
+                Err(err)
+            }
+        }
+    }
 
-        let default = self.create_collection("Default", MetadataMode::Private, Some("default"))?;
-        Ok((code, default.id))
+    /// Runs `work` as one change to the file: all of it or none of it.
+    fn atomic<T>(&mut self, work: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {
+        self.db.begin()?;
+        let result = work(self);
+        self.db.end(result.is_ok())?;
+        result
     }
 
     pub fn unlock_material(&self) -> Result<UnlockMaterial> {
@@ -476,8 +492,27 @@ impl Vault {
         metadata: MetadataMode,
         alias: Option<&str>,
     ) -> Result<CollectionInfo> {
+        let ts = now();
+        self.create_collection_as(Id::random(), label, metadata, (ts, ts), alias)
+    }
+
+    /// Creates a collection under a given id and with given times, as a
+    /// restore does. `times` is when it was created and last modified.
+    fn create_collection_as(
+        &mut self,
+        id: Id,
+        label: &str,
+        metadata: MetadataMode,
+        times: (i64, i64),
+        alias: Option<&str>,
+    ) -> Result<CollectionInfo> {
         let store_id = *self.store_id()?;
-        let id = Id::random();
+        if label.len() > 1024 {
+            return Err(Error::invalid("label too long"));
+        }
+        if self.db.collection(&id)?.is_some() {
+            return Err(Error::Exists("collection"));
+        }
         let key = Key::random();
         let slot_id = Id::random();
         let ts = now();
@@ -506,21 +541,25 @@ impl Vault {
         let meta = CollectionMeta {
             label: label.to_owned(),
             aliases: Vec::new(),
-            created: ts,
-            modified: ts,
+            created: times.0,
+            modified: times.1,
         };
 
-        self.write_collection(&mut row, &meta)?;
-        self.db.keyslot_insert(&slot)?;
+        // A collection without its key could never be opened, so the two
+        // rows and the alias are written together.
+        self.atomic(|vault| {
+            vault.write_collection(&mut row, &meta)?;
+            vault.db.keyslot_insert(&slot)?;
+            match alias {
+                Some(alias) => vault.set_alias(alias, Some(id)),
+                None => Ok(()),
+            }
+        })?;
         self.open
             .as_mut()
             .expect("checked by keys()")
             .collections
             .insert(id, key);
-
-        if let Some(alias) = alias {
-            self.set_alias(alias, Some(id))?;
-        }
         self.collection_info(&id)
     }
 
@@ -534,22 +573,27 @@ impl Vault {
         {
             return Err(Error::NotFound("collection"));
         }
-        for mut row in self.db.collections()? {
-            let mut meta = self.collection_meta(&row)?;
-            let had = meta.aliases.iter().any(|a| a == name);
-            let wants = target == Some(row.id);
-            if had == wants {
-                continue;
+        // Moving an alias rewrites the collection that had it and the one
+        // that gets it. Between the two there would be an alias on both or
+        // on neither.
+        self.atomic(|vault| {
+            for mut row in vault.db.collections()? {
+                let mut meta = vault.collection_meta(&row)?;
+                let had = meta.aliases.iter().any(|a| a == name);
+                let wants = target == Some(row.id);
+                if had == wants {
+                    continue;
+                }
+                if wants {
+                    meta.aliases.push(name.to_owned());
+                } else {
+                    meta.aliases.retain(|a| a != name);
+                }
+                meta.modified = now();
+                vault.write_collection(&mut row, &meta)?;
             }
-            if wants {
-                meta.aliases.push(name.to_owned());
-            } else {
-                meta.aliases.retain(|a| a != name);
-            }
-            meta.modified = now();
-            self.write_collection(&mut row, &meta)?;
-        }
-        self.rebuild_alias_cache()
+            vault.rebuild_alias_cache()
+        })
     }
 
     pub fn resolve(&self, collection: &CollectionRef) -> Result<Id> {
@@ -708,12 +752,14 @@ impl Vault {
     }
 
     fn rebuild_index(&self) -> Result<()> {
-        for (id, _) in self.db.all_items(None)? {
-            let row = self.db.item(&id)?.ok_or(Error::NotFound("item"))?;
-            let meta = self.open_meta(&row)?;
-            self.db.tags_replace(&id, &self.tags(&meta.attrs)?)?;
-        }
-        Ok(())
+        self.db.transaction(|db| {
+            for (id, _) in db.all_items(None)? {
+                let row = db.item(&id)?.ok_or(Error::NotFound("item"))?;
+                let meta = self.open_meta(&row)?;
+                db.tags_replace(&id, &self.tags(&meta.attrs)?)?;
+            }
+            Ok(())
+        })
     }
 
     fn check_item_input(label: &str, attrs: &Attrs, content_type: &str) -> Result<()> {
@@ -734,7 +780,6 @@ impl Vault {
         secret: &Secret,
         content_type: &str,
     ) -> Result<Id> {
-        Self::check_item_input(label, attrs, content_type)?;
         let id = Id::random();
         let ts = now();
         let meta = ItemMeta {
@@ -744,6 +789,23 @@ impl Vault {
             created: ts,
             modified: ts,
         };
+        self.create_item_as(collection, id, &meta, secret)?;
+        Ok(id)
+    }
+
+    /// Stores an item under a given id and with given times, as a restore
+    /// does.
+    fn create_item_as(
+        &mut self,
+        collection: &Id,
+        id: Id,
+        meta: &ItemMeta,
+        secret: &Secret,
+    ) -> Result<()> {
+        Self::check_item_input(&meta.label, &meta.attrs, &meta.content_type)?;
+        if self.db.item(&id)?.is_some() {
+            return Err(Error::Exists("item"));
+        }
         let mut row = ItemRow {
             id,
             collection: *collection,
@@ -751,14 +813,13 @@ impl Vault {
             meta_ct: Vec::new(),
             secret_ct: self.seal_secret(&id, collection, secret.expose())?,
         };
-        row.meta_ct = self.seal_meta(&row, &meta)?;
-        let tags = self.tags(attrs)?;
+        row.meta_ct = self.seal_meta(&row, meta)?;
+        let tags = self.tags(&meta.attrs)?;
 
         self.db.transaction(|db| {
             db.item_put(&row)?;
             db.tags_replace(&id, &tags)
-        })?;
-        Ok(id)
+        })
     }
 
     /// Items carrying every attribute in `attrs`, as (item, collection).
@@ -809,19 +870,27 @@ impl Vault {
         self.open_meta(&row)
     }
 
-    pub fn read_secret(&self, id: &Id) -> Result<(Secret, String)> {
-        let row = self.db.item(id)?.ok_or(Error::NotFound("item"))?;
-        let meta = self.open_meta(&row)?;
-        let key = crypto::derive(self.collection_key(&row.collection)?, "item", id.as_bytes());
+    fn open_secret(&self, row: &ItemRow) -> Result<Secret> {
+        let key = crypto::derive(
+            self.collection_key(&row.collection)?,
+            "item",
+            row.id.as_bytes(),
+        );
         let aad = crypto::row_aad(
             self.store_id()?,
             "items.secret",
-            &Self::item_row_id(id, &row.collection),
+            &Self::item_row_id(&row.id, &row.collection),
             0,
         );
         let mut plain =
             crypto::open(&key, &aad, &row.secret_ct).map_err(|_| Error::Corrupt("secret"))?;
-        Ok((Secret::new(std::mem::take(&mut *plain)), meta.content_type))
+        Ok(Secret::new(std::mem::take(&mut *plain)))
+    }
+
+    pub fn read_secret(&self, id: &Id) -> Result<(Secret, String)> {
+        let row = self.db.item(id)?.ok_or(Error::NotFound("item"))?;
+        let meta = self.open_meta(&row)?;
+        Ok((self.open_secret(&row)?, meta.content_type))
     }
 
     pub fn update_item(

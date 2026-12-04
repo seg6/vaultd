@@ -1066,7 +1066,7 @@ impl Inner {
         let offered = pending.lifetimes.last().copied().unwrap_or(Lifetime::Once);
         let shortest = pending.lifetimes.first().copied().unwrap_or(Lifetime::Once);
         let chosen = lifetime.unwrap_or(shortest).min(offered);
-        let granting = (|| {
+        let granting = state.atomically(|state| {
             let who = Who {
                 subject: &current,
                 channel: pending.channel,
@@ -1093,7 +1093,7 @@ impl Inner {
                 granted.push(item);
             }
             Ok::<_, Error>((granted, shortest, plan.refused.len()))
-        })();
+        });
         match granting {
             Ok((granted, shortest, refused)) => {
                 let outcome = if !granted.is_empty() {

@@ -1,6 +1,7 @@
 //! The SQLite file. This layer stores and fetches rows; it never sees a key
 //! or a plaintext.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use vaultd_proto::Id;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -133,6 +134,14 @@ pub struct AuditRow {
 
 pub struct Db {
     conn: Connection,
+    /// How many transactions are open inside one another. Only the
+    /// outermost one is SQLite's.
+    depth: Cell<u32>,
+    /// Set when an inner transaction failed: the outermost one then rolls
+    /// back whatever its own work came to.
+    failed: Cell<bool>,
+    /// `total_changes` when the outermost transaction began.
+    changes: Cell<u64>,
 }
 
 fn id_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Id> {
@@ -165,22 +174,68 @@ impl Db {
         // Overwrite deleted rows instead of leaving them in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Db { conn })
+        Ok(Db {
+            conn,
+            depth: Cell::new(0),
+            failed: Cell::new(false),
+            changes: Cell::new(0),
+        })
     }
 
-    /// Runs `work` in one transaction, rolling back if it fails.
-    pub fn transaction<T>(&mut self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        match work(self) {
-            Ok(value) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(value)
-            }
-            Err(err) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(err)
+    /// Starts a transaction, or joins the one that is open. Every `begin`
+    /// is followed by one [`Db::end`].
+    pub fn begin(&self) -> Result<()> {
+        if self.depth.get() == 0 {
+            self.conn.execute_batch("BEGIN IMMEDIATE")?;
+            self.failed.set(false);
+            self.changes.set(self.conn.total_changes());
+        }
+        self.depth.set(self.depth.get() + 1);
+        Ok(())
+    }
+
+    /// Ends what the matching [`Db::begin`] started. The outermost end
+    /// commits if every part of the work succeeded and rolls everything
+    /// back otherwise.
+    ///
+    /// Returns true when rows that had already been changed were put back:
+    /// whoever keeps a picture of the store in memory has to refresh it.
+    pub fn end(&self, ok: bool) -> Result<bool> {
+        let depth = self.depth.get().saturating_sub(1);
+        self.depth.set(depth);
+        if !ok {
+            self.failed.set(true);
+        }
+        if depth > 0 {
+            return Ok(false);
+        }
+        let touched = self.conn.total_changes() != self.changes.get();
+        if !self.failed.get() {
+            match self.conn.execute_batch("COMMIT") {
+                Ok(()) => return Ok(false),
+                Err(err) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(err.into());
+                }
             }
         }
+        let _ = self.conn.execute_batch("ROLLBACK");
+        if ok {
+            // The caller believes it worked, and it did not.
+            return Err(Error::Internal(
+                "part of a change failed; all of it was undone".into(),
+            ));
+        }
+        Ok(touched)
+    }
+
+    /// Runs `work` in one transaction, rolling back if it fails. Inside
+    /// another transaction it becomes part of that one.
+    pub fn transaction<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        self.begin()?;
+        let result = work(self);
+        self.end(result.is_ok())?;
+        result
     }
 
     // --- meta ---
@@ -346,14 +401,16 @@ impl Db {
     }
 
     pub fn aliases_replace(&self, aliases: &[(String, Id)]) -> Result<()> {
-        self.conn.execute("DELETE FROM aliases", [])?;
-        let mut stmt = self
-            .conn
-            .prepare("INSERT OR REPLACE INTO aliases (name, collection_id) VALUES (?1, ?2)")?;
-        for (name, id) in aliases {
-            stmt.execute(params![name, id.as_bytes()])?;
-        }
-        Ok(())
+        self.transaction(|db| {
+            db.conn.execute("DELETE FROM aliases", [])?;
+            let mut stmt = db
+                .conn
+                .prepare("INSERT OR REPLACE INTO aliases (name, collection_id) VALUES (?1, ?2)")?;
+            for (name, id) in aliases {
+                stmt.execute(params![name, id.as_bytes()])?;
+            }
+            Ok(())
+        })
     }
 
     // --- items ---
@@ -439,17 +496,19 @@ impl Db {
     // --- attribute tags ---
 
     pub fn tags_replace(&self, item: &Id, tags: &[[u8; 16]]) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM attr_tags WHERE item_id = ?1",
-            [item.as_bytes()],
-        )?;
-        let mut stmt = self
-            .conn
-            .prepare("INSERT OR IGNORE INTO attr_tags (tag, item_id) VALUES (?1, ?2)")?;
-        for tag in tags {
-            stmt.execute(params![&tag[..], item.as_bytes()])?;
-        }
-        Ok(())
+        self.transaction(|db| {
+            db.conn.execute(
+                "DELETE FROM attr_tags WHERE item_id = ?1",
+                [item.as_bytes()],
+            )?;
+            let mut stmt = db
+                .conn
+                .prepare("INSERT OR IGNORE INTO attr_tags (tag, item_id) VALUES (?1, ?2)")?;
+            for tag in tags {
+                stmt.execute(params![&tag[..], item.as_bytes()])?;
+            }
+            Ok(())
+        })
     }
 
     /// Items carrying one tag, optionally within one collection.
@@ -601,5 +660,51 @@ impl Db {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::tests::TempDir;
+
+    #[test]
+    fn transactions_nest_and_one_failure_undoes_all_of_it() {
+        let dir = TempDir::new("db-nest");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db = Db::open(&dir.0.join("store.db")).unwrap();
+
+        db.transaction(|db| {
+            db.meta_set("a", b"1")?;
+            db.transaction(|db| db.meta_set("b", b"2"))
+        })
+        .unwrap();
+        assert_eq!(db.meta_get("b").unwrap().as_deref(), Some(&b"2"[..]));
+
+        // The inner part fails and the outer part carries on regardless.
+        db.begin().unwrap();
+        db.meta_set("c", b"3").unwrap();
+        let inner: Result<()> = db.transaction(|db| {
+            db.meta_set("d", b"4")?;
+            Err(Error::invalid("no"))
+        });
+        assert!(inner.is_err());
+        db.meta_set("e", b"5").unwrap();
+        assert!(matches!(db.end(true), Err(Error::Internal(_))));
+        for key in ["c", "d", "e"] {
+            assert_eq!(db.meta_get(key).unwrap(), None, "{key} was kept");
+        }
+
+        // A failure that had changed rows says so; one that had not does not.
+        db.begin().unwrap();
+        db.meta_set("f", b"6").unwrap();
+        assert!(db.end(false).unwrap());
+        db.begin().unwrap();
+        assert!(!db.end(false).unwrap());
+        assert_eq!(db.meta_get("f").unwrap(), None);
+
+        // And the next transaction starts clean.
+        db.transaction(|db| db.meta_set("g", b"7")).unwrap();
+        assert_eq!(db.meta_get("g").unwrap().as_deref(), Some(&b"7"[..]));
     }
 }

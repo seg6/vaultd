@@ -419,6 +419,50 @@ impl State {
         }
     }
 
+    /// Writes a record that a change depends on: inside [`State::atomically`]
+    /// the change is undone when its record cannot be written.
+    fn record(&self, record: AuditRecord) -> Result<()> {
+        self.audit.append(&self.vault, &record)
+    }
+
+    /// Makes `work` one change to the store: every row it writes is kept,
+    /// or none is. A request that has to write several rows (an item, the
+    /// grant of whoever stored it, the record of both) would otherwise
+    /// leave some of them behind when the core is killed halfway.
+    ///
+    /// `work` does what must hold together and nothing that may be refused
+    /// for an ordinary reason: deciding comes before, telling subscribers
+    /// after.
+    pub(crate) fn atomically<T>(
+        &mut self,
+        work: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        self.vault.db().begin()?;
+        let result = work(self);
+        let undone = match self.vault.db().end(result.is_ok()) {
+            Ok(undone) => undone,
+            Err(err) => {
+                self.out_of_step();
+                return Err(err);
+            }
+        };
+        if undone {
+            self.out_of_step();
+        }
+        result
+    }
+
+    /// Rows were written and then taken back, so what this process
+    /// remembers of the store (grants, keys of collections, the policy) may
+    /// be ahead of the file. Locking drops all of it, and the next unlock
+    /// reads the file again.
+    fn out_of_step(&mut self) {
+        eprintln!("vaultd: a change to the store failed halfway and was undone; locking");
+        if self.vault.state() == StoreState::Unlocked {
+            self.relock();
+        }
+    }
+
     /// Tells every subscribed connection. Never blocks.
     pub(crate) fn emit(&mut self, event: Event) {
         self.subscribers.retain(|sink| !sink.overflowed());
@@ -503,11 +547,15 @@ impl State {
         if password.is_empty() {
             return Err(Error::invalid("the password is empty"));
         }
-        let (recovery_code, default_collection) = self.vault.init(password.expose(), kdf)?;
+        let created = self.cx(session, caller).record("Init", "ok");
+        let (recovery_code, default_collection) = self.atomically(|state| {
+            let made = state.vault.init(password.expose(), kdf)?;
+            state.record(created)?;
+            Ok(made)
+        })?;
         self.grants.clear();
         self.policy = policy::default_policy();
         session.authenticated = Some((Instant::now(), self.epoch));
-        self.log(self.cx(session, caller).record("Init", "ok"));
         Ok(Reply::Init(InitReply {
             recovery_code,
             default_collection,
@@ -527,8 +575,11 @@ impl State {
         if password.is_empty() {
             return Err(Error::invalid("the password is empty"));
         }
-        self.vault.set_password(password.expose(), kdf)?;
-        self.log(cx.record("SetPassword", "ok"));
+        let changed = cx.record("SetPassword", "ok");
+        self.atomically(|state| {
+            state.vault.set_password(password.expose(), kdf)?;
+            state.record(changed)
+        })?;
         Ok(Reply::Done)
     }
 
@@ -569,12 +620,17 @@ impl State {
                 {
                     cx.require_fresh()?;
                 }
-                let info =
-                    self.vault
-                        .create_collection(&new.label, new.metadata, new.alias.as_deref())?;
                 let mut record = cx.record("CreateCollection", "ok");
-                record.collection = Some(info.id);
-                self.log(record);
+                let info = self.atomically(|state| {
+                    let info = state.vault.create_collection(
+                        &new.label,
+                        new.metadata,
+                        new.alias.as_deref(),
+                    )?;
+                    record.collection = Some(info.id);
+                    state.record(record)?;
+                    Ok(info)
+                })?;
                 self.emit(Event::CollectionCreated(ById { id: info.id }));
                 Ok(Reply::Collection(info))
             }
@@ -582,27 +638,34 @@ impl State {
                 self.require_unlocked()?;
                 cx.require_fresh()?;
                 let items = self.vault.list_items(&by.id)?;
-                self.vault.delete_collection(&by.id)?;
-                for item in &items {
-                    self.grants.forget(&self.vault, ObjectMatch::Item(*item))?;
-                }
-                self.grants
-                    .forget(&self.vault, ObjectMatch::Collection(by.id))?;
                 let mut record = cx.record("DeleteCollection", "ok");
                 record.collection = Some(by.id);
                 note(&mut record, format!("{} items", items.len()));
-                self.log(record);
+                self.atomically(|state| {
+                    state.vault.delete_collection(&by.id)?;
+                    for item in &items {
+                        state
+                            .grants
+                            .forget(&state.vault, ObjectMatch::Item(*item))?;
+                    }
+                    state
+                        .grants
+                        .forget(&state.vault, ObjectMatch::Collection(by.id))?;
+                    state.record(record)
+                })?;
                 self.emit(Event::CollectionDeleted(by));
                 Ok(Reply::Done)
             }
             Call::SetAlias(alias) => {
                 self.require_unlocked()?;
                 cx.require_fresh()?;
-                self.vault.set_alias(&alias.name, alias.collection)?;
                 let mut record = cx.record("SetAlias", "ok");
                 record.collection = alias.collection;
                 note(&mut record, format!("alias {}", alias.name));
-                self.log(record);
+                self.atomically(|state| {
+                    state.vault.set_alias(&alias.name, alias.collection)?;
+                    state.record(record)
+                })?;
                 if let Some(id) = alias.collection {
                     self.emit(Event::CollectionChanged(ById { id }));
                 }
@@ -632,9 +695,7 @@ impl State {
                 self.require_unlocked()?;
                 let collection = self.vault.item_collection(&by.id)?;
                 let verdict = self.authorize(&cx, "DeleteItem", &by.id, &collection, Op::Delete)?;
-                self.vault.delete_item(&by.id)?;
-                self.grants.forget(&self.vault, ObjectMatch::Item(by.id))?;
-                self.log(self.allowed(
+                let record = self.allowed(
                     &cx,
                     "DeleteItem",
                     "ok",
@@ -642,7 +703,14 @@ impl State {
                     &collection,
                     Op::Delete,
                     &verdict,
-                ));
+                );
+                self.atomically(|state| {
+                    state.vault.delete_item(&by.id)?;
+                    state
+                        .grants
+                        .forget(&state.vault, ObjectMatch::Item(by.id))?;
+                    state.record(record)
+                })?;
                 self.emit(Event::ItemDeleted(ItemEvent {
                     id: by.id,
                     collection,
@@ -685,16 +753,20 @@ impl State {
             Call::RevokeGrant(by) => {
                 self.require_unlocked()?;
                 cx.require_fresh()?;
-                let Some(grant) = self.grants.revoke(&self.vault, &by.id)? else {
-                    return Err(Error::NotFound("grant"));
-                };
                 let mut record = cx.record("RevokeGrant", "ok");
-                record.grant = Some(grant.id);
-                match grant.object {
-                    ObjectMatch::Item(item) => record.items.push(item),
-                    ObjectMatch::Collection(collection) => record.collection = Some(collection),
-                }
-                self.log(record);
+                self.atomically(|state| {
+                    let Some(grant) = state.grants.revoke(&state.vault, &by.id)? else {
+                        return Err(Error::NotFound("grant"));
+                    };
+                    record.grant = Some(grant.id);
+                    match grant.object {
+                        ObjectMatch::Item(item) => record.items.push(item),
+                        ObjectMatch::Collection(collection) => {
+                            record.collection = Some(collection);
+                        }
+                    }
+                    state.record(record)
+                })?;
                 Ok(Reply::Done)
             }
             Call::GetPolicy => {
@@ -706,11 +778,14 @@ impl State {
                 self.require_unlocked()?;
                 cx.require_fresh()?;
                 policy::validate(&new.policy)?;
-                self.vault.sealed_put("policy", &encode(&new.policy)?)?;
+                let sealed = encode(&new.policy)?;
                 let mut record = cx.record("SetPolicy", "ok");
                 note(&mut record, format!("{} rules", new.policy.rules.len()));
+                self.atomically(|state| {
+                    state.vault.sealed_put("policy", &sealed)?;
+                    state.record(record)
+                })?;
                 self.policy = new.policy;
-                self.log(record);
                 Ok(Reply::Done)
             }
             Call::AuditTail(tail) => Ok(Reply::Audit(self.audit.tail(&self.vault, tail.count)?)),
@@ -882,17 +957,7 @@ impl State {
             && let Some(existing) = self.vault.find_exact(&collection, &new.attrs)?
         {
             let verdict = self.authorize(cx, "CreateItem", &existing, &collection, Op::Write)?;
-            self.vault.update_item(
-                &existing,
-                Some(&new.label),
-                None,
-                Some(&new.secret),
-                Some(&new.content_type),
-            )?;
-            if let Some(grant) = &verdict.grant {
-                self.grants.used(&self.vault, grant, Op::Write);
-            }
-            self.log(self.allowed(
+            let record = self.allowed(
                 cx,
                 "CreateItem",
                 "replaced",
@@ -900,7 +965,20 @@ impl State {
                 &collection,
                 Op::Write,
                 &verdict,
-            ));
+            );
+            self.atomically(|state| {
+                state.vault.update_item(
+                    &existing,
+                    Some(&new.label),
+                    None,
+                    Some(&new.secret),
+                    Some(&new.content_type),
+                )?;
+                state.record(record)
+            })?;
+            if let Some(grant) = &verdict.grant {
+                self.grants.used(&self.vault, grant, Op::Write);
+            }
             self.emit(Event::ItemChanged(ItemEvent {
                 id: existing,
                 collection,
@@ -921,31 +999,37 @@ impl State {
             self.log(record);
             return Err(Error::Denied("policy denies this request".into()));
         }
-        let id = self.vault.create_item(
-            &collection,
-            &new.label,
-            &new.attrs,
-            &new.secret,
-            &new.content_type,
-        )?;
-        let grant = self.grants.add(
-            &self.vault,
-            NewGrant {
-                subject: cx.caller.subject,
-                pidfd: cx.caller.pidfd,
-                object: ObjectMatch::Item(id),
-                ops: Ops::ALL,
-                level: None,
-                lifetime: Lifetime::Persistent,
-                origin: Origin::Creator,
-            },
-        )?;
         let mut record = cx.record("CreateItem", "ok");
-        record.items.push(id);
         record.collection = Some(collection);
         record.op = Some(Op::Write);
-        record.grant = Some(grant.id);
-        self.log(record);
+        // The item, the grant that makes it its creator's, and the record
+        // of both. An item without that grant would make the program that
+        // stored it ask to read it back.
+        let id = self.atomically(|state| {
+            let id = state.vault.create_item(
+                &collection,
+                &new.label,
+                &new.attrs,
+                &new.secret,
+                &new.content_type,
+            )?;
+            let grant = state.grants.add(
+                &state.vault,
+                NewGrant {
+                    subject: cx.caller.subject,
+                    pidfd: cx.caller.pidfd,
+                    object: ObjectMatch::Item(id),
+                    ops: Ops::ALL,
+                    level: None,
+                    lifetime: Lifetime::Persistent,
+                    origin: Origin::Creator,
+                },
+            )?;
+            record.items.push(id);
+            record.grant = Some(grant.id);
+            state.record(record)?;
+            Ok(id)
+        })?;
         self.emit(Event::ItemCreated(ItemEvent { id, collection }));
         Ok(Reply::Item(self.item_ref(cx, id, collection)?))
     }
@@ -954,17 +1038,7 @@ impl State {
         self.require_unlocked()?;
         let collection = self.vault.item_collection(&update.id)?;
         let verdict = self.authorize(cx, "UpdateItem", &update.id, &collection, Op::Write)?;
-        self.vault.update_item(
-            &update.id,
-            update.label.as_deref(),
-            update.attrs.as_ref(),
-            update.secret.as_ref(),
-            update.content_type.as_deref(),
-        )?;
-        if let Some(grant) = &verdict.grant {
-            self.grants.used(&self.vault, grant, Op::Write);
-        }
-        self.log(self.allowed(
+        let record = self.allowed(
             cx,
             "UpdateItem",
             "ok",
@@ -972,7 +1046,20 @@ impl State {
             &collection,
             Op::Write,
             &verdict,
-        ));
+        );
+        self.atomically(|state| {
+            state.vault.update_item(
+                &update.id,
+                update.label.as_deref(),
+                update.attrs.as_ref(),
+                update.secret.as_ref(),
+                update.content_type.as_deref(),
+            )?;
+            state.record(record)
+        })?;
+        if let Some(grant) = &verdict.grant {
+            self.grants.used(&self.vault, grant, Op::Write);
+        }
         self.emit(Event::ItemChanged(ItemEvent {
             id: update.id,
             collection,
@@ -1081,31 +1168,32 @@ impl State {
         }
 
         let mut shortest = request.lifetime;
-        for (item, lifetime) in to_grant {
-            let grant = self.grants.add(
-                &self.vault,
-                NewGrant {
-                    subject: cx.caller.subject,
-                    pidfd: cx.caller.pidfd,
-                    object: ObjectMatch::Item(item),
-                    ops: request.ops,
-                    level: Some(Level::Password),
-                    lifetime,
-                    origin: Origin::Consent,
-                },
-            )?;
-            shortest = shortest.min(grant.lifetime);
-            granted.push(item);
-        }
-
         let mut record = cx.record("RequestAccess", "granted");
-        record.items = granted.clone();
-        record.level = Some(Level::Password);
-        note(&mut record, format!("lifetime {shortest:?}").to_lowercase());
-        if !refused.is_empty() {
-            note(&mut record, format!("{} denied by policy", refused.len()));
-        }
-        self.log(record);
+        self.atomically(|state| {
+            for (item, lifetime) in to_grant {
+                let grant = state.grants.add(
+                    &state.vault,
+                    NewGrant {
+                        subject: cx.caller.subject,
+                        pidfd: cx.caller.pidfd,
+                        object: ObjectMatch::Item(item),
+                        ops: request.ops,
+                        level: Some(Level::Password),
+                        lifetime,
+                        origin: Origin::Consent,
+                    },
+                )?;
+                shortest = shortest.min(grant.lifetime);
+                granted.push(item);
+            }
+            record.items = granted.clone();
+            record.level = Some(Level::Password);
+            note(&mut record, format!("lifetime {shortest:?}").to_lowercase());
+            if !refused.is_empty() {
+                note(&mut record, format!("{} denied by policy", refused.len()));
+            }
+            state.record(record)
+        })?;
         Ok(AccessReply {
             granted,
             lifetime: shortest,
