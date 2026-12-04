@@ -11,6 +11,7 @@ pub mod dh;
 pub mod fault;
 mod introspect;
 pub mod link;
+pub mod logind;
 pub mod paths;
 pub mod service;
 pub mod sessions;
@@ -32,6 +33,8 @@ pub struct Options {
     pub bus: Option<String>,
     /// Take the name from a service that allows it.
     pub replace: bool,
+    /// What logind is watched for to lock the store, if anything.
+    pub watch: Option<logind::Watch>,
 }
 
 /// The variables that say where a session shows its windows. They change
@@ -104,6 +107,9 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
     bus::own_name(&bus, options.replace)?;
     if let Err(err) = bus::own_portal_name(&bus, options.replace) {
         eprintln!("vault-session: {err}; sandboxed programs will not get their keys from here");
+    }
+    if let Some(watch) = &options.watch {
+        logind::spawn(options.socket.clone(), watch.clone());
     }
     ready();
     let service = Service::new(bus, link, display());

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vault_session::logind::Watch;
 use vault_session::{Options, dh};
 use vaultd::consent::{Launch, Prompter, Running, Settings};
 use vaultd::core::{Config, Core};
@@ -21,7 +22,7 @@ use vaultd::server;
 use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptVerdict, PromptWhat};
 use vaultd_proto::{
     AuditTail, ById, Call, Class, CollectionRef, CreateItem, Credential, Id, Init, Lifetime, Reply,
-    Secret, Unlock, frame,
+    Secret, StoreState, Unlock, frame,
 };
 use zbus::blocking::{Connection, MessageIterator, connection};
 use zbus::message::Message;
@@ -150,10 +151,21 @@ fn started(program: &mut Command) -> Child {
     }
 }
 
+/// Which front end a rig runs.
+enum Front {
+    /// The service on a thread of the test.
+    Here,
+    /// The same, taking logind's word from the rig's own bus.
+    HereWatchingLogind,
+    /// None: the test starts the real program.
+    Absent,
+}
+
 struct Rig {
     dir: PathBuf,
     bus: Child,
     address: String,
+    socket: PathBuf,
     stub: Stub,
     /// A direct connection that has presented the password.
     admin: vaultd_proto::Client,
@@ -163,6 +175,12 @@ impl Rig {
     /// A store with password "pw", unlocked, and the service on a bus of
     /// its own.
     fn start(name: &str) -> Rig {
+        Rig::build(name, Front::Here, |_| {})
+    }
+
+    /// The same with a choice of front end. `prepare` is given the bus's
+    /// address before any front end starts.
+    fn build(name: &str, front: Front, prepare: impl FnOnce(&str)) -> Rig {
         let dir = std::env::temp_dir().join(format!("vault-session-{name}-{}", Id::random()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -225,25 +243,39 @@ impl Rig {
             }))
             .unwrap();
 
-        let options = Options {
-            socket,
-            bus: Some(address.clone()),
-            replace: false,
+        prepare(&address);
+        let watch = match front {
+            Front::Here => Some(None),
+            Front::HereWatchingLogind => Some(Some(Watch {
+                address: Some(address.clone()),
+                sleep: true,
+                logout: true,
+            })),
+            Front::Absent => None,
         };
-        let (ready_tx, ready_rx) = mpsc::channel();
-        thread::spawn(move || {
-            let ended = vault_session::run(&options, move || ready_tx.send(()).unwrap());
-            // Ends when the test's bus goes away.
-            assert!(ended.is_ok(), "{ended:?}");
-        });
-        ready_rx
-            .recv_timeout(SOON)
-            .expect("the service never took its name");
+        if let Some(watch) = watch {
+            let options = Options {
+                socket: socket.clone(),
+                bus: Some(address.clone()),
+                replace: false,
+                watch,
+            };
+            let (ready_tx, ready_rx) = mpsc::channel();
+            thread::spawn(move || {
+                let ended = vault_session::run(&options, move || ready_tx.send(()).unwrap());
+                // Ends when the test's bus goes away.
+                assert!(ended.is_ok(), "{ended:?}");
+            });
+            ready_rx
+                .recv_timeout(SOON)
+                .expect("the service never took its name");
+        }
 
         Rig {
             dir,
             bus,
             address,
+            socket,
             stub,
             admin,
         }
@@ -251,6 +283,31 @@ impl Rig {
 
     fn app(&self) -> App {
         App::connect(&self.address)
+    }
+
+    fn state(&mut self) -> StoreState {
+        match self.admin.call(Call::Status).unwrap() {
+            Reply::Status(status) => status.state,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    /// Waits for the store to be locked, which happens a moment after
+    /// whatever caused it.
+    fn await_locked(&mut self) {
+        let deadline = Instant::now() + SOON;
+        while self.state() != StoreState::Locked {
+            assert!(Instant::now() < deadline, "the store stayed open");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(&mut self) {
+        self.admin
+            .call(Call::Unlock(Unlock {
+                credential: Credential::Password(Secret::from("pw")),
+            }))
+            .unwrap();
     }
 
     /// An item nobody holds a grant for, the test binary included.
@@ -1584,6 +1641,218 @@ fn the_portal_waits_while_the_store_is_locked() {
         retrieve(&app.bus, "org.example.Mail", &request(7)).unwrap(),
         (0, mail)
     );
+}
+
+// --- locking without being asked ---------------------------------------------
+
+/// Stands in for logind on the rig's bus: hands out delay locks, announces
+/// sleep and says whether this user is logged in.
+struct Logind {
+    bus: Connection,
+    /// What it answers when asked for this user's state.
+    user: Arc<Mutex<&'static str>>,
+    /// One for each time it was asked.
+    asked: mpsc::Receiver<()>,
+    /// The far end of each delay lock given out. It reads end-of-file once
+    /// the holder has let go.
+    locks: mpsc::Receiver<std::io::PipeReader>,
+}
+
+impl Logind {
+    fn start(address: &str) -> Logind {
+        let bus = connection::Builder::address(address)
+            .unwrap()
+            .build()
+            .unwrap();
+        let calls = MessageIterator::from(&bus);
+        bus.request_name("org.freedesktop.login1").unwrap();
+        let (tx, locks) = mpsc::channel();
+        let replies = bus.clone();
+        let user = Arc::new(Mutex::new("active"));
+        let (asked_tx, asked) = mpsc::channel();
+        let state = user.clone();
+        // SAFETY: getuid cannot fail.
+        let me = format!("/org/freedesktop/login1/user/_{}", unsafe {
+            libc::getuid()
+        });
+        thread::spawn(move || {
+            for msg in calls {
+                let Ok(msg) = msg else { return };
+                let header = msg.header();
+                if msg.message_type() != message::Type::MethodCall {
+                    continue;
+                }
+                let member = header.member().map(|member| member.as_str());
+                if member == Some("Get") {
+                    assert_eq!(header.path().map(|path| path.as_str()), Some(me.as_str()));
+                    let (interface, property): (String, String) = msg.body().deserialize().unwrap();
+                    assert_eq!(
+                        (interface.as_str(), property.as_str()),
+                        ("org.freedesktop.login1.User", "State")
+                    );
+                    let state = *state.lock().unwrap();
+                    replies.reply(&header, &Value::from(state)).unwrap();
+                    let _ = asked_tx.send(());
+                    continue;
+                }
+                if member != Some("Inhibit") {
+                    continue;
+                }
+                let (what, _, _, mode): (String, String, String, String) =
+                    msg.body().deserialize().unwrap();
+                assert_eq!((what.as_str(), mode.as_str()), ("sleep", "delay"));
+                let (reader, writer) = std::io::pipe().unwrap();
+                replies.reply(&header, &Fd::from(writer.as_fd())).unwrap();
+                if tx.send(reader).is_err() {
+                    return;
+                }
+            }
+        });
+        Logind {
+            bus,
+            user,
+            asked,
+            locks,
+        }
+    }
+
+    /// Says a session ended, leaving this user in `state`, and waits until
+    /// the service has asked about it.
+    fn session_removed(&self, state: &'static str) {
+        *self.user.lock().unwrap() = state;
+        let path = ObjectPath::try_from("/org/freedesktop/login1/session/_37").unwrap();
+        self.bus
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "SessionRemoved",
+                &("7", path),
+            )
+            .unwrap();
+        self.asked
+            .recv_timeout(SOON)
+            .expect("nobody asked whether the user is still logged in");
+    }
+
+    fn announce(&self, going_down: bool) {
+        self.bus
+            .emit_signal(
+                None::<&str>,
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                &going_down,
+            )
+            .unwrap();
+    }
+
+    fn next_lock(&self) -> std::io::PipeReader {
+        self.locks
+            .recv_timeout(SOON)
+            .expect("no delay lock was taken")
+    }
+}
+
+#[test]
+fn the_store_locks_before_the_machine_sleeps() {
+    let mut logind = None;
+    let mut rig = Rig::build("sleep", Front::HereWatchingLogind, |address| {
+        logind = Some(Logind::start(address));
+    });
+    let logind = logind.unwrap();
+    // The service asked to be waited for.
+    let mut held = logind.next_lock();
+    assert_eq!(rig.state(), StoreState::Unlocked);
+
+    logind.announce(true);
+    // It lets go of the delay only once the keys are gone.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut rest = Vec::new();
+        let _ = tx.send(held.read_to_end(&mut rest));
+    });
+    rx.recv_timeout(SOON)
+        .expect("the delay lock was never released")
+        .unwrap();
+    assert_eq!(rig.state(), StoreState::Locked);
+
+    // Awake again, it asks to be waited for the next time.
+    logind.announce(false);
+    logind.next_lock();
+    rig.open();
+    logind.announce(true);
+    rig.await_locked();
+}
+
+#[test]
+fn the_store_locks_when_the_last_session_is_gone() {
+    let mut logind = None;
+    let mut rig = Rig::build("logout", Front::HereWatchingLogind, |address| {
+        logind = Some(Logind::start(address));
+    });
+    let logind = logind.unwrap();
+    logind.next_lock();
+
+    // Somebody's session ended, and this user still has one. The service
+    // takes the news one at a time, so once it asks about the second it
+    // has done all it will about the first.
+    logind.session_removed("online");
+    logind.session_removed("active");
+    assert_eq!(rig.state(), StoreState::Unlocked);
+
+    // The last one ended and the user's services are kept running.
+    logind.session_removed("lingering");
+    rig.await_locked();
+
+    // Or they are being stopped, and this service has not been yet.
+    rig.open();
+    logind.session_removed("closing");
+    rig.await_locked();
+}
+
+/// Starts the real program on the rig's bus and waits until it serves.
+/// What it goes on to say is to be read from the second value, which has
+/// to outlive it.
+fn front_end(rig: &Rig) -> (Child, BufReader<std::process::ChildStderr>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vault-session"))
+        .arg("--socket")
+        .arg(&rig.socket)
+        // This machine's logind is none of a test's business: the rig's bus
+        // has none.
+        .arg("--keep-open-on-sleep")
+        .env("DBUS_SESSION_BUS_ADDRESS", &rig.address)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &rig.address)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert!(line.contains("serving"), "{line}");
+    (child, said)
+}
+
+#[test]
+fn the_store_locks_when_the_session_ends() {
+    let mut rig = Rig::build("ends", Front::Absent, |_| {});
+
+    // Stopped, as the service manager stops it at logout.
+    let (mut child, _said) = front_end(&rig);
+    assert_eq!(rig.state(), StoreState::Unlocked);
+    // SAFETY: a signal to the child started above.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert!(child.wait().unwrap().success());
+    assert_eq!(rig.state(), StoreState::Locked);
+
+    // Or the session's bus goes away under it.
+    rig.open();
+    let (mut child, mut said) = front_end(&rig);
+    rig.bus.kill().unwrap();
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    assert!(child.wait().unwrap().success(), "{rest}");
+    assert_eq!(rig.state(), StoreState::Locked);
 }
 
 // --- programs people actually have -------------------------------------------
