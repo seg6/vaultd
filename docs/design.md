@@ -1,56 +1,90 @@
 # vaultd design
 
-`vaultd` is a secret store for the Linux desktop. It aims to replace
-gnome-keyring, oo7 and KWallet as the Secret Service provider, and to add what
-those leave out: every release of a secret is attributed to the program that
-asked, needs a decision the first time, and is logged.
+This document describes how `vaultd` is built and what it protects
+against. It covers the components, caller identity, the core protocol,
+consent, grants, policy, storage, the audit log, the Secret Service front
+end, unlock, system mode, SSH keys and the helpers.
 
-Names (`vaultd`, `vault-session`, `vault-prompt`, `vaultctl`) are working names.
+`vaultd` is a secret store for the Linux desktop. It aims to replace
+gnome-keyring, oo7 and KWallet as the Secret Service provider. It adds
+three things those leave out. Every release of a secret is attributed to
+the program that asked. The first release to a program needs a decision.
+Every release is logged.
+
+The names `vaultd`, `vault-session`, `vault-prompt` and `vaultctl` are
+working names.
+
+## Contents
+
+1. [Summary](#1-summary)
+2. [Goals and non-goals](#2-goals-and-non-goals)
+3. [Components](#3-components)
+4. [Channels and caller identity](#4-channels-and-caller-identity)
+5. [Core protocol](#5-core-protocol)
+6. [Grants](#6-grants)
+7. [Policy](#7-policy)
+8. [Storage](#8-storage)
+9. [Audit](#9-audit)
+10. [Secret Service front end](#10-secret-service-front-end)
+11. [Unlock, locking and enrolment](#11-unlock-locking-and-enrolment)
+12. [System mode](#12-system-mode)
+13. [Signing keys and helpers](#13-signing-keys-and-helpers)
+14. [Roadmap](#14-roadmap)
+15. [Decisions](#15-decisions)
 
 ## 1. Summary
 
-The store is split into two processes:
+The store is split into two processes.
 
-- **core** (`vaultd`): owns storage, keys, policy, grants and the audit log.
-  Speaks one private protocol on a unix socket. No D-Bus, no UI, no
-  user-writable configuration.
-- **session front end** (`vault-session`): owns `org.freedesktop.secrets` on
-  the session bus and translates it to the core protocol. Holds no keys and no
-  persistent state.
+- The core (`vaultd`) owns storage, keys, policy, grants and the audit
+  log. It speaks one private protocol on a unix socket. It has no D-Bus,
+  no UI and no user-writable configuration.
+- The session front end (`vault-session`) owns `org.freedesktop.secrets`
+  on the session bus and translates it to the core protocol. It holds no
+  keys and no persistent state.
 
-By default both run as the logged-in user ("user mode"). Root can have the
-core for a user run as a system user of its own instead ("system mode",
-section 12), with no change to the storage format or the protocol: the
-split exists for that.
+By default both run as the logged-in user. This is user mode. Root can
+have the core for a user run as a separate system user instead. This is
+system mode (section 12). The storage format and the protocol are the
+same in both modes. The split into two processes exists to make system
+mode possible.
 
 ### What user mode gives
 
-This is cost and visibility, not an enforced boundary:
+User mode raises the cost of an attack and makes it visible. It does not
+enforce a boundary against other programs of the same user.
 
-- A process that simply asks for every secret gets nothing without the store
-  password or a hardware touch.
-- Every release of a secret is attributed, logged and optionally notified.
+- A process that asks for every secret gets nothing without the store
+  password.
+- Every release of a secret is attributed, logged and optionally
+  notified.
 - Grants and policy cannot be forged without the master key.
 
 ### What user mode does not give
 
-Same-user malware can still: replace the daemon's autostart with a look-alike
-and phish the password, copy the encrypted database, pause the daemon and take
-its bus name, roll the database back to an older copy, act through any
-program that already holds a grant, and, where the message bus or a sandbox
-is what says who a program is, pass for another program (section 4.3).
+Malware that runs as the same user can still do the following.
+
+- Replace the daemon's autostart with a look-alike and phish the
+  password.
+- Copy the encrypted database.
+- Pause the daemon and take its bus name.
+- Roll the database back to an older copy.
+- Act through any program that already holds a grant.
+- Pass for another program, where the message bus or a sandbox is the
+  source of a program's identity (section 4.3).
+
 Section 12 lists which of these system mode removes.
 
 ## 2. Goals and non-goals
 
 Goals:
 
-1. Drop-in replacement for existing Secret Service clients.
+1. A drop-in replacement for existing Secret Service clients.
 2. No silent bulk read. A new (client, secret) pair needs a decision.
-3. Prompts are rare: creators can read what they created, and packaged
+3. Rare prompts. Creators can read what they created, and packaged
    programs keep their grants across updates.
-4. A storage format with per-collection keys, so one collection can require a
-   hardware gesture while another opens at login.
+4. A storage format with per-collection keys, so one collection can
+   require a hardware gesture while another opens at login.
 5. A core that makes no assumption about running as the user.
 
 Non-goals:
@@ -83,7 +117,7 @@ Non-goals:
 
 | Component | Runs as | Holds keys | Persistent state | State |
 |---|---|---|---|---|
-| `vaultd` | user, or a system user of the store's own (section 12) | yes | `store.db`, `service.key` | implemented |
+| `vaultd` | user, or a system user that belongs to the store (section 12) | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
 | `git-credential-vaultd` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
@@ -91,49 +125,55 @@ Non-goals:
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
 | `vaultd-system` | root | no | none | implemented |
 
-Rules that system mode rests on:
+### Design rules
 
-1. The core acts on no environment variables (other than the socket-activation
-   pair `LISTEN_FDS`/`LISTEN_PID`) and reads no user-writable file other than
-   its own data directory. Paths come from its command line, which in system
-   mode is a root-owned unit. A fixed list of variables that say where the
-   session's display is gets handed on to the prompter untouched (5.5); in
-   system mode the core does not start the prompter and hands on nothing.
+System mode rests on four rules. Other sections cite them by number.
+
+1. The core takes its paths from its command line. In system mode the
+   command line comes from a root-owned unit. The core acts on no
+   environment variables except the socket-activation pair
+   `LISTEN_FDS`/`LISTEN_PID`. It reads no user-writable file outside its
+   data directory. It hands a fixed list of variables that locate the
+   session's display to `vault-prompt` untouched (5.5). In system mode
+   the core does not start `vault-prompt` and hands on nothing.
 2. The core never draws UI and never connects to a bus.
-3. The core treats everything a front end says about a caller as a claim. The
-   only caller evidence it accepts is a pidfd.
-4. A prompt is made from facts the core established itself: who is asking,
-   for how many items, with which names. The prompter owns every sentence.
-   Clients supply no display strings; the one thing of theirs a prompt can
-   show is the label of an item they stored.
+3. The core treats everything a front end says about a caller as a
+   claim. The only caller evidence it accepts is a pidfd.
+4. The core builds a prompt from facts it established itself: who is
+   asking, for how many items, with which names. `vault-prompt` owns
+   every sentence. Clients supply no display strings. The only client
+   text a prompt can show is the label of an item the client stored.
 
 ### Process hardening
 
 - The packaged binary carries `cap_ipc_lock=ep`. A binary with file
-  capabilities starts in secure-execution mode and non-dumpable, before its
-  first instruction runs. Checked on Linux 7.3 with `fs.suid_dumpable=2`: the
-  owning user cannot read such a process's `/proc/<pid>/environ`, `mem`, `fd`
-  or `exe`.
-- The same file capability names `cap_setuid,cap_setgid=ei`. To a user who
-  starts the binary that gives nothing: a file's inheritable capabilities
-  count only where the process already has them as inheritable, and a
-  user's processes have none. It is there for system mode (12.1): a file
-  capability makes the kernel clear the ambient capabilities a unit gave,
-  and these two get through because the file names them.
-- `--require-secure-exec` makes the core exit unless it was started that way.
-  Without it (development runs) the core falls back to
-  `prctl(PR_SET_DUMPABLE, 0)`, which leaves a window between exec and the call.
+  capabilities starts in secure-execution mode and non-dumpable, before
+  its first instruction runs. The owning user cannot read such a
+  process's `/proc/<pid>/environ`, `mem`, `fd` or `exe`. This was
+  verified on Linux 7.3 with `fs.suid_dumpable=2`.
+- The same file capability names `cap_setuid,cap_setgid=ei`. This gives
+  nothing to a user who starts the binary. A file's inheritable
+  capabilities count only where the process already has them as
+  inheritable, and a user's processes have none. The entry exists for
+  system mode (12.1). A file capability makes the kernel clear the
+  ambient capabilities a unit gave. These two survive because the file
+  names them.
+- `--require-secure-exec` makes the core exit unless it was started in
+  secure-execution mode. Without the option (development runs) the core
+  falls back to `prctl(PR_SET_DUMPABLE, 0)`, which leaves a window
+  between exec and the call.
 - `RLIMIT_CORE=0`.
-- Keys live in `memfd_secret` memory, which is absent from the kernel's direct
-  map and unreachable through ptrace and `process_vm_readv`. Where the syscall
-  is unavailable the core falls back to locked, non-dumpable anonymous memory.
-- Secret-bearing buffers are zeroized on drop.
+- Keys live in `memfd_secret` memory. That memory is absent from the
+  kernel's direct map and unreachable through ptrace and
+  `process_vm_readv`. Where the syscall is unavailable the core falls
+  back to locked, non-dumpable anonymous memory.
+- Buffers that carry secrets are zeroized on drop.
 
 ## 4. Channels and caller identity
 
 ### 4.1 Channels
 
-Every connection has a channel, fixed at `Hello`:
+Every connection has a channel, fixed at `Hello`.
 
 | Channel | Meaning | Who the subject is | Trust |
 |---|---|---|---|
@@ -142,49 +182,73 @@ Every connection has a channel, fixed at `Hello`:
 
 Policy can match on channel.
 
-The relayed channel is taken from one program only: the front end the core
-was installed with. That is the file named by `--front-end`, by default the
-`vault-session` beside the core, running as a program the core can identify
-(not `opaque`, not an interpreter). Anyone else who says `relayed` is
-refused, at `Hello` and again on every request. Without this any program
-could attach the pidfd of a program that holds a grant and be answered as
-that program.
+**The relayed channel**
 
-On a relayed connection a request made for another process carries that
-process's pidfd; a request without one is made by the relay itself. The relay
-is named in the audit record. A relaying connection cannot `Authenticate` or
-`Init`, so one password never stands in for every program behind it.
+The core accepts the relayed channel from one program only: the front
+end it was installed with.
 
-A connection belongs to one process: the one that wrote its first request.
-The socket has `SO_PASSPIDFD` set, so with everything it reads the core gets
-a pidfd of the process that wrote those bytes, from the kernel. A request
-from any other process ends the connection, and a request pieced together
-from two writers is refused. The process that called `connect()` is not
-asked about at all: it can hand the socket to a child and then turn into a
-program the store trusts. The option has to be on the listening socket
-before a client connects, because a connection takes after its listener as
-it was at that moment; the socket unit sets it (`PassCredentials=yes`) and
-so does the core. A process can name another as the writer only with
-`CAP_SYS_ADMIN` over its PID namespace, which an unprivileged process has
-only inside a user namespace of its own, and a process in one is `opaque`.
+- That program is the file named by `--front-end`. The default is the
+  `vault-session` beside the core.
+- It must run as a program the core can identify. An `opaque` subject or
+  an interpreter does not qualify.
+- The core refuses anyone else who says `relayed`, at `Hello` and again
+  on every request.
 
-Every caller has to be a live process of the store's owner. That holds in
-system mode as well, where the core is not: root is not answered either.
+Without this check any program could attach the pidfd of a program that
+holds a grant and be answered as that program.
+
+On a relayed connection:
+
+- A request made for another process carries that process's pidfd.
+- A request without a pidfd is made by the relay itself.
+- The audit record names the relay.
+- The connection cannot `Authenticate` or `Init`, so one password never
+  stands in for every program behind the relay.
+
+**One connection, one process**
+
+A connection belongs to the process that wrote its first request.
+
+- The socket has `SO_PASSPIDFD` set. With everything the core reads, the
+  kernel supplies a pidfd of the process that wrote those bytes.
+- A request from any other process ends the connection.
+- The core refuses a request pieced together from two writers.
+- The core does not ask which process called `connect()`. That process
+  can hand the socket to a child and then turn into a program the store
+  trusts.
+
+The option has to be on the listening socket before a client connects,
+because a connection inherits the options its listener had at that
+moment. The socket unit sets it (`PassCredentials=yes`) and so does the
+core.
+
+A process can name another process as the writer only with
+`CAP_SYS_ADMIN` over its PID namespace. An unprivileged process has that
+only inside a user namespace it created, and a process in such a
+namespace is `opaque`.
+
+**Who is answered**
+
+Every caller has to be a live process of the store's owner. This holds
+in system mode as well, where the core itself runs as another user. The
+core does not answer root either.
 
 ### 4.2 Subject record
 
-For every request that touches a secret the core builds a subject record from
-a pidfd. It never accepts a PID.
+For every request that touches a secret the core builds a subject record
+from a pidfd. It never accepts a PID.
 
-1. Obtain the pidfd: the one the kernel attached to the request (direct),
-   or the descriptor the front end attached to it (relayed).
-2. `PIDFD_GET_INFO` for pid and credentials (Linux 6.13). On 6.9 to 6.12
-   the pid is read from the descriptor's `fdinfo`, and the user from the
-   process directory once step 3 has shown it to be the right one. The
-   pidfs inode number is the process instance id. Before 6.9 every pidfd
-   has the same number, so the core refuses to start on such a kernel.
-3. Open `/proc/<pid>` as a directory, then check the pidfd is still alive.
-   From here every read uses `openat` on that directory.
+1. Obtain the pidfd. On the direct channel this is the one the kernel
+   attached to the request. On the relayed channel it is the descriptor
+   the front end attached.
+2. Read pid and credentials with `PIDFD_GET_INFO` (Linux 6.13). On 6.9
+   to 6.12 the core reads the pid from the descriptor's `fdinfo`, and
+   the user from the process directory after step 3 has confirmed the
+   directory. The pidfs inode number is the process instance id. Before
+   6.9 every pidfd has the same number, so the core refuses to start on
+   such a kernel.
+3. Open `/proc/<pid>` as a directory, then check that the pidfd is still
+   alive. Every later read uses `openat` on that directory.
 4. Read `exe` (path, device, inode, owner, mode, SHA-256), `status`,
    `cgroup`, the mount and user namespaces, and the parent chain.
 5. Classify.
@@ -198,87 +262,142 @@ a pidfd. It never accepts a PID.
 | `interpreter` | Interpreter, shell or generic secret/bus tool. | process instance |
 | `opaque` | Could not be inspected, is being traced, runs a deleted executable, lives in a foreign mount or user namespace, or runs a file from a file system that a program serves (FUSE). | process instance |
 
-Notes:
+**Packages**
 
-- `package` is what lets grants survive rolling updates: the match is package
-  name plus path, not digest.
-- The generic-tool list ships with the core (`python*`, `node`, `bash`,
-  `awk`, `curl`, `socat`, `secret-tool`, `busctl`, `vaultctl`, the dynamic
-  loaders `ld-linux*`, ...). Anyone can drive these, so they never earn an
-  identity of their own. The list is a list: a program that runs what it is
-  handed and is not on it has an identity until it is added.
-- On FUSE the contents of a file are whatever the serving program answers
-  each time it is asked. It can give the kernel one program to run and the
-  core another to take the digest of, so a digest says nothing there. This
-  makes every AppImage `opaque`: it runs from a mount its own runtime
-  serves.
-- Package ownership comes from the package manager's own database, which
-  is root-owned: pacman's, dpkg's, or rpm's where rpm keeps it in SQLite
-  (Fedora, RHEL 9 and later). The files are read directly; the core runs
-  no program to find out who a caller is. A package that names a file
-  under `/bin`, `/sbin` or `/lib` on a system where those are links into
-  `/usr` owns the file under either name. Where no database is understood
-  (openSUSE keeps rpm's in another format), an installed program is
-  `system` and its grants are tied to its digest.
-- A snap is known by the name of its control group
-  (`snap.<snap>.<app>-<uuid>.scope`), the way snapd itself tells them
-  apart, and only if snapd has a snap of that name installed. Any program
-  can ask the user's service manager for a scope of that name, so this
-  says no more than a path does.
-- All of this is attribution: it is used for display, trust-on-first-use and
-  audit, and can be defeated by a program that injects into or scripts the
-  named executable. That is so in system mode as well.
+The `package` class lets grants survive rolling updates. The match is
+package name plus path. The digest is not part of it.
+
+Package ownership comes from the package manager's database, which is
+root-owned. The core reads the files directly. It runs no program to
+find out who a caller is.
+
+| Package manager | Supported |
+|---|---|
+| pacman | yes |
+| dpkg | yes |
+| rpm with a SQLite database (Fedora, RHEL 9 and later) | yes |
+| rpm with another database format (openSUSE) | no |
+
+Where the core understands no database, an installed program is `system`
+and its grants are tied to its digest.
+
+On a system where `/bin`, `/sbin` or `/lib` are links into `/usr`, a
+package that names a file under one of them owns the file under either
+name.
+
+**Generic tools**
+
+The generic-tool list ships with the core: `python*`, `node`, `bash`,
+`awk`, `curl`, `socat`, `secret-tool`, `busctl`, `vaultctl`, the dynamic
+loaders `ld-linux*`, and others. Anyone can drive these, so they never
+earn an identity.
+
+The list is only a list. A program that runs whatever it is handed and
+is missing from the list has an identity until it is added.
+
+**FUSE and AppImage**
+
+On FUSE the contents of a file are whatever the serving program answers
+each time it is asked. It can give the kernel one program to run and the
+core another to take the digest of. A digest says nothing there.
+
+This makes every AppImage `opaque`, because an AppImage runs from a
+mount that its runtime serves.
+
+**Snaps**
+
+The core recognises a snap by the name of its control group
+(`snap.<snap>.<app>-<uuid>.scope`), the way snapd tells snaps apart. It
+does so only if snapd has a snap of that name installed.
+
+Any program can ask the user's service manager for a scope of that name.
+The name says no more than a path does.
+
+**What the record is for**
+
+The subject record is attribution. The core uses it for display,
+trust-on-first-use and the audit log. A program that injects into or
+scripts the named executable defeats it. This is true in system mode as
+well.
 
 ### 4.3 What an identity is worth
 
-On the core's own socket a program cannot be taken for another: section 4.1.
-Elsewhere the core goes by what something else says, and three of those
-things can be made to say what a program wants. None of them helps a
-program that simply asks. Each lets a program that sets out to borrow
-another program's standing grant do so, and none can be closed from user
-mode. System mode closes none of them either: the bus, the sandboxes and
-the front end are where they were.
+On the core's socket a program cannot be taken for another (4.1).
+Everywhere else the core relies on what another party says. Three of
+those sources can be made to say what a program wants.
 
-- **The message bus names whoever opened the connection.** The front end
-  asks the bus for the pidfd of each caller (`GetConnectionCredentials`,
-  `ProcessFD`), and the bus took that when the connection was opened. D-Bus
-  has nothing that says who wrote a message. A program that opens a bus
-  connection, forks, and lets the parent turn into an installed program
-  while the child keeps the connection is that installed program to the
-  bus, and so to the front end and the core. Every Secret Service
-  implementation that tells callers apart has this.
-- **A sandbox is what it says it is.** A Flatpak program is known by the
-  `/.flatpak-info` in its root and a snap by the name of its control group.
-  Any program can start `bwrap` with a file of that name, start an
-  installed Flatpak app's sandbox with a shell in it, or ask the service
-  manager for a scope with a snap's name. So: an application id has to
-  have the shape of one; the prompt says that the name is the sandbox's own
-  word and looks it up only in what Flatpak and snapd export; and policy
-  rules keyed on a path or a package never match a sandboxed subject.
-  Flatpak offers nothing a host process can verify.
-- **The front end is a program of the user's.** Started by someone else with
-  a library preloaded into it, or pointed at a message bus that someone
-  else runs, the installed `vault-session` tells the core whatever it is
-  made to.
+What applies to all three:
 
-Membership of a control group or a unit proves nothing either: a user's
-processes can move between the groups that user was delegated.
+- None of them helps a program that only asks for secrets.
+- Each lets a program that sets out to borrow another program's standing
+  grant do so.
+- None can be closed from user mode.
+- System mode closes none of them either. The bus, the sandboxes and the
+  front end are where they were.
+
+**The message bus names the process that opened the connection**
+
+The front end asks the bus for the pidfd of each caller
+(`GetConnectionCredentials`, `ProcessFD`). The bus took that pidfd when
+the connection was opened. D-Bus has nothing that says who wrote a
+message.
+
+A program can open a bus connection, fork, and let the parent turn into
+an installed program while the child keeps the connection. To the bus
+the child is that installed program, and so it is to the front end and
+the core. Every Secret Service implementation that tells callers apart
+has this weakness.
+
+**A sandbox's identity is self-declared**
+
+The core knows a Flatpak program by the `/.flatpak-info` in its root and
+a snap by the name of its control group. Any program can:
+
+- start `bwrap` with a file of that name,
+- start an installed Flatpak app's sandbox with a shell in it,
+- ask the service manager for a scope with a snap's name.
+
+Flatpak offers nothing a host process can verify. The core therefore
+limits what a sandbox identity can do:
+
+- An application id has to have the shape of one.
+- The prompt says that the name is the sandbox's claim. It looks the
+  name up only in what Flatpak and snapd export.
+- Policy rules keyed on a path or a package never match a sandboxed
+  subject.
+
+**The front end is a program of the user's**
+
+Someone else can start the installed `vault-session` with a library
+preloaded into it, or point it at a message bus that someone else runs.
+It then tells the core whatever it is made to.
+
+**Control groups and units**
+
+Membership of a control group or a unit proves nothing either. A user's
+processes can move between the groups that were delegated to that user.
 
 ## 5. Core protocol
 
 ### 5.1 Transport
 
-- `AF_UNIX`, `SOCK_STREAM`. User mode path:
+- `AF_UNIX`, `SOCK_STREAM`. The user mode path is
   `/run/user/<uid>/vaultd/core.sock` (directory 0700, socket 0600).
-- Frame: 4-byte little-endian length, then one CBOR map. A request is at
-  most 1 MiB. An answer can be a list of everything in the store and may be
-  up to 64 MiB; one that would be longer is refused with `invalid`, and the
-  connection goes on.
-- At most 128 connections at once, 32 of them from one process, counted by
-  the process that connected.
+- A frame is a 4-byte little-endian length, then one CBOR map.
 - At most one file descriptor per frame, sent with `SCM_RIGHTS` on the
   `sendmsg` that carries the first byte of the frame.
 - Secrets are CBOR byte strings, never text.
+
+| Limit | Value |
+|---|---|
+| Request size | 1 MiB |
+| Answer size | 64 MiB |
+| Connections at once | 128 |
+| Connections from one process | 32, counted by the process that connected |
+
+An answer can be a list of everything in the store, which is why its
+limit is higher. The core refuses a longer answer with `invalid`, and
+the connection goes on.
 
 ```
 request   { "id": u64, "method": text, "params": map }
@@ -286,21 +405,22 @@ response  { "id": u64, "ok": map }  |  { "id": u64, "err": { "code": text, "msg"
 event     { "event": text | { text: map } }
 ```
 
-The core never delays a response for user interaction. Anything interactive
-returns at once and completes through an event.
+The core never delays a response for user interaction. Anything
+interactive returns at once and completes through an event.
 
-Request ids start at 1. A response with id 0 is the core ending the
-connection and saying why: too many connections, or a request from a process
-the connection does not belong to.
+Request ids start at 1. A response with id 0 means the core is ending
+the connection, and it carries the reason. The reason is either too many
+connections or a request from a process the connection does not belong
+to.
 
 ### 5.2 Errors
 
-`locked`, `needs_consent`, `denied`, `not_found`, `exists`, `invalid`,
-`rate_limited`, `unsupported`, `internal`.
+The error codes are `locked`, `needs_consent`, `denied`, `not_found`,
+`exists`, `invalid`, `rate_limited`, `unsupported` and `internal`.
 
-`needs_consent` about a single item names the item. A front end that got it
-from a write knows from that which item to ask the user about, without
-searching for it first.
+A `needs_consent` about a single item names the item. A front end that
+gets it from a write then knows which item to ask the user about,
+without searching for it first.
 
 ### 5.3 Methods
 
@@ -309,7 +429,7 @@ searching for it first.
 | `Hello` | Version and channel negotiation. | |
 | `Status` | Store and collection lock state. | |
 | `Whoami` | The subject record the core built for the caller. | |
-| `Init` | Create the store; returns the recovery code once. | |
+| `Init` | Create the store. Returns the recovery code once. | |
 | `Unlock` | Load the master key from a password or recovery code. Counts as `Authenticate` on a direct connection. | |
 | `Lock` | Drop all keys. | |
 | `Authenticate` | Prove knowledge of the store password on this connection. | |
@@ -318,20 +438,20 @@ searching for it first.
 | `DeleteCollection`, `SetAlias` | | fresh password |
 | `Search` | Find items by attributes. | |
 | `ListItems`, `GetItem` | Item references and metadata. | |
-| `CreateItem` | Store a secret; the creator receives a grant. | |
+| `CreateItem` | Store a secret. The creator receives a grant. | |
 | `UpdateItem`, `DeleteItem` | | grant with the operation |
 | `RequestAccess` | Turn a consent into a grant. | per policy |
 | `GetSecret` | Release a secret. Never a key the core signs with (section 13). | grant or per policy |
-| `GetSecretFor` | `GetSecret`, with the name of the command the caller is about to start with the secret. The log repeats it as the caller's word. | grant or per policy |
-| `SshGenerate` | Have the core make an SSH key; returns its public half. | fresh password |
+| `GetSecretFor` | `GetSecret`, with the name of the command the caller is about to start with the secret. The audit log records the name as the caller's claim. | grant or per policy |
+| `SshGenerate` | Have the core make an SSH key. Returns its public half. | fresh password |
 | `SshList` | The SSH keys the core holds: label, public half, fingerprint. | |
 | `ListGrants`, `RevokeGrant` | | fresh password |
 | `AddGrant` | Let a program, named by the path of its executable, use an item or a collection without being asked. Direct channel only. | fresh password |
 | `GetPolicy`, `SetPolicy` | | fresh password |
-| `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
+| `AuditTail`, `AuditVerify` | Read the audit log. Check its chain. | |
 | `Check` | Read every row back and list what does not hold up. Changes nothing. | fresh password |
 | `Export` | Write a backup, or everything in the clear, into the file whose descriptor comes with the request. Direct channel only. | fresh password |
-| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request: an encrypted backup with its passphrase, or the same contents in the clear. Direct channel only. | fresh password |
+| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request. The file is an encrypted backup with its passphrase, or the same contents in the clear. Direct channel only. | fresh password |
 | `Subscribe` | Receive store events on this connection. | |
 | `StartConsent` | Ask the user to unlock the store, or for access to items. Returns a ticket at once. | |
 | `GetConsent` | A ticket's state, while it waits and for a minute after. | |
@@ -339,131 +459,210 @@ searching for it first.
 | `ListConsents` | Every request waiting for the user. | |
 | `AnswerConsent` | Answer a waiting request from a terminal. Direct channel only. | the password |
 
-"Fresh password" means a successful `Authenticate` or `Unlock` on the same
-connection within the last 60 seconds. A lock ends it on every connection.
+**Fresh password**
+
+"Fresh password" means a successful `Authenticate` or `Unlock` on the
+same connection within the last 60 seconds. A lock ends it on every
+connection.
+
+**Password throttle**
 
 Five wrong passwords or recovery codes within five minutes block further
-attempts until the oldest one ages out. Password checks run outside the
-core's lock, so a slow KDF never stalls other connections.
+attempts until the oldest one ages out.
 
-Events. `ConsentCompleted` goes to the connection that made the request,
-always. The rest go to connections that sent `Subscribe`: `Locked`,
-`Unlocked`, `ItemCreated`, `ItemChanged`, `ItemDeleted`, `CollectionCreated`,
-`CollectionChanged`, `CollectionDeleted`. Events are queued per connection
-and written by that connection's own thread between responses, so a client
-that stops reading holds up nobody else. A connection that falls 256 events
-behind is closed, and so learns that its picture of the store is stale.
+Password checks run outside the core's lock, so a slow KDF never stalls
+other connections.
+
+**Events**
+
+| Event | Sent to |
+|---|---|
+| `ConsentCompleted` | The connection that made the request, always. |
+| `Locked`, `Unlocked` | Connections that sent `Subscribe`. |
+| `ItemCreated`, `ItemChanged`, `ItemDeleted` | Connections that sent `Subscribe`. |
+| `CollectionCreated`, `CollectionChanged`, `CollectionDeleted` | Connections that sent `Subscribe`. |
+
+The core queues events per connection. Each connection's thread writes
+its events between responses, so a client that stops reading holds up
+nobody else. The core closes a connection that falls 256 events behind.
+The client learns from that that its picture of the store is stale.
 
 ### 5.4 Access states
 
-`Search`, `ListItems` and `GetItem` report one state per item, for the calling
-subject:
+`Search`, `ListItems` and `GetItem` report one state per item, for the
+calling subject.
 
 | State | Meaning | Secret Service mapping |
 |---|---|---|
 | `granted` | A grant or allow rule covers it. | unlocked |
-| `ask` | A decision is needed. | locked; `Unlock` returns a prompt |
-| `denied` | A deny rule matches. | locked; the prompt completes as dismissed |
-| `locked` | The collection key is not loaded. | locked; `Unlock` returns a prompt |
+| `ask` | A decision is needed. | locked. `Unlock` returns a prompt |
+| `denied` | A deny rule matches. | locked. The prompt completes as dismissed |
+| `locked` | The collection key is not loaded. | locked. `Unlock` returns a prompt |
 
-Items are never hidden. A client that sees no match assumes the secret does
-not exist and may overwrite it.
+The core never hides an item. A client that sees no match assumes the
+secret does not exist and may overwrite it.
 
 ### 5.5 Consent
 
-There are two consent levels, and no bare "click to allow":
+**Levels**
 
-- `password`: the core verifies the bytes by unwrapping the password keyslot.
-  Failed attempts are rate limited.
-- `touch`: the core talks to a FIDO2 token itself and requires user
-  verification. (Planned.)
+There are two consent levels. There is no bare "click to allow".
 
-A click can be produced by input injection on every current compositor, so it
-proves nothing and is not offered.
+| Level | How the core checks it | State |
+|---|---|---|
+| `password` | The core verifies the bytes by unwrapping the password keyslot. Failed attempts are rate limited. | implemented |
+| `touch` | The core talks to a FIDO2 token itself and requires user verification. | planned |
 
-Two ways to deliver a consent:
+A click can be produced by input injection on every current compositor.
+It proves nothing, so the core does not offer it.
 
-- **Inline** (implemented): a client with a terminal calls `Authenticate` with
-  the password. For the next 60 seconds that connection satisfies
-  password-level consent. This is sound in user mode because knowing the
-  password already means being able to decrypt the database.
-- **Prompted**: a client calls `StartConsent` and gets a ticket back at once.
-  The core queues the request and starts `vault-prompt` with one end of a
-  socket pair. The password typed there goes to the core, which checks it.
-  One prompt is shown at a time; the others wait their turn.
+**Delivery**
 
-A ticket ends in exactly one of three states, announced by `ConsentCompleted`:
+A consent reaches the core in one of two ways.
+
+Inline (implemented): a client with a terminal calls `Authenticate` with
+the password. For the next 60 seconds that connection satisfies
+password-level consent. This is sound in user mode because a program
+that knows the password can already decrypt the database.
+
+Prompted: a client calls `StartConsent` and gets a ticket back at once.
+The core queues the request and starts `vault-prompt` with one end of a
+socket pair. The password typed there goes to the core, and the core
+checks it. The core shows one prompt at a time. The others wait their
+turn.
+
+**Ticket states**
+
+A ticket ends in exactly one of three states. `ConsentCompleted`
+announces the state.
 
 | State | When |
 |---|---|
 | `granted` | The password was right. The grants exist, at the lifetime the user picked. |
 | `denied` | Policy rules the request out, or the requester became another program while the user was asked. Asking again will not help. |
-| `dismissed` | Everything else: the user said no, did not answer in two minutes, typed three wrong passwords; the requester withdrew, disconnected or exited; the store was locked; the prompter crashed. |
+| `dismissed` | Everything else. The user said no, did not answer in two minutes, or typed three wrong passwords. The requester withdrew, disconnected or exited. The store was locked. `vault-prompt` crashed. |
 
-How a request is handled:
+**Lifetimes on offer**
 
-- **What the user is offered.** The lifetimes on offer are those up to the
-  shortest of what the client asked for, what policy allows for the items,
-  and what the requester's class can hold. A packaged, system or sandboxed
-  program has "until the store locks" preselected; anything else the
-  shortest choice.
-- **A locked store.** A request for items made while the store is locked is
-  queued as it is. The password that answers it opens the store and gives
-  the access, so the user is asked once and not twice. Policy is sealed with
-  the store, so it is applied when the store opens; until then the prompt
-  has no item names to show and says so.
-- **The requester is checked again** when the password arrives. The grant
-  goes to what the process is at that moment, and only if that is still the
-  program the prompt named.
-- **Being turned down costs time.** After a request that got as far as the
-  screen ends without a grant, the same program (class and executable) has
-  to wait before it may ask again: 5 seconds, doubling each time up to 5
-  minutes, forgotten after a grant. At most 16 requests wait at once, 4 per
-  process, and asking for the same thing twice returns the same ticket.
-- **Wrong passwords** at the prompt count towards the same limit as
-  everywhere else.
-- **No prompter, or no display.** If the prompter cannot be started or
-  reports that it has nowhere to put a window, the request stays waiting.
-  `vaultctl consent list|allow|deny` answers it from a terminal, with the
-  password, on the direct channel. That also works while a prompt is up; the
-  prompt then closes.
-- **Which display.** The prompter gets a fixed list of variables from the
-  core's own environment (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` and
-  the like) and nothing else. Only when the core knows no display at all,
-  because it was started before the session, does it use the one the
-  requester named, and then only a Wayland socket name or a local X display
-  number, never a path or a host.
-- **The prompter** inherits its socket and no other descriptor. It never
-  holds keys and never touches the store. It is the binary installed next to
-  `vaultd`, never one found through `PATH`.
-- **A core that cannot start it.** In system mode the core is another user
-  and has no way to the owner's display. It then tells its subscribers that
-  a prompt is wanted (`PromptWanted`), and the front end, which runs in the
-  session, starts `vault-prompt --attach <socket>`. The prompt connects to
-  the core like any client and says `ShowConsent`; if a request is waiting,
-  the connection is the prompt's from then on and carries what the socket
-  pair carries otherwise. The core takes this only from the program it
-  would have started itself, which keeps other programs from holding up
-  the queue and is no defence: a program of the user's can start that very
-  binary, and can draw a prompt of its own in any case. If no prompt comes
-  within ten seconds the request waits for `vaultctl consent`, as with no
-  prompter at all. A prompt with nowhere to show a window says so on the
-  connection, with the same result.
-- **Where the prompt is shown.** On a compositor with the layer shell it is
-  a surface of the overlay layer that asks for the keyboard to itself, so a
-  window that opens while it is up does not get what is typed. Anywhere
-  else it is a window, and the compositor decides which window that is.
-  The overlay makes the real prompt dependable and is no defence: any
-  program can put up an overlay of its own.
+The prompt offers every lifetime up to the shortest of these three:
 
-What this does not solve: any program of the same user can draw an identical
-window and ask for the password, and can point a core it starts itself at a
-display of its choosing. That stays true until consent can be a hardware
+- what the client asked for,
+- what policy allows for the items,
+- what the requester's class can hold.
+
+For a packaged, system or sandboxed program the prompt preselects "until
+the store locks". For anything else it preselects the shortest choice.
+
+**Requests on a locked store**
+
+The core queues a request for items as it is while the store is locked.
+The password that answers the request opens the store and gives the
+access. The user is asked once.
+
+Policy is sealed with the store, so the core applies it when the store
+opens. Until then the prompt has no item names to show, and it says so.
+
+**The requester is checked again**
+
+The core inspects the requester again when the password arrives. The
+grant goes to what the process is at that moment. The core gives it only
+if that is still the program the prompt named.
+
+**Limits and back-off**
+
+| Limit | Value |
+|---|---|
+| Requests waiting at once | 16 |
+| Requests waiting per process | 4 |
+| Time to answer a prompt | two minutes |
+| Wrong passwords at one prompt | three |
+| Wait after a refused request | 5 seconds, doubling each time up to 5 minutes |
+
+- The wait applies after a request that reached the screen ends without
+  a grant. It applies to the same program (class and executable). A
+  grant resets it.
+- Asking for the same thing twice returns the same ticket.
+- Wrong passwords at the prompt count towards the password throttle
+  (5.3).
+
+**No prompt program, or no display**
+
+If the core cannot start `vault-prompt`, or `vault-prompt` reports that
+it has nowhere to put a window, the request stays waiting. You answer it
+from a terminal with the password, on the direct channel:
+
+```
+vaultctl consent list
+vaultctl consent allow
+vaultctl consent deny
+```
+
+This also works while a prompt is up. The prompt then closes.
+
+**Which display**
+
+`vault-prompt` gets a fixed list of variables from the core's
+environment (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` and the
+like) and nothing else.
+
+The core uses a display the requester named only when it knows no
+display at all, because it was started before the session. Then it
+accepts only a Wayland socket name or a local X display number, never a
+path or a host.
+
+**The prompt program**
+
+- `vault-prompt` inherits its socket and no other descriptor.
+- It never holds keys and never touches the store.
+- The core starts the binary installed next to `vaultd`, never one found
+  through `PATH`.
+
+**The prompt in system mode**
+
+In system mode the core runs as another user and cannot reach the
+owner's display. The front end starts the prompt instead.
+
+1. The core tells its subscribers that a prompt is wanted
+   (`PromptWanted`).
+2. The front end, which runs in the session, starts
+   `vault-prompt --attach <socket>`.
+3. The prompt connects to the core like any client and says
+   `ShowConsent`.
+4. If a request is waiting, the connection belongs to the prompt from
+   then on. It carries what the socket pair carries in user mode.
+
+The core accepts `ShowConsent` only from the program it would have
+started itself. This keeps other programs from holding up the queue. It
+is no defence. A program of the user's can start that same binary, and
+can draw its own prompt in any case.
+
+If no prompt connects within ten seconds, the request waits for
+`vaultctl consent`, as it does with no prompt program at all. A prompt
+with nowhere to show a window says so on the connection, with the same
+result.
+
+**Where the prompt is shown**
+
+On a compositor with the layer shell the prompt is a surface of the
+overlay layer that asks for exclusive keyboard focus. A window that
+opens while the prompt is up does not get what is typed.
+
+On any other compositor the prompt is a window, and the compositor
+decides which window that is.
+
+The overlay makes the real prompt dependable. It is no defence, because
+any program can put up its own overlay.
+
+**What consent does not solve**
+
+Any program of the same user can draw an identical window and ask for
+the password. It can also start its own core and point that core at a
+display of its choosing. This stays true until consent can be a hardware
 touch.
 
 ## 6. Grants
 
-A grant says: this subject may perform these operations on this object.
+A grant says that a subject may perform certain operations on an object.
 
 | Field | Values |
 |---|---|
@@ -474,11 +673,11 @@ A grant says: this subject may perform these operations on this object.
 | lifetime | `once`, `process`, `session`, `persistent` |
 | origin | `creator`, `consent`, `admin` |
 
-Rules:
+### Rules
 
-1. **A grant never names a PID.** `process` and `once` are bound to the pidfs
-   instance id and die with the process.
-2. **Longest lifetime by class:**
+1. A grant never names a PID. `process` and `once` grants are bound to
+   the pidfs instance id and die with the process.
+2. The class of the subject sets the longest lifetime.
 
    | Class | Longest lifetime |
    |---|---|
@@ -487,36 +686,46 @@ Rules:
    | `interpreter` | `process` |
    | `opaque` | `once` |
 
-3. **Creator owns.** The subject that creates an item receives a grant for it
-   with all three operations, at the longest lifetime its class allows. This
-   is what keeps prompts rare: a program reading back what it stored never
-   asks.
-4. `once` is consumed by the next `GetSecret` from that instance. A `once`
-   grant that does not cover reading is consumed by its first use instead,
-   so leave to change or delete an item once is good for one change.
-5. `session` and shorter grants live in memory only and end when the store
-   locks. `persistent` grants are stored encrypted, one row each.
-6. **What is brought over from another keyring has no creator**, and so no
-   grant: each program asks once for what used to be its own.
-7. **The password can name a program.** `AddGrant` takes the path of an
+3. The creator owns. The subject that creates an item receives a grant
+   for it with all three operations, at the longest lifetime its class
+   allows. This keeps prompts rare. A program that reads back what it
+   stored never asks.
+4. A `once` grant is consumed by the next `GetSecret` from that
+   instance. A `once` grant that does not cover reading is consumed by
+   its first use instead. A one-time consent to change or delete an item
+   is therefore good for one change.
+5. `session` and shorter grants live in memory only and end when the
+   store locks. `persistent` grants are stored encrypted, one row each.
+6. An item brought over from another keyring has no creator, and so no
+   grant. Each program asks once for the items it used to own.
+7. The password can name a program. `AddGrant` takes the path of an
    executable and gives the program found there a `persistent` grant of
-   origin `admin`: the package that owns the file where a package does, and
-   otherwise that exact file by its digest. It is refused for a script and
-   for a program that runs whatever it is handed, for the reason such
-   programs never keep a grant. Said again for the same program and object
-   it widens the grant it made.
+   origin `admin`.
+   - Where a package owns the file, the grant goes to that package.
+   - Otherwise the grant goes to that exact file, by its digest.
+   - The core refuses it for a script and for a program that runs
+     whatever it is handed, for the same reason that such programs never
+     keep a grant (section 15).
+   - A second `AddGrant` for the same program and object widens the
+     grant the first one made.
 
 ## 7. Policy
 
-Policy decides what happens when no grant matches. It is an ordered list of
-rules; the first match wins.
+Policy decides what happens when no grant matches. It is an ordered list
+of rules.
 
-Evaluation for an operation on an item:
+### Evaluation
 
-1. First matching rule with `action = "deny"` → `denied`.
-2. A matching grant → `granted`.
-3. First matching rule → its action.
-4. Built-in default: `ask` at `password` level, longest lifetime `once`.
+For an operation on an item, the core takes the first step that applies:
+
+1. A matching rule with `action = "deny"` gives `denied`. Any matching
+   deny rule counts, wherever it stands in the list.
+2. A matching grant gives `granted`.
+3. The first matching rule gives its action.
+4. The built-in default is `ask` at `password` level, longest lifetime
+   `once`.
+
+### Default policy
 
 ```toml
 # Default policy
@@ -542,47 +751,61 @@ max_lifetime = "once"
 notify = true
 ```
 
-Match keys: `subject.class`, `subject.package`, `subject.exe` (glob),
-`subject.app_id`, `object.collection`, `op`, `channel`. Actions: `allow`,
-`ask`, `deny`.
+### Match keys and actions
 
-- The keys that name an identity (`subject.package`, `subject.exe`,
-  `subject.app_id`) never match an `opaque` subject. Its executable path is
-  whatever its own mount namespace says, and an `allow` rule keyed on a path
-  must not be satisfiable that way. For the same reason `subject.package`
-  and `subject.exe` never match a `sandboxed` subject.
-- That cuts both ways: a `deny` rule keyed on an identity does not apply to
-  an `opaque` subject. A rule meant to keep something out is written on
-  class, collection or operation.
-- `subject.app_id` is satisfied by any program that builds a sandbox saying
-  so (section 4.3). An `allow` rule on it allows whoever takes that trouble.
-- `object.collection` takes ids and aliases. While the store is unlocked,
-  which collection has an alias is read from the collections' sealed
-  descriptions, not from the copy the database keeps in the clear for a
-  locked store.
-- `level = "touch"` is rejected until FIDO2 keyslots exist.
-- Storing a new item needs no consent, because it discloses nothing. A `deny`
-  rule on `write` still applies.
+| Match key | Notes |
+|---|---|
+| `subject.class` | |
+| `subject.package` | Never matches an `opaque` or `sandboxed` subject. |
+| `subject.exe` | Glob. Never matches an `opaque` or `sandboxed` subject. |
+| `subject.app_id` | Never matches an `opaque` subject. |
+| `object.collection` | Takes ids and aliases. |
+| `op` | |
+| `channel` | |
 
-Policy is stored inside the database as an authenticated blob and edited only
-through the core.
+Actions are `allow`, `ask` and `deny`.
+
+Identity keys and `opaque` subjects:
+
+- `subject.package`, `subject.exe` and `subject.app_id` name an
+  identity. They never match an `opaque` subject. The executable path of
+  an `opaque` subject is whatever its mount namespace says, and an
+  `allow` rule keyed on a path must not be satisfiable that way.
+- For the same reason `subject.package` and `subject.exe` never match a
+  `sandboxed` subject.
+- The same applies to `deny`. A `deny` rule keyed on an identity does
+  not apply to an `opaque` subject. Write a rule that must keep
+  something out on class, collection or operation.
+
+Other notes:
+
+- Any program that builds a sandbox with the right name satisfies
+  `subject.app_id` (section 4.3). An `allow` rule on it allows every
+  program that takes that trouble.
+- While the store is unlocked, the core reads which collection has an
+  alias from the collections' sealed descriptions. It does not use the
+  copy that the database keeps in the clear for a locked store.
+- The core rejects `level = "touch"` until FIDO2 keyslots exist.
+- Storing a new item needs no consent, because it discloses nothing. A
+  `deny` rule on `write` still applies.
+
+The policy is stored inside the database as an authenticated blob. It is
+edited only through the core.
 
 ### Metadata
 
 Each collection is `private` (the default) or `open`.
 
-- In a `private` collection a caller without a grant can still *find* an item
-  by presenting its exact attributes, and learns its id and access state. It
-  cannot read the label or the attributes, so it cannot enumerate which sites
-  and accounts are stored.
-- In an `open` collection labels and attributes are readable by every
-  same-user caller, as in today's keyrings.
+| Collection | What a same-user caller without a grant can do |
+|---|---|
+| `private` | Find an item by presenting its exact attributes, and learn its id and access state. It cannot read the label or the attributes, so it cannot enumerate which sites and accounts are stored. |
+| `open` | Read labels and attributes, as in today's keyrings. |
 
 ## 8. Storage
 
-One SQLite database in WAL mode at `<data-dir>/store.db`, mode 0600, and
-`<data-dir>/service.key`. Every sensitive column is encrypted by the core
-before it reaches SQLite.
+The store is one SQLite database in WAL mode at `<data-dir>/store.db`,
+mode 0600, and the file `<data-dir>/service.key`. The core encrypts
+every sensitive column before it reaches SQLite.
 
 ### 8.1 Key hierarchy
 
@@ -601,21 +824,36 @@ SK ──HKDF "index"──▶ IK   (blind attribute index)
 SK ──HKDF "audit"──▶ AK   (audit chain)
 ```
 
-- **MK** (master key): 32 random bytes, unwrapped at unlock.
-- **CK** (collection key): 32 random bytes per collection. A collection's
-  protection decides which keyslots can unwrap it: `login` (wrapped under MK)
-  or `gesture` (wrapped only under a hardware keyslot; planned).
-- **SK** (service key): 32 random bytes available before unlock, kept in
-  `service.key`. It protects no secrets. It lets the core match attributes
-  and write audit records while the store is locked.
+| Key | Name | What it is |
+|---|---|---|
+| MK | master key | 32 random bytes, unwrapped at unlock. |
+| CK | collection key | 32 random bytes per collection. |
+| SK | service key | 32 random bytes available before unlock, kept in `service.key`. |
 
-Primitives: XChaCha20-Poly1305 with random 24-byte nonces, HKDF-SHA256,
-HMAC-SHA256, Argon2id calibrated at setup to about half a second with a floor
-of 64 MiB. Every ciphertext binds the store id, a table tag and the row id
-as associated data, so a row cannot be moved to another row or another
-store. The descriptions of collections and items bind the row's version as
-well, which is stored beside them: that catches a ciphertext put under
-another version, not an older row put back whole (section 8.7).
+A collection's protection decides which keyslots can unwrap its CK:
+
+| Protection | CK is wrapped under | State |
+|---|---|---|
+| `login` | MK | implemented |
+| `gesture` | a hardware keyslot only | planned |
+
+SK protects no secrets. It lets the core match attributes and write
+audit records while the store is locked.
+
+Primitives:
+
+- XChaCha20-Poly1305 with random 24-byte nonces.
+- HKDF-SHA256.
+- HMAC-SHA256.
+- Argon2id, calibrated at setup to about half a second, with a floor of
+  64 MiB.
+
+Every ciphertext binds the store id, a table tag and the row id as
+associated data. A row cannot be moved to another row or another store.
+
+The descriptions of collections and items also bind the row's version,
+which is stored beside them. That catches a ciphertext put under another
+version. It does not catch an older row put back whole (section 8.7).
 
 ### 8.2 Schema
 
@@ -642,149 +880,231 @@ audit(seq, ts, record, mac)            -- mac = HMAC(AK, previous mac ‖ seq �
 ### 8.4 Whole changes
 
 A request that changes the store writes all of its rows in one SQLite
-transaction: an item, its search tags, the grant of the program that stored
-it and the audit record of all three are kept together or not at all. The
-same goes for deleting a collection with its items and their grants, moving
-an alias, changing the password, and an import. The audit record is written
-inside the transaction, so there is no change without its record.
+transaction. An item, its search tags, the creator's grant and the audit
+record of all three are kept together or not at all. The same goes for:
 
-If such a request fails after rows were written, the rows are taken back,
-and the core locks the store: what it holds in memory (grants, collection
-keys, the policy) may be ahead of the file, and the next unlock reads the
-file again.
+- deleting a collection with its items and their grants,
+- moving an alias,
+- changing the password,
+- an import.
 
-The database runs with `synchronous=FULL`, so a change that was answered is
-on disk. A test starts the core as a process, kills it with SIGKILL at
-random moments and checks what it left (README, Tests).
+The core writes the audit record inside the transaction, so there is no
+change without its record.
+
+If such a request fails after rows were written, the core takes the rows
+back and locks the store. What it holds in memory (grants, collection
+keys, the policy) may be ahead of the file, and the next unlock reads
+the file again.
+
+The database runs with `synchronous=FULL`, so a change that was answered
+is on disk. A crash test starts the core as a process, kills it with
+SIGKILL at random moments and checks what it left (see Tests in the
+README).
 
 ### 8.5 Formats and upgrades
 
-`meta.format` holds the format of the store. It is read before anything
-else when the file is opened, before the journal mode is set or a table is
-created:
+`meta.format` holds the format of the store. The core reads it before
+anything else when it opens the file, before it sets the journal mode or
+creates a table.
 
-- A format newer than this code is refused, and the file is left as it was.
-- An older format is brought up one step at a time. The file is first
-  checkpointed and copied to `store.db.format-N`; then every step and the
-  new format number are one transaction. A step that fails leaves the store
-  in its old format.
+- The core refuses a format newer than the code and leaves the file as
+  it was.
+- The core brings an older format up one step at a time. It first
+  checkpoints the file and copies it to `store.db.format-N`. Every step
+  and the new format number are then one transaction. A step that fails
+  leaves the store in its old format.
 - A step, once released, is never changed.
 
-Format 1 is the only one so far. Backup files and their contents have
-version numbers of their own, checked the same way.
+Format 1 is the only format. Backup files and their contents have
+separate version numbers, checked the same way.
 
 ### 8.6 Backups
 
-The core writes and reads backups itself, through a descriptor to a regular
-file that the client opened and passed with the request. The store is read
-in one piece under the core's lock; the key is made and the file written
-after the lock is released, so a slow disk holds up nobody. An encrypted
-backup is never in the clear outside the core. For the plain export the
-core writes CBOR into a memory file and `vaultctl` turns that into JSON.
+The core writes and reads backups itself. The client opens a regular
+file and passes its descriptor with the request.
+
+- The core reads the store in one piece under its lock. It makes the key
+  and writes the file after it releases the lock, so a slow disk holds
+  up nobody.
+- An encrypted backup is never in the clear outside the core.
+- For the plain export the core writes CBOR into a memory file, and
+  `vaultctl` turns that into JSON.
 
 An import adds collections and items by id and changes none that exist.
-Permissions in the backup are added when what they are for exists and the
-store has none for the same program and object. All of it is one
-transaction. [backup.md](backup.md) describes both files field by field.
+It adds a grant from the backup when the object of the grant exists and
+the store has no grant for the same program and object. All of it is one
+transaction.
+
+[backup.md](backup.md) describes both files field by field.
 
 ### 8.7 Known limits
 
-- **Rollback.** In user mode a same-user process can replace the database
-  with an older copy, undoing a revocation. It can also put back one older
-  row: a secret, a grant, a keyslot or the policy as the store once wrote
-  it still checks out. In system mode the files are not the user's to
-  touch, and this is gone.
-- **Deletion.** A same-user process can delete rows or the file (in user
-  mode). This is denial of service, not disclosure. Deleting the stored policy brings back
-  the default rules, which allow nothing without the password; grants are
-  separate rows and are not affected.
-- **Lockout.** A same-user process can keep the password throttle tripped by
-  guessing wrong on purpose. Denial of service again; restarting the core
-  clears it.
-- **Blind index.** Someone holding the database and `service.key` can test
-  guesses of attribute values offline. They learn nothing about labels or
-  secrets. Two items with the same attribute have the same tag, so the
-  database alone shows which items share an attribute, though not which.
-- **Questions.** Any program of the user's can dismiss a question that is
-  waiting, without the password, and several processes together can fill
-  the queue (16 waiting, 4 from one process) or take every connection.
-  Denial of service: the same program can stop the core outright.
-- **Who answers.** A client does not check what is listening on the core's
-  socket. In user mode the socket is in the user's runtime directory, and
-  whatever a program of the user's puts there is handed what the client
-  sends, the login password from the PAM module included. In system mode
-  the socket is in a directory of root's, and clients look nowhere else
-  once the system keeps the store (12.2).
-- **Copies in memory.** Keys and secrets are kept in memory that is wiped
-  and, where the kernel allows, hidden. Two kinds of intermediate copy are
-  not wiped: what the CBOR decoder buffers for a message with flattened
-  fields, and the big integers of the front end's key exchange.
+**Rollback**
+
+In user mode a same-user process can replace the database with an older
+copy, which undoes a revocation. It can also put back one older row. A
+secret, a grant, a keyslot or the policy as the store once wrote it
+still verifies. In system mode the user cannot touch the files, and this
+limit is gone.
+
+**Deletion**
+
+In user mode a same-user process can delete rows or the file. This is
+denial of service and discloses nothing. Deleting the stored policy
+brings back the default rules, which allow nothing without the password.
+Grants are separate rows and are not affected.
+
+**Lockout**
+
+A same-user process can keep the password throttle tripped by guessing
+wrong on purpose. This is denial of service. Restarting the core clears
+it.
+
+**Blind index**
+
+Someone who holds the database and `service.key` can test guesses of
+attribute values offline. They learn nothing about labels or secrets.
+Two items with the same attribute have the same tag, so the database
+alone shows which items share an attribute, though not which attribute.
+
+**Consent requests**
+
+Any program of the user's can dismiss a waiting consent request without
+the password. Several processes together can fill the queue (16 waiting,
+4 from one process) or take every connection. This is denial of service.
+The same program can stop the core outright.
+
+**Who answers**
+
+A client does not check what is listening on the core's socket. In user
+mode the socket is in the user's runtime directory. Whatever a program
+of the user's puts there receives what the client sends, including the
+login password from the PAM module. In system mode the socket is in a
+directory owned by root, and clients look nowhere else once the system
+keeps the store (12.2).
+
+**Copies in memory**
+
+The core keeps keys and secrets in memory that is wiped and, where the
+kernel allows, hidden. Two kinds of intermediate copy are not wiped:
+what the CBOR decoder buffers for a message with flattened fields, and
+the big integers of the front end's key exchange.
 
 ## 9. Audit
 
-Every release or refusal of a secret, every change to an item, collection,
-alias, grant, policy or password, and every unlock or authentication attempt,
-successful or not, produces a record: time, event, subject (class, package,
-executable, digest, instance, parent chain), object ids, operation, outcome,
-consent level, grant id and channel. Records never contain labels or secrets.
-Searches and metadata reads are not logged.
+### What is recorded
 
-A secret is released only after its record has been written.
+The core writes an audit record for:
+
+- every release or refusal of a secret,
+- every change to an item, collection, alias, grant, policy or password,
+- every unlock or authentication attempt, successful or not.
+
+The core does not log searches and metadata reads.
+
+A record holds time, event, subject (class, package, executable, digest,
+instance, parent chain), object ids, operation, outcome, consent level,
+grant id and channel. Records never contain labels or secrets.
+
+The core releases a secret only after it has written the record.
+
+### The chain and the journal
 
 - Records form an HMAC chain under AK, so edits and gaps are detectable.
-  Because AK comes from SK, the log can be written while the store is locked.
-- Each record is also sent to the journal. Journal files are not writable by
-  the user, so truncating the database log does not erase the copy.
-- In user mode SK is a file the user can read, so the chain catches accidents
-  and careless edits, not a same-user program that sets out to forge it. The
-  journal copy is the stronger record there.
-- `AuditVerify` checks the records that are there. It cannot tell that
+  AK comes from SK, so the core can write the audit log while the store
+  is locked.
+- The core also sends each record to the journal. The user cannot write
+  journal files, so truncating the database log does not erase the copy.
+- In user mode SK is a file the user can read. The chain catches
+  accidents and careless edits. It does not catch a same-user program
+  that sets out to forge it. The journal copy is the stronger record
+  there.
+- `AuditVerify` checks the records that are present. It cannot tell that
   records were cut off the end, or that the starting point in
-  `meta.audit_base` was moved forward: for that the log has to be compared
-  with the journal.
-- `notify` on a rule marks the record. Nothing is shown on the desktop yet.
-- Records older than a year are removed (`vaultd --audit-keep-days`; 0 keeps
-  everything), when the core starts and about daily after that. The number
-  and chain value of the last record removed are kept in `meta.audit_base`,
-  so the rest still verifies, and a record of the removal is appended.
+  `meta.audit_base` was moved forward. Detecting that takes a comparison
+  of the audit log with the journal.
 
-Planned: alarms for decoy items and for sweeps (many distinct secrets read by
-one subject in a short time), and desktop notifications.
+### Notification
+
+`notify` on a rule marks the record. Nothing is shown on the desktop
+yet.
+
+### Retention
+
+The core removes records older than a year. It does so when it starts
+and about daily after that.
+
+```
+vaultd --audit-keep-days <days>
+```
+
+A value of 0 keeps everything.
+
+The core keeps the number and chain value of the last record removed in
+`meta.audit_base`, so the rest still verifies. It appends a record of
+the removal.
+
+### Planned
+
+- Alarms for decoy items.
+- Alarms for sweeps (many distinct secrets read by one subject in a
+  short time).
+- Desktop notifications.
 
 ## 10. Secret Service front end
 
-`vault-session` owns `org.freedesktop.secrets` on the session bus and
+`vault-session` owns `org.freedesktop.secrets` on the session bus. It
 implements `org.freedesktop.Secret.Service`, `.Collection`, `.Item`,
 `.Session` and `.Prompt`, with both the `plain` and
-`dh-ietf1024-sha256-aes128-cbc-pkcs7` session algorithms. It holds no keys
-and makes no decisions. Each call is passed to the core on the relayed
-channel together with the caller's process, and the core decides for that
-process.
+`dh-ietf1024-sha256-aes128-cbc-pkcs7` session algorithms.
 
-**Who is calling.** For every sender the service asks the bus for
-`GetConnectionCredentials` and takes the `ProcessFD` from the answer: a pidfd
-the bus obtained from the client's socket, so it names the process that
-connected and cannot be a reused PID. It is kept for as long as the sender is
-on the bus. A sender for which the bus gives no pidfd is refused.
+The front end holds no keys and makes no decisions. It passes each call
+to the core on the relayed channel together with the caller's process,
+and the core decides for that process.
 
-**No object tree.** Nothing about the store is kept in the service. A call
-names a path, the path says what it is about, and the answer is put together
-from what the core says at that moment for that caller. Dispatch is by hand,
-without the D-Bus library's object server, because the same object has to
-answer differently to different callers.
+### Caller identity
 
-**Paths.** A collection is `/org/freedesktop/secrets/collection/<id>` and an
-item is `<collection>/<item id>`, ids in lower-case hex. The same collection
-answers at `aliases/<alias>`, and the default collection also answers at
-`collection/login`, which some clients hard-code. Paths the service hands out
-are always the ones made from ids.
+For every sender the front end asks the bus for
+`GetConnectionCredentials` and takes the `ProcessFD` from the answer.
+That is a pidfd the bus obtained from the client's socket. It names the
+process that connected and cannot be a reused PID.
 
-**Lock state is per caller.** A collection is locked when the store is. An
-item is locked for a caller when that caller has no grant to read it, so two
-clients can see different values of `Item.Locked` for one item. Changes of an
-item's lock state are sent to the one client they are true for, as
-`PropertiesChanged` carrying the new value. They are never sent as an
-invalidation: libsecret keeps reading its cached value after one.
+The front end keeps the pidfd for as long as the sender is on the bus.
+It refuses a sender for which the bus gives no pidfd.
+
+### No object tree
+
+The front end keeps nothing about the store. A call names a path, the
+path says what the call is about, and the front end builds the answer
+from what the core says at that moment for that caller.
+
+Dispatch is by hand, without the D-Bus library's object server, because
+the same object has to answer differently to different callers.
+
+### Paths
+
+| Object | Path |
+|---|---|
+| Collection | `/org/freedesktop/secrets/collection/<id>` |
+| Item | `<collection>/<item id>` |
+| Collection by alias | `aliases/<alias>` |
+| Default collection | also `collection/login`, which some clients hard-code |
+
+Ids are lower-case hex. The paths the front end hands out are always the
+ones made from ids.
+
+### Lock state per caller
+
+A collection is locked when the store is. An item is locked for a caller
+when that caller has no grant to read it. Two clients can therefore see
+different values of `Item.Locked` for one item.
+
+The front end sends a change of an item's lock state only to the client
+it is true for, as `PropertiesChanged` carrying the new value. It never
+sends an invalidation, because libsecret keeps reading its cached value
+after one.
+
+### Calls
 
 | D-Bus call | Core call | Notes |
 |---|---|---|
@@ -794,159 +1114,246 @@ invalidation: libsecret keeps reading its cached value after one.
 | `Service.Lock` | `Lock` | Naming any collection locks the store. Items alone change nothing. |
 | `Collection.CreateItem` | `CreateItem` | The creator's grant makes the item readable at once. |
 | `Item.SetSecret`, setting `Label`, `Attributes`, `Type` | `UpdateItem` | |
-| `Item.Delete` | `DeleteItem` | Without a grant: a prompt for leave to delete, once. |
+| `Item.Delete` | `DeleteItem` | Without a grant: a prompt for consent to delete, once. |
 | `Service.CreateCollection` | `CreateCollection` | Only the alias `default` may be asked for, and a collection that has it is returned as it is. On a locked store: a prompt. |
 | `Prompt.Prompt` | `StartConsent` | The core shows its own prompt. The window id is ignored. |
 | `Prompt.Dismiss`, a client leaving the bus | `CancelConsent` | |
 
-**Writes that need consent are held.** `CreateItem` with `replace` that hits
-an item the caller may not write, `SetSecret` and setting a property are not
-answered with an error or a prompt object. The reply waits while the core
-asks the user for leave to write that one item, and then carries the result,
-or `IsLocked` if the user said no. `SetSecret` and `Properties.Set` have no
-way to return a prompt, and of the clients that get one from `CreateItem`,
-python's secretstorage ignores it and reports success. Reads are not held:
-clients are written to get `IsLocked` and to unlock, and one that lists
-everything would otherwise raise a prompt per item.
+### Held writes
 
-**What the bus cannot do.** `Collection.Delete`, moving an alias with
-`SetAlias` and renaming a collection answer `NotSupported`. In the core these
-need a password presented on the same connection, which a relayed connection
-cannot do, and they change what every other client sees. They are done with
-`vaultctl`.
+The front end holds the reply to a write that needs consent. This
+applies to:
 
-**Errors.** `locked` and `needs_consent` become
-`org.freedesktop.Secret.Error.IsLocked`; `not_found` becomes `NoSuchObject`;
-`denied` becomes `org.freedesktop.DBus.Error.AccessDenied`; `invalid`, which
-is also what a store that was never set up answers, `InvalidArgs`;
-`rate_limited` `LimitsExceeded`; `unsupported` `NotSupported`; anything else,
-and a core that cannot be reached, `Failed`.
+- `CreateItem` with `replace` that hits an item the caller may not
+  write,
+- `SetSecret`,
+- setting a property.
 
-**Limits.** 32 sessions and 8 unanswered requests per client, 256 items per
-call, 512 calls waiting in all. A prompt object nobody starts goes after five
-minutes.
+The front end does not answer these with an error or a prompt object.
+The reply waits while the core asks the user for consent to write that
+one item. It then carries the result, or `IsLocked` if the user said no.
 
-Requirements that come from reading and running clients:
+The reasons:
 
-1. **Reply to every method call at once**, except the held writes above and
-   the wait for `Prompt.Completed`. Chromium gives up on a call after a few
-   seconds.
-2. **The `locked` array contains true matches only.** libsecret unlocks the
+- `SetSecret` and `Properties.Set` have no way to return a prompt.
+- Of the clients that get a prompt from `CreateItem`, python's
+  secretstorage ignores it and reports success.
+
+The front end does not hold reads. Clients are written to get `IsLocked`
+and then unlock, and a client that lists everything would otherwise
+raise a prompt per item.
+
+### Not available on the bus
+
+These calls answer `NotSupported`:
+
+- `Collection.Delete`,
+- moving an alias with `SetAlias`,
+- renaming a collection.
+
+In the core they need a password presented on the same connection, which
+a relayed connection cannot do. They also change what every other client
+sees. Use `vaultctl` for them.
+
+### Errors
+
+| Core error | D-Bus error |
+|---|---|
+| `locked`, `needs_consent` | `org.freedesktop.Secret.Error.IsLocked` |
+| `not_found` | `NoSuchObject` |
+| `denied` | `org.freedesktop.DBus.Error.AccessDenied` |
+| `invalid` (also the answer of a store that was never set up) | `InvalidArgs` |
+| `rate_limited` | `LimitsExceeded` |
+| `unsupported` | `NotSupported` |
+| anything else, and a core that cannot be reached | `Failed` |
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Sessions per client | 32 |
+| Unanswered requests per client | 8 |
+| Items per call | 256 |
+| Calls waiting in all | 512 |
+| Lifetime of a prompt object nobody starts | five minutes |
+
+### Requirements from clients
+
+These come from reading and running clients.
+
+1. Reply to every method call at once, except the held writes above and
+   the wait for `Prompt.Completed`. Chromium gives up on a call after a
+   few seconds.
+2. The `locked` array contains true matches only. libsecret unlocks the
    first entry and reads it.
-3. **Never hide an item.**
-4. **`Completed` is the first signal a client receives after it starts a
-   prompt.** go-keyring takes whatever signal arrives first as the prompt's
-   result, so the notice that an item's lock state changed is sent after it.
-5. **Keep attributes byte-identical on import.** Chromium finds its storage
+3. Never hide an item.
+4. `Completed` is the first signal a client receives after it starts a
+   prompt. go-keyring takes whatever signal arrives first as the
+   prompt's result, so the front end sends the notice that an item's
+   lock state changed after it.
+5. Keep attributes byte-identical on import. Chromium finds its storage
    key by schema and attributes.
 
 ### 10.1 The portal for sandboxed programs
 
-A Flatpak app without access to the Secret Service keeps its secrets in a
-file of its own, encrypted with a key it gets from the desktop portal. The
-portal asks a backend for that key, and `vault-session` is one: it owns
-`org.freedesktop.impl.portal.desktop.vaultd` and answers
-`org.freedesktop.impl.portal.Secret.RetrieveSecret` at
-`/org/freedesktop/portal/desktop`.
+A Flatpak app without access to the Secret Service keeps its secrets in
+a file that it encrypts with a key from the desktop portal. The portal
+asks a backend for that key. `vault-session` is such a backend.
 
-The key is an ordinary item in the default collection, 64 random bytes,
-carrying the attributes GNOME's keyring uses for the same thing
-(`xdg:schema=org.freedesktop.portal.Secret`, `app_id=<id>`). It is created
-for, and so belongs to, whoever called: the portal. No caller is trusted for
-being the portal. A program that calls the backend itself gets a key made for
-it under its own identity, and can read the portal's only through a prompt
-like any other item. Among the items that match, only one the caller can
-already read is used, so an item planted under the same attributes is never
-handed to an app as its key.
+| | |
+|---|---|
+| Bus name | `org.freedesktop.impl.portal.desktop.vaultd` |
+| Object path | `/org/freedesktop/portal/desktop` |
+| Method | `org.freedesktop.impl.portal.Secret.RetrieveSecret` |
 
-While the store is locked the request waits, and all waiting requests of one
-caller share a single unlock prompt. The portal can withdraw a request by
-closing its handle.
+The key is an ordinary item in the default collection. It is 64 random
+bytes and carries the attributes GNOME's keyring uses for the same
+purpose (`xdg:schema=org.freedesktop.portal.Secret`, `app_id=<id>`).
 
-The session bus is reachable by the attacker, so everything arriving on this
-path is attribution-grade in both modes. Secrets that need more belong in a
-gesture-protected collection or behind a broker endpoint.
+The front end trusts no caller for being the portal.
+
+- The key is created for the caller, and so belongs to the caller. In
+  normal use that is the portal.
+- A program that calls the backend itself gets a key made for it under
+  its own identity. It can read the portal's key only through a prompt,
+  like any other item.
+- Among the items that match, the backend uses only one the caller can
+  already read. An item planted under the same attributes is never
+  handed to an app as its key.
+
+While the store is locked the request waits. All waiting requests of one
+caller share a single unlock prompt. The portal can withdraw a request
+by closing its handle.
+
+The attacker can reach the session bus, so everything that arrives on
+this path is attribution-grade in both modes. Secrets that need more
+belong in a gesture-protected collection or behind a broker endpoint.
 
 ### 10.2 Reading another keyring
 
-`vaultctl import --from-secret-service` is the front end's interface used
-from the other side: a client of whatever owns `org.freedesktop.secrets`
-at that moment. It opens a session, encrypted where the keyring offers it
-and plain where not, asks the keyring to unlock what is locked and waits
-for its prompt, and reads every collection and item. The collection a
-keyring keeps for one login (`session`) is left out. What cannot be read
-is listed and does not stop the rest. A keyring that is vaultd's own
-front end is refused.
+```
+vaultctl import --from-secret-service
+```
 
-What was read goes to the core as the contents of a backup, in the clear,
-in a memory file: one `Import`, so one transaction. Three things differ
-from a restore:
+This command uses the Secret Service interface from the client side. It
+talks to whatever owns `org.freedesktop.secrets` at that moment.
 
-- **Ids are worked out, not carried.** An item's id is a hash of its
-  collection, label, attributes and creation time, and a collection's of
-  its object path. Reading the same keyring again therefore adds only what
-  is new in it, and changing a secret over there does not change the item
-  here.
-- **The keyring's default collection becomes the store's.** Programs look
-  for their items there. Other collections come over under their labels.
-- **An item the store already holds another item for, with exactly the
-  same attributes, stays out.** That one was stored after the switch, and
-  a program that finds its item by attributes must not find the old one
-  next to it.
+What it does:
 
-Nothing that comes over carries a grant. One exception is offered, not
-taken, for items that are keys to something their program encrypted
-itself, because such a program does not wait to be let in:
+1. Opens a session. The session is encrypted where the keyring offers
+   that, and plain where it does not.
+2. Asks the keyring to unlock what is locked and waits for its prompt.
+3. Reads every collection and item.
+4. Sends what it read to the core as the contents of a backup, in the
+   clear, in a memory file. That is one `Import`, so one transaction.
 
-- the key a Chromium-family browser encrypts its profile with (recognised
-  by its schema and `application` attribute): refused, the browser carries
-  on without it and destroys what it cannot decrypt
-  ([compat.md](compat.md));
-- the keys of sandboxed programs (schema `org.freedesktop.portal.Secret`):
-  the portal backend hands out only a key its caller can already read
-  (10.1), so without a grant the portal is given a new key, which does not
-  open the keyring file the program encrypted under the old one.
+The importer leaves out the collection a keyring keeps for one login
+(`session`). It lists what it cannot read and carries on with the rest.
+It refuses a keyring that is vaultd's own front end.
 
-For these the importer offers an `AddGrant` for the installed executable
-of the browser or of the desktop portal.
+**Differences from a restore**
 
-### 10.3 KWallet's own interface
+- The importer computes ids. An item's id is a hash of its collection,
+  label, attributes and creation time. A collection's id is a hash of
+  its object path. Reading the same keyring again therefore adds only
+  what is new in it. Changing a secret in the other keyring does not
+  change the item in the store.
+- The keyring's default collection becomes the store's default
+  collection. Programs look for their items there. Other collections
+  come over under their labels.
+- The importer skips an item when the store already holds another item
+  with exactly the same attributes. That item was stored after the
+  switch, and a program that finds its item by attributes must not find
+  the old one next to it.
+
+**Grants for imported items**
+
+Nothing that comes over carries a grant. The importer offers one
+exception and does not apply it unasked. The exception is for items that
+are keys to something their program encrypted itself, because such a
+program does not wait to be let in.
+
+| Item | Recognised by | What happens without a grant |
+|---|---|---|
+| The key a Chromium-family browser encrypts its profile with | schema and `application` attribute | The browser is refused, carries on without the key and destroys what it cannot decrypt ([compat.md](compat.md)). |
+| The keys of sandboxed programs | schema `org.freedesktop.portal.Secret` | The portal backend hands out only a key its caller can already read (10.1). The portal gets a new key, which does not open the keyring file the program encrypted under the old one. |
+
+For these items the importer offers an `AddGrant` for the installed
+executable of the browser or of the desktop portal.
+
+### 10.3 KWallet's interface
 
 KDE's programs, and Chromium and python-keyring on Plasma, do not speak
-the Secret Service: they call `org.kde.KWallet` on `org.kde.kwalletd6`
-(or `5`). From Frameworks 6.14 KDE's own daemon passes entries on to
-whoever provides the Secret Service; before that, and where it is not
-installed, nobody answers. Started with `--kwallet`, the front end takes
-both names (never from a daemon that has them) and serves the interface
-at `/modules/kwalletd6` and `/modules/kwalletd5`.
+the Secret Service. They call `org.kde.KWallet` on `org.kde.kwalletd6`
+(or `5`).
 
-An entry is an item laid out the way KDE's daemon lays it out when it
-stores through the Secret Service, so the two can follow each other:
-`server` is the folder, `user` the key, `type` one of `plaintext`, `map`
-(a JSON object of strings) and `base64`; the schema is
-`org.qt.keychain`. A wallet is a collection, and the one KDE calls the
-network wallet, `kdewallet`, is the default collection.
+From Frameworks 6.14 KDE's daemon passes entries on to whoever provides
+the Secret Service. Before that version, and where KDE's daemon is not
+installed, nobody answers those calls.
 
-The caller is known the way a Secret Service caller is, and the rules are
-the same: a program reads and changes its own entries without a question
-and is asked for anything else, while the call waits. Calls that return
-many entries at once never ask and return what the caller may already
-use. A handle belongs to the bus connection that opened the wallet and
-ends with it, and when the store locks.
+```
+vault-session --kwallet
+```
 
-Not served: changing a wallet's password and deleting a wallet, which are
-the store's own business (`vaultctl`), and wallets in files (`openPath`).
+With this option the front end takes both bus names and serves the
+interface at `/modules/kwalletd6` and `/modules/kwalletd5`. It never
+takes a name from a daemon that holds it.
+
+**Entries and wallets**
+
+An entry is an item. Its layout matches what KDE's daemon writes when it
+stores through the Secret Service, so each can read what the other
+wrote.
+
+| Item field | KWallet meaning |
+|---|---|
+| attribute `server` | the folder |
+| attribute `user` | the key |
+| attribute `type` | one of `plaintext`, `map` (a JSON object of strings) and `base64` |
+| schema | `org.qt.keychain` |
+
+A wallet is a collection. The wallet KDE calls the network wallet,
+`kdewallet`, is the default collection.
+
+**Access**
+
+The front end identifies the caller the way it identifies a Secret
+Service caller, and the rules are the same.
+
+- A program reads and changes the entries it stored without a prompt.
+- For anything else the user is asked, while the call waits.
+- Calls that return many entries at once never ask. They return what the
+  caller may already use.
+- A handle belongs to the bus connection that opened the wallet. It ends
+  with that connection, and when the store locks.
+
+**Not served**
+
+- Changing a wallet's password and deleting a wallet. These are store
+  operations, done with `vaultctl`.
+- Wallets in files (`openPath`).
 
 ## 11. Unlock, locking and enrolment
 
-`vaultctl init` creates the store, a password keyslot and a recovery
-keyslot. The recovery code is shown once. `vaultctl unlock --recovery` opens
-the store with it and `vaultctl passwd` then sets a new password.
+```
+vaultctl init
+```
+
+This creates the store, a password keyslot and a recovery keyslot. It
+shows the recovery code once.
+
+```
+vaultctl unlock --recovery
+vaultctl passwd
+```
+
+The first command opens the store with the recovery code. The second
+then sets a new password.
 
 ### 11.1 Unlock at login
 
 The store password is meant to be the login password, as with
-gnome-keyring. `pam_vaultd.so` carries the one to the other:
+gnome-keyring. `pam_vaultd.so` carries the login password to the store.
 
 | PAM step | What the module does |
 |---|---|
@@ -954,334 +1361,485 @@ gnome-keyring. `pam_vaultd.so` carries the one to the other:
 | `session` | Waits up to two seconds for the socket, which appears with the user's service manager, and opens the store with the kept password. |
 | `password` | After the login password has been changed, changes the store's from the old one to the new one. Without both (root setting a password) it does nothing, and the store keeps its old password. |
 
-The module runs inside the login manager, usually as root, so it is built to
-do nothing there that can go wrong for a login:
+The module runs inside the login manager, usually as root. It is built
+so that nothing it does can break a login.
 
-- It never speaks the core protocol. It starts `vaultctl` in a child process
-  that first gives up every privilege (groups, gid, uid of the user being
-  logged in), closes every descriptor it inherited and keeps an environment
-  of one variable. The password goes down a pipe to the child's standard
-  input and nowhere else.
-- The child gets a deadline (five seconds unless configured) and is killed
-  when it passes.
-- Every entry point returns `PAM_IGNORE`. A wrong password, a missing core,
-  a hung helper and a store that was never created all end the same way:
-  the login goes on and the store stays locked, to be opened on first use
-  through a prompt.
-- `vaultctl unlock --if-locked` is what it runs, so a store that is already
-  open is left alone and a mistyped screen-lock password is not counted
+- It never speaks the core protocol. It starts `vaultctl` in a child
+  process.
+- The child first gives up every privilege (groups, gid, uid of the user
+  being logged in), closes every descriptor it inherited and keeps an
+  environment of one variable.
+- The password goes down a pipe to the child's standard input and
+  nowhere else.
+- The child gets a deadline (five seconds unless configured) and is
+  killed when it passes.
+- Every entry point returns `PAM_IGNORE`. A wrong password, a missing
+  core, a hung helper and a store that was never created all end the
+  same way. The login goes on and the store stays locked. A prompt opens
+  it on first use.
+- The module runs `vaultctl unlock --if-locked`. A store that is already
+  open is left alone, and a mistyped screen-lock password is not counted
   against the store.
-- It is written not to panic (the lints that forbid unwrapping, indexing and
-  unchecked arithmetic are errors in that crate): the release profile aborts
-  on a panic, and an abort would take the login manager with it.
+- It is written not to panic. The lints that forbid unwrapping, indexing
+  and unchecked arithmetic are errors in that crate. The release profile
+  aborts on a panic, and an abort would take the login manager with it.
 
 A login without a password (autologin, a fingerprint) gives the module
 nothing to carry. The store stays locked until first use.
 
 ### 11.2 Locking
 
-The core locks when told to and when it stops. It learns of nothing by
-itself: rule 2 keeps it off every bus. `vault-session` does the telling,
-on a connection of its own to the core so it works whatever else the
-service is busy with, and gives the core three seconds to answer:
+The core locks when told to and when it stops. It learns of no session
+event itself, because rule 2 (section 3) keeps it off every bus.
+
+`vault-session` tells the core to lock. It uses a separate connection to
+the core for this, so locking works whatever else the front end is busy
+with. It gives the core three seconds to answer.
 
 | When | How it is noticed |
 |---|---|
-| Before suspend or hibernate | logind's `PrepareForSleep`. The service holds a delay lock so the machine waits until the keys are gone, then lets go. |
-| Logout | logind's `SessionRemoved`, when the user is left with no session (state `lingering`, `closing` or `offline`). On most machines logging out also stops the user's services and the core with them; this is for users whose services are kept running. In system mode the core's unit is stopped once the user's service manager has stopped (`PartOf=`, `Before=user@<uid>.service`). |
-| The service is stopped | `SIGTERM`, `SIGINT` or `SIGHUP`, which is what the service manager sends when a graphical session ends. |
-| The session bus goes away | The service's connection closes. |
+| Before suspend or hibernate | logind's `PrepareForSleep`. The front end holds a delay lock so the machine waits until the keys are gone, then lets go. |
+| Logout | logind's `SessionRemoved`, when the user is left with no session (state `lingering`, `closing` or `offline`). On most machines logging out also stops the user's services and the core with them. This case is for users whose services are kept running. In system mode the core's unit is stopped once the user's service manager has stopped (`PartOf=`, `Before=user@<uid>.service`). |
+| The front end is stopped | `SIGTERM`, `SIGINT` or `SIGHUP`, which is what the service manager sends when a graphical session ends. |
+| The session bus goes away | The front end's connection closes. |
 
-Another service taking the bus name does not lock the store: that is a
-replacement, not an end. `--keep-open-on-sleep` and `--keep-open-on-exit`
-turn the first and the other three off.
+Another service that takes the bus name does not lock the store. That is
+a replacement and the session has not ended.
 
-Because it is what locks before sleep, the service is started with the
+| Option | Effect |
+|---|---|
+| `--keep-open-on-sleep` | Turns off the lock before suspend or hibernate. |
+| `--keep-open-on-exit` | Turns off the other three. |
+
+**When the front end starts**
+
+The front end locks the store before sleep, so it is started with the
 user's services and not on first use. It may then be running before any
-display exists and may outlive the session it started in, so where a prompt
-is shown is looked up when one is needed: the display variables in the
-environment of the user's service manager, which a session keeps current,
-over the ones the service started with.
+display exists, and it may outlive the session it started in.
 
-After a resume the store is locked and the screen is too. Unlocking the
-screen runs the locker's PAM stack, and the `auth` step above opens the
+The front end therefore looks up where to show a prompt when one is
+needed. It prefers the display variables in the environment of the
+user's service manager, which a session keeps current, over the ones it
+started with.
+
+**After a resume**
+
+After a resume the store is locked and so is the screen. Unlocking the
+screen runs the locker's PAM stack, and the `auth` step (11.1) opens the
 store with the same password.
 
-Locking when the screen locks or after idle time is not built in. It is one
-line for the desktop's idle tool, `vaultctl lock`, for those who want it.
+**Screen lock and idle**
 
-Not locked: a second session of the same user (a console next to the
-desktop) keeps the user logged in, so logging out of one of them leaves the
-store open.
+Locking when the screen locks or after idle time is not built in. If you
+want it, have the desktop's idle tool run one command:
+
+```
+vaultctl lock
+```
+
+**Not locked**
+
+A second session of the same user (a console next to the desktop) keeps
+the user logged in. Logging out of one of them leaves the store open.
 
 ### 11.3 Planned
 
-FIDO2 keyslots using `hmac-secret` with user verification, and import from
-the running Secret Service provider.
+FIDO2 keyslots using `hmac-secret` with user verification.
 
 ## 12. System mode
 
-Off unless root turns it on, for one user at a time: `vaultd-system on
-USER`. `vaultd-system off USER` goes back. The store moves between the two
-as the files it is.
+System mode is off unless root turns it on, for one user at a time.
+
+```
+vaultd-system on USER
+vaultd-system off USER
+```
+
+The second command goes back to user mode. The store moves between the
+two modes as plain files.
 
 | Aspect | User mode | System mode |
 |---|---|---|
-| Core runs as | the user | a system user that is this store's alone (`vaultd-<uid>`), one core for each store owner (`vaultd@<uid>.service`), started by its socket |
-| Socket | `/run/user/<uid>/vaultd/core.sock`, in a directory of the user's | `/run/vaultd/<uid>.sock`, in a directory of root's; the socket itself is the owner's, mode 0600 |
-| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, that system user's |
+| Core runs as | the user | a system user that belongs to this store alone (`vaultd-<uid>`), one core for each store owner (`vaultd@<uid>.service`), started by its socket |
+| Socket | `/run/user/<uid>/vaultd/core.sock`, in a directory owned by the user | `/run/vaultd/<uid>.sock`, in a directory owned by root. The socket itself is owned by the store's owner, mode 0600 |
+| Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, owned by that system user |
 | Who is answered | the user | the store's owner and nobody else, root included |
 | Native clients | `direct` channel | the same |
 | Front end | the user's, `relayed` channel | the same |
-| Prompter | started by the core | started by the front end, connects to the core (5.5) |
+| Prompt program | started by the core | started by the front end, connects to the core (5.5) |
 | Protocol, storage format, password | | the same |
 
 ### 12.1 Seeing the owner's programs
 
 The core decides by what a caller is: the file it runs, its package, its
-sandbox. The kernel shows those things of a process (`/proc/<pid>/exe` and
-the rest) to the process's own user, and to nobody else without
-`CAP_SYS_PTRACE`. That capability would show the core every process on the
-machine, so it is not used.
+sandbox. The kernel shows those things of a process (`/proc/<pid>/exe`
+and the rest) to the process's own user, and to nobody else without
+`CAP_SYS_PTRACE`. That capability would show the core every process on
+the machine, so the core does not use it.
 
-What the kernel goes by is the reader's file-system identity, and that
-belongs to a thread. When the core starts with `--owner`, four threads take
-the owner's (`setfsuid`, `setfsgid`), which is the one thing the core needs
-`CAP_SETUID` and `CAP_SETGID` for. Those threads inspect callers and read
-the files callers run, and do nothing else. Then every thread gives up
-every capability and sets `no_new_privs`, before the first request is read.
-There is no way back: the test that shows the boundary also shows that no
-thread holds or can regain a capability, on threads started later as well.
+**Reading as the owner**
 
-The rest of the core, the threads that hold keys and talk to clients
-included, has nothing of the owner's. A caller is told apart exactly as in
-user mode: the same class and the same matcher, so a grant made in one mode
-holds in the other.
+The kernel checks the reader's file-system identity, and that identity
+belongs to a thread.
 
-The unit gives the two capabilities as ambient ones and nothing else, with
-a bounding set that holds only them and the one the file capability asks
-for. It sets `NoNewPrivileges=`, allows no address family but `AF_UNIX` and
-no IP traffic, and has the usual restrictions that work by system call
-filter. It has none of the settings that give a service its own view of
+1. The core starts with `--owner`.
+2. Four threads take the owner's file-system identity (`setfsuid`,
+   `setfsgid`). This is the only thing the core needs `CAP_SETUID` and
+   `CAP_SETGID` for.
+3. Those threads inspect callers and read the files callers run. They do
+   nothing else.
+4. Every thread then gives up every capability and sets `no_new_privs`,
+   before the core reads the first request.
+
+There is no way back. The test that shows the boundary also shows that
+no thread holds or can regain a capability, including threads started
+later.
+
+The rest of the core has nothing of the owner's. That includes the
+threads that hold keys and talk to clients.
+
+The core tells a caller apart exactly as in user mode, with the same
+class and the same matcher. A grant made in one mode holds in the other.
+
+**The unit**
+
+- It gives the two capabilities as ambient ones and nothing else.
+- Its bounding set holds only those two and the one the file capability
+  asks for.
+- It sets `NoNewPrivileges=`.
+- It allows no address family but `AF_UNIX` and no IP traffic.
+- It has the usual restrictions that work by system call filter.
+
+The unit has none of the settings that give a service a separate view of
 files or processes (`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`,
-`ProtectProc=`, `PrivateUsers=`): the core has to see the owner's programs
-where the owner runs them.
+`ProtectProc=`, `PrivateUsers=`). The core has to see the owner's
+programs where the owner runs them.
 
 ### 12.2 What it takes away
 
-Of what a program of the user's can do in user mode (section 1):
+System mode removes the following from what a program of the user's can
+do in user mode (section 1).
 
-- **Copy the encrypted store, or the service key.** The files are another
-  user's, in a directory it cannot enter. An offline guess at the password
-  needs them.
-- **Roll the store back, put back an old row, delete it.** The same.
-- **Stop, pause or trace the core, or read its memory.** A process of
-  another user: no signals, no tracing, nothing of it in `/proc`.
-- **Stand in for the core.** The unit is root's. The socket is in
-  `/run/vaultd`, where only root makes anything, and once there is a
-  store in `/var/lib/vaultd/<uid>` the user's clients and the PAM module
-  look at `/run/vaultd/<uid>.sock` and nowhere else, also while that core
-  is stopped. So the login password is handed to the system's core or to
-  nothing. The user's own units carry a condition and do not start.
+| What the program could do | Why it no longer can |
+|---|---|
+| Copy the encrypted store, or the service key | The files belong to another user, in a directory the program cannot enter. An offline guess at the password needs them. |
+| Roll the store back, put back an old row, delete the store | The same. |
+| Stop, pause or trace the core, or read its memory | The core is a process of another user. The program can send it no signals, cannot trace it and sees nothing of it in `/proc`. |
+| Stand in for the core | See below. |
+
+A program cannot stand in for the core for these reasons:
+
+- The unit belongs to root.
+- The socket is in `/run/vaultd`, where only root creates anything.
+- Once there is a store in `/var/lib/vaultd/<uid>`, the user's clients
+  and the PAM module look at `/run/vaultd/<uid>.sock` and nowhere else.
+  This holds while that core is stopped as well. The login password is
+  therefore handed to the system's core or to nothing.
+- The units in the user's service manager carry a condition and do not
+  start.
 
 ### 12.3 What it leaves
 
-- **The password is still everything.** A program that draws a window like
-  the prompt and gets the password typed into it can then ask the core for
-  whatever it likes. The prompt runs as the user, where the display is,
-  and a program of the user's can watch or replace it. This ends when
-  consent can be a touch on a hardware key that the core talks to itself.
-- **Identity is as good as its source** (4.3). The message bus still names
-  whoever opened a connection, a sandbox is still what it says it is, and
-  the front end is still a program of the user's that can be started with
-  a library preloaded into it.
-- **A program that holds a grant can be used.** Another program of the same
+- The password is still everything. A program that draws a window like
+  the prompt and gets the password typed into it can then ask the core
+  for whatever it likes. The prompt runs as the user, where the display
+  is, and a program of the user's can watch or replace it. This ends
+  when consent can be a touch on a hardware key that the core talks to
+  itself.
+- Identity is as good as its source (4.3). The message bus still names
+  whoever opened a connection. A sandbox's identity is still
+  self-declared. The front end is still a program of the user's that can be started with a
+  library preloaded into it.
+- A program that holds a grant can be used. Another program of the same
   user can trace it, or change what it loads, and ask in its name.
-- **The bus name.** The front end can be pushed off
-  `org.freedesktop.secrets` and another program can take the name.
-- **Denial of service through the protocol.** Wrong guesses on purpose to
-  trip the throttle, a full queue of questions, dismissing a question that
-  waits (8.7). Not by stopping the core any more.
-- **Root.**
+- The bus name. The front end can be pushed off
+  `org.freedesktop.secrets`, and another program can take the name.
+- Denial of service through the protocol. This covers wrong guesses on
+  purpose to trip the throttle, a full queue of consent requests, and
+  dismissing a waiting consent request (8.7). Stopping the core is no
+  longer possible.
+- Root.
 
 ### 12.4 A core that was broken into
 
-Suppose a request makes the core do what it was not written to. What that
-core has:
+Suppose a request makes the core do what it was not written to do. Such
+a core has the following.
 
-- The store it keeps, with the keys if it is open. As in user mode.
-- **The owner's files, to read and to write**, through the four threads
-  that read as the owner. They are not confined to reading: Landlock, which
-  would do it, also forbids a thread to look at any process outside its
-  own domain, and looking at other processes is what these threads are
-  for. So such a core can do to the owner's files what a program of the
-  owner's can, and to the owner's processes what one could through
-  `/proc`. That is what the user-mode core has, and no more.
-- No capability, no way to one, no network.
-- **Nothing of another user's store.** Each store's core runs as a system
-  user made for that store (`vaultd-<uid>`, which `vaultd-system on` makes
-  and `off` removes). The files of another store are not its to read,
-  remove or put back, and the core that keeps them is not its to signal
-  or look into. `tests/system-mode.sh` turns the mode on for two users and
-  tries each of these as the one core's user against the other's.
+- The store it keeps, with the keys if the store is open. This is the
+  same as in user mode.
+- The owner's files, to read and to write, through the four threads that
+  read as the owner. See below.
+- No capability, no way to get one, and no network.
+- Nothing of another user's store. See below.
+
+**The owner's files**
+
+The four threads are not confined to reading. Landlock could confine
+them, but it also forbids a thread to look at any process outside its
+domain, and looking at other processes is the purpose of these threads.
+
+A core that was broken into can therefore do to the owner's files what a
+program of the owner's can, and to the owner's processes what such a
+program could through `/proc`. The user-mode core has the same, and no
+more.
+
+**Other stores**
+
+Each store's core runs as a system user made for that store
+(`vaultd-<uid>`). `vaultd-system on` creates the user and `off` removes
+it.
+
+- The core cannot read, remove or put back the files of another store.
+- The core cannot signal or look into the core that keeps another store.
+
+`tests/system-mode.sh` turns the mode on for two users and tries each of
+these as one core's user against the other's.
 
 ### 12.5 Limits
 
-- A caller that runs under another group than the owner's own (`newgrp`,
-  `sg`) cannot be looked at and is `opaque`. `--owner-group` names the
-  group if it is not the one the user database has.
-- A program that runs as another user than the owner, a setuid one
-  included, is not answered.
-- Tried on Arch (Linux 7.3, systemd 262), in a container that runs the
-  machine's own service manager. Not tried: a machine with SELinux
-  enforcing, `/proc` mounted with `hidepid=`, a home directory on a
-  network file system, and a real desktop session, which is the trial's.
+- The core cannot inspect a caller that runs under a group other than
+  the owner's group (`newgrp`, `sg`). Such a caller is `opaque`.
+  `--owner-group` names the group if it is not the one in the user
+  database.
+- The core does not answer a program that runs as a user other than the
+  owner. This includes a setuid program.
+- System mode is tested on Arch (Linux 7.3, systemd 262). It is untested
+  on a machine with SELinux enforcing, with `/proc` mounted with
+  `hidepid=`, and with a home directory on a network file system.
 
-## 13. Keys the core signs with, and helpers
+## 13. Signing keys and helpers
 
-A secret that is released is a copy in another program's memory, and from
-there on the store has nothing to say about it. For two kinds of secret
-there is something better than releasing.
+A secret that is released is a copy in another program's memory. From
+then on the store has no say over it. An SSH key does not have to be
+released: the core signs with it (13.1). The two helpers do release
+secrets, each to one narrow use (13.2, 13.3).
 
 ### 13.1 SSH keys
 
-A private key in `~/.ssh` is read by every program the user runs. The same
-key kept as an ordinary item is safe until the first program is allowed to
-read it, which then has the key. So the core keeps SSH keys as items of a
-type of their own (`application/vnd.vaultd.ssh-key`, in a private collection
-with the alias `ssh`) and is an SSH agent itself:
+Every program the user runs can read a private key in `~/.ssh`. The same
+key kept as an ordinary item is safe until the first program is allowed
+to read it. That program then has the key.
 
-- **The key goes in and does not come out.** `SshGenerate` makes one in the
-  core; `ssh-add` hands one over through the agent. `GetSecret` on a key is
-  refused whoever asks, with a grant or with the password. `CreateItem` and
-  `UpdateItem` can neither make a key nor change one, so no program can
-  swap a key for one it knows. A backup holds the keys, encrypted like the
-  rest; the plain export holds them in the clear, which is what it is for.
-- **The agent is a second socket**, `ssh-agent.sock` beside the core's own
-  (`/run/vaultd/<uid>.ssh-agent.sock` in system mode), speaking the
-  OpenSSH agent protocol. It serves three requests: list the keys, sign,
-  and take a key in. Removing, locking, constraints and extensions are
-  answered with a failure. A message over 256 KiB ends the connection.
-- **Who is asking** is settled as on the core's socket: from the kernel,
-  for the process on the other end, inspected again for each request.
-  That is `ssh`, `git`'s `ssh-keygen`, or whatever else opened the socket.
-- **Signing is a read of the key's item.** The same grants, policy, prompt,
-  lifetimes and log. "Allow until the store locks" for `/usr/bin/ssh` is
-  the usual choice; "once" asks for every connection.
-- **What the signature is for** is read from what is to be signed, where it
-  has a known shape: a login names the user, and a signature made with
-  `ssh-keygen -Y sign` (git's commits) names its namespace. The prompt, the
-  list of waiting requests and the log say so. It is the requester's own
-  bytes, shown as such: cleaned of control characters and cut to a line.
-- **A locked store is not a failure** to an agent's client, which would go
-  on to the next key or give up. Listing asks for the store to be opened
-  and waits; signing asks once for both opening and allowing. A client
-  that hangs up withdraws its request.
+The core therefore keeps SSH keys as items of a separate type and acts
+as an SSH agent itself.
 
-Ed25519 only. RSA and ECDSA keys are refused when offered: one algorithm
-with no parameters to get wrong, and the one current OpenSSH makes by
-default. Keys on hardware tokens (`sk-`) are not held either.
+| | |
+|---|---|
+| Item type | `application/vnd.vaultd.ssh-key` |
+| Collection | private, with the alias `ssh` |
+| Algorithm | Ed25519 only |
 
-What it is worth: a grant to `ssh` is a grant to whoever can run `ssh`, in
-the sense of 4.3. Any program of the user's can start `ssh` and be logged
-in somewhere, while the grant lasts. It cannot take the key away with it,
-it cannot use it once the store is locked, and each use is in the log
-with what it was for. A program that connects to the agent itself is its
-own subject and is asked.
+**The key goes in and does not come out**
+
+- `SshGenerate` makes a key in the core. `ssh-add` hands one over
+  through the agent.
+- The core refuses `GetSecret` on a key for every caller, with a grant
+  or with the password.
+- `CreateItem` and `UpdateItem` can neither make a key nor change one,
+  so no program can swap a key for one it knows.
+- A backup holds the keys, encrypted like the rest. The plain export
+  holds them in the clear, as a plain export is meant to.
+
+**The agent socket**
+
+The agent is a second socket that speaks the OpenSSH agent protocol.
+
+| Mode | Path |
+|---|---|
+| User mode | `ssh-agent.sock` beside the core's socket |
+| System mode | `/run/vaultd/<uid>.ssh-agent.sock` |
+
+- It serves three requests: list the keys, sign, and take a key in.
+- It answers removing, locking, constraints and extensions with a
+  failure.
+- A message over 256 KiB ends the connection.
+
+**Caller identity**
+
+The core identifies the caller as on its own socket. The kernel names
+the process on the other end, and the core inspects it again for each
+request. That process is `ssh`, `git`'s `ssh-keygen`, or whatever else
+opened the socket.
+
+**Signing**
+
+Signing is a read of the key's item. The same grants, policy, prompt,
+lifetimes and audit log apply. "Allow until the store locks" for
+`/usr/bin/ssh` is the usual choice. "Once" asks for every connection.
+
+The core reads the purpose of the signature from the data to be signed,
+where that data has a known shape:
+
+- a login names the user,
+- a signature made with `ssh-keygen -Y sign` (git's commits) names its
+  namespace.
+
+The prompt, the list of waiting requests and the audit log show the
+purpose. It comes from the requester's bytes and is shown as such, with
+control characters removed and cut to one line.
+
+**A locked store**
+
+A locked store is not a failure to an agent's client. A failure would
+make the client go on to the next key or give up.
+
+- Listing asks for the store to be opened and waits.
+- Signing asks once for both opening and allowing.
+- A client that hangs up withdraws its request.
+
+**Key types**
+
+The agent holds Ed25519 keys only. It refuses RSA and ECDSA keys when
+they are offered. Ed25519 is one algorithm with no parameters to get
+wrong, and current OpenSSH makes it by default. The agent does not hold
+keys on hardware tokens (`sk-`) either.
+
+**What it is worth**
+
+A grant to `ssh` is a grant to whoever can run `ssh`, in the sense of
+4.3. Any program of the user's can start `ssh` and be logged in
+somewhere, while the grant lasts.
+
+Such a program cannot take the key away with it. It cannot use the key
+once the store is locked. Each use is in the audit log with its purpose.
+
+A program that connects to the agent itself is a separate subject and is
+asked.
 
 ### 13.2 git's credential helper
 
 `git-credential-vaultd` speaks git's credential protocol to the core on
-the direct channel. It is a program of its own because of what it does
-not do: it answers only about items it stored, one for each protocol,
-host, optional path and user name (`service=git` and those as attributes,
-in the default collection). Those items are its own by the creator rule,
-so git is not asked about what git stored. `vaultctl`, which hands out
-anything to whoever runs it, could not be given that standing.
+the direct channel.
 
-It is worth what `git-credential-libsecret` through the front end is
-worth, without the message bus in between: any program can run git, or
-the helper, and be given a password git stored. The passwords are in no
-file, the store has to be open, and every read is in the log. Where the
-remote takes a key, 13.1 is the stronger thing.
+The helper answers only about items it stored. It stores one item for
+each protocol, host, optional path and user name, in the default
+collection, with `service=git` and those four as attributes. The creator
+rule makes those items the helper's, so git is not asked about what git
+stored.
 
-A helper with nothing to say prints nothing and git asks the user: when
-the store cannot be reached, holds nothing for the remote, or is locked
-and is not opened in the two minutes the helper waits. `store` and
-`erase` do nothing on a locked store. `erase` forgets a password only if
-it is the one git says was refused.
+This narrow scope is why the helper is a separate program. `vaultctl`
+hands out anything to whoever runs it, so it could not be given that
+standing.
+
+**What it is worth**
+
+The helper is worth what `git-credential-libsecret` through the front
+end is worth, without the message bus in between. Any program can run
+git, or the helper, and be given a password git stored.
+
+What it does give: the passwords are in no file, the store has to be
+open, and every read is in the audit log. Where the remote takes a key,
+13.1 is stronger.
+
+**When the helper has no answer**
+
+A helper with nothing to say prints nothing, and git asks the user. This
+happens when:
+
+- the store cannot be reached,
+- the store holds nothing for the remote,
+- the store is locked and is not opened in the two minutes the helper
+  waits.
+
+`store` and `erase` do nothing on a locked store. `erase` forgets a
+password only if it is the one git says was refused.
 
 ### 13.3 A command started with secrets
 
-`vaultctl run -e NAME=ITEM -- command` reads the secrets with
-`GetSecretFor` and replaces itself with the command, the secrets in its
-environment: in no argument, where every program could read them, and in
-no file. It is `vaultctl`, so it holds no grant and the password is asked
-every time. The log has the command's name as vaultctl gave it. A job
-that runs unattended is given a grant for its own program instead.
+```
+vaultctl run -e NAME=ITEM -- command
+```
 
-An environment is readable by the user's other programs through `/proc`
-unless the command is closed to them. This keeps a secret off the disk
-and out of the shell's history; it does not hide it from a program that
-goes looking while the command runs.
+`vaultctl run` reads the secrets with `GetSecretFor` and replaces itself
+with the command, with the secrets in its environment.
+
+- The secrets are in no argument, where every program could read them,
+  and in no file.
+- The caller is `vaultctl`, so it holds no grant and the password is
+  asked every time.
+- The audit log has the command's name as `vaultctl` gave it.
+- A job that runs unattended is given a grant for its own program
+  instead.
+
+The user's other programs can read an environment through `/proc` unless
+the command is closed to them. `vaultctl run` keeps a secret off the
+disk and out of the shell's history. It does not hide the secret from a
+program that goes looking while the command runs.
 
 ## 14. Roadmap
 
-| Stage | Contents | State |
-|---|---|---|
-| Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
-| Desktop integration | `vault-prompt`, `vault-session`, PAM unlock, import from other keyrings | done |
-| Data safety | backup and restore, check, plain export, format upgrades, crash tests | done |
-| Brokers | SSH agent served by the core, git's credential helper, a command started with secrets (section 13); KWallet's own interface (10.3) | done |
-| Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
-| System mode | the core as a system user, per store owner; `vaultd-system` | done; the first run on a real desktop is the trial's |
+What is done and what is planned is in [roadmap.md](roadmap.md).
 
 ## 15. Decisions
 
-Questions that were open while designing, and how they were settled.
+Questions that were open during design, and how they were settled.
 
-**Search while locked.** Kept, through the blind index. The alternative, a
-locked store that reports no matches, makes clients overwrite credentials.
+### Search while locked
+
+Kept, through the blind index. The alternative is a locked store that
+reports no matches, and that makes clients overwrite credentials.
+
 The index leaks equality of guessed attribute values to someone who has
-both the database and the service key, and which items share an attribute
-to someone who has the database.
+both the database and the service key. It leaks which items share an
+attribute to someone who has the database.
 
-**Metadata visibility.** Private by default (section 7). Lookup by exact
-attributes still works for everyone, which is all Secret Service clients need
-before they hold a grant; enumeration of labels and attributes does not.
+### Metadata visibility
 
-**No click-level consent.** A click proves nothing against input injection.
-With the creator rule and package-matched grants, prompts are rare enough
-that asking for the password, or a touch once a token is enrolled, is
-tolerable.
+Private by default (section 7). Lookup by exact attributes still works
+for everyone, which is all Secret Service clients need before they hold
+a grant. Enumeration of labels and attributes does not work without a
+grant.
 
-**Per-caller lock state on D-Bus.** `Locked` is computed per sender. Changes
-are signalled to that sender only and never broadcast.
+### No click-level consent
 
-**No grants for scripts.** An interpreter loads code from user-writable
-places without any help from the attacker (user site-packages, `NODE_PATH`,
-shell startup files), so "this interpreter running this script" is not an
-identity. Interpreters are capped at `process` lifetime. Scripts that need
-secrets unattended should go through a broker helper.
+A click proves nothing against input injection. With the creator rule
+and package-matched grants, prompts are rare enough that asking for the
+password is tolerable. The same goes for a touch, once a token is
+enrolled.
 
-**Framing.** Length-prefixed CBOR, not Varlink or JSON, so secrets travel as
-byte strings and never pass through string types that are hard to zeroize.
+### Per-caller lock state on D-Bus
 
-**No helper between a program and the system's core.** The first plan for
-system mode had native clients go through a setgid helper, which would
-have told the core who started it. The kernel already says who wrote each
-request (4.1), across users as well, so a program talks to the system's
-core over the same socket and is identified the same way. What the core
-lacked as another user was sight of the caller, and that is what 12.1 is
-about.
+`Locked` is computed per sender. Changes are signalled to that sender
+only and never broadcast.
 
-**Reading as the owner, not `CAP_SYS_PTRACE`.** The capability would have
-let the core look at every process on the machine and trace it, for as
-long as it runs. Reading as the owner takes two capabilities for the
-first moments only and shows the core nothing the owner's own programs do
-not see.
+### No grants for scripts
 
-**Hardening checks.** Both assumptions were tested on the development
-machine (Linux 7.3, `fs.suid_dumpable=2`, `ptrace_scope=1`): a
-file-capability binary is shielded from its own user as described in section
-3, and `memfd_secret` is enabled.
+An interpreter loads code from user-writable places without any help
+from the attacker (user site-packages, `NODE_PATH`, shell startup
+files). "This interpreter running this script" is therefore no identity.
+
+Interpreters are capped at `process` lifetime. Scripts that need secrets
+unattended should go through a broker helper.
+
+### Framing
+
+Length-prefixed CBOR. Varlink and JSON were rejected. With CBOR, secrets
+travel as byte strings and never pass through string types that are hard
+to zeroize.
+
+### No helper between a program and the system's core
+
+A setgid helper for native clients was considered for system mode. It
+would have told the core who started it.
+
+The kernel already says who wrote each request (4.1), across users as
+well. A program therefore talks to the system's core over the same
+socket and is identified the same way. What the core lacked as another
+user was sight of the caller, and 12.1 provides that.
+
+### Reading as the owner, without `CAP_SYS_PTRACE`
+
+The capability would have let the core look at every process on the
+machine and trace it, for as long as the core runs.
+
+Reading as the owner takes two capabilities for the first moments only.
+It shows the core nothing that the owner's programs do not see.
+
+### Hardening checks
+
+Two assumptions were verified on Linux 7.3 with `fs.suid_dumpable=2` and
+`ptrace_scope=1`:
+
+- a file-capability binary is shielded from its own user as described in
+  section 3,
+- `memfd_secret` is enabled.
