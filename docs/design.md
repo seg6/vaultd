@@ -85,6 +85,7 @@ Non-goals:
 | `vaultctl` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
+| `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
 
 Rules that keep system mode possible:
 
@@ -654,13 +655,87 @@ The session bus is reachable by the attacker, so everything arriving on this
 path is attribution-grade in both modes. Secrets that need more belong in a
 gesture-protected collection or behind a broker endpoint.
 
-## 11. Unlock and enrolment
+## 11. Unlock, locking and enrolment
 
-- `vaultctl init` creates the store, a password keyslot and a recovery
-  keyslot. The recovery code is shown once.
-- Planned: a PAM module that hands the login password to the core; FIDO2
-  keyslots using `hmac-secret` with user verification; import from the
-  running Secret Service provider.
+`vaultctl init` creates the store, a password keyslot and a recovery
+keyslot. The recovery code is shown once. `vaultctl unlock --recovery` opens
+the store with it and `vaultctl passwd` then sets a new password.
+
+### 11.1 Unlock at login
+
+The store password is meant to be the login password, as with
+gnome-keyring. `pam_vaultd.so` carries the one to the other:
+
+| PAM step | What the module does |
+|---|---|
+| `auth` | Takes the password PAM already has. If the user's core socket exists (a screen being unlocked), opens the store with it now. Otherwise keeps it for the next step, in memory that is wiped when PAM is done. |
+| `session` | Waits up to two seconds for the socket, which appears with the user's service manager, and opens the store with the kept password. |
+| `password` | After the login password has been changed, changes the store's from the old one to the new one. Without both (root setting a password) it does nothing, and the store keeps its old password. |
+
+The module runs inside the login manager, usually as root, so it is built to
+do nothing there that can go wrong for a login:
+
+- It never speaks the core protocol. It starts `vaultctl` in a child process
+  that first gives up every privilege (groups, gid, uid of the user being
+  logged in), closes every descriptor it inherited and keeps an environment
+  of one variable. The password goes down a pipe to the child's standard
+  input and nowhere else.
+- The child gets a deadline (five seconds unless configured) and is killed
+  when it passes.
+- Every entry point returns `PAM_IGNORE`. A wrong password, a missing core,
+  a hung helper and a store that was never created all end the same way:
+  the login goes on and the store stays locked, to be opened on first use
+  through a prompt.
+- `vaultctl unlock --if-locked` is what it runs, so a store that is already
+  open is left alone and a mistyped screen-lock password is not counted
+  against the store.
+- It is written not to panic (the lints that forbid unwrapping, indexing and
+  unchecked arithmetic are errors in that crate): the release profile aborts
+  on a panic, and an abort would take the login manager with it.
+
+A login without a password (autologin, a fingerprint) gives the module
+nothing to carry. The store stays locked until first use.
+
+### 11.2 Locking
+
+The core locks when told to and when it stops. It learns of nothing by
+itself: rule 2 keeps it off every bus. `vault-session` does the telling,
+on a connection of its own to the core so it works whatever else the
+service is busy with, and gives the core three seconds to answer:
+
+| When | How it is noticed |
+|---|---|
+| Before suspend or hibernate | logind's `PrepareForSleep`. The service holds a delay lock so the machine waits until the keys are gone, then lets go. |
+| Logout | logind's `SessionRemoved`, when the user is left with no session (state `lingering`, `closing` or `offline`). On most machines logging out also stops the user's services and the core with them; this is for users whose services are kept running. |
+| The service is stopped | `SIGTERM`, `SIGINT` or `SIGHUP`, which is what the service manager sends when a graphical session ends. |
+| The session bus goes away | The service's connection closes. |
+
+Another service taking the bus name does not lock the store: that is a
+replacement, not an end. `--keep-open-on-sleep` and `--keep-open-on-exit`
+turn the first and the other three off.
+
+Because it is what locks before sleep, the service is started with the
+user's services and not on first use. It may then be running before any
+display exists and may outlive the session it started in, so where a prompt
+is shown is looked up when one is needed: the display variables in the
+environment of the user's service manager, which a session keeps current,
+over the ones the service started with.
+
+After a resume the store is locked and the screen is too. Unlocking the
+screen runs the locker's PAM stack, and the `auth` step above opens the
+store with the same password.
+
+Locking when the screen locks or after idle time is not built in. It is one
+line for the desktop's idle tool, `vaultctl lock`, for those who want it.
+
+Not locked: a second session of the same user (a console next to the
+desktop) keeps the user logged in, so logging out of one of them leaves the
+store open.
+
+### 11.3 Planned
+
+FIDO2 keyslots using `hmac-secret` with user verification, and import from
+the running Secret Service provider.
 
 ## 12. System mode (planned)
 

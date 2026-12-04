@@ -20,9 +20,11 @@ what is and is not claimed.
 Early. The core, the `vaultctl` command line, the consent prompt and the
 Secret Service front end work, and programs such as `secret-tool`, git,
 `gh`, Chromium and Flatpak apps use the store unmodified
-([docs/compat.md](docs/compat.md) has what each one does). There is no unlock
-at login yet, no backup, no import from another keyring and no hardware
-keys. Do not keep secrets in it that you cannot afford to lose.
+([docs/compat.md](docs/compat.md) has what each one does). A PAM module
+opens the store with the login password, and the store locks before the
+machine sleeps and at logout. There is no backup yet, no import from another
+keyring and no hardware keys. Do not keep secrets in it that you cannot
+afford to lose.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
@@ -91,13 +93,23 @@ install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service \
     dist/systemd/vault-session.service -t /usr/lib/systemd/user
 install -Dm644 dist/dbus/*.service -t /usr/share/dbus-1/services
 install -Dm644 dist/portal/vaultd.portal -t /usr/share/xdg-desktop-portal/portals
-systemctl --user enable --now vaultd.socket
+install -Dm755 target/release/libpam_vaultd.so /usr/lib/security/pam_vaultd.so
+systemctl --user enable --now vaultd.socket vault-session.service
 ```
 
-The bus starts `vault-session` when a program first asks for the Secret
-Service, provided no other keyring is installed to answer for that name.
-For Flatpak apps that get their key through the portal, add the line in
-`dist/portal/vaultd-portals.conf` to your portal configuration.
+`vault-session` takes `org.freedesktop.secrets`, so no other keyring may be
+set up to answer for that name. It runs from the start of your session
+because it is also what locks the store before the machine sleeps and when
+you log out. For Flatpak apps that get their key through the portal, add the
+line in `dist/portal/vaultd-portals.conf` to your portal configuration.
+
+To have logging in open the store, give it the password you log in with
+(`vaultctl passwd`) and add the lines in
+[dist/pam/vaultd.example](dist/pam/vaultd.example) to the PAM file of your
+login manager, and the `auth` line to the one of your screen locker. The
+module cannot fail or hold up a login: whatever goes wrong, the store stays
+locked and asks on first use. Changing your login password with `passwd`
+then changes the store's with it.
 
 The file capability is what makes the kernel start the core non-dumpable, so
 other programs of the same user cannot attach to it or read its memory. The
@@ -113,9 +125,11 @@ it. The core starts the `vault-prompt` that sits next to it and no other.
 | `crates/vaultctl` | command line client |
 | `crates/vault-prompt` | the window that asks for consent |
 | `crates/vault-session` | the Secret Service front end and the portal backend |
+| `crates/pam-vaultd` | the PAM module that opens the store at login |
 | `dist/systemd` | user units for the core's socket and the front end |
 | `dist/dbus` | bus activation for the front end |
 | `dist/portal` | the portal backend's description and the setting that selects it |
+| `dist/pam` | the lines for PAM service files |
 | `docs/design.md` | design, threat model and decisions |
 | `docs/compat.md` | what real programs do with vaultd |
 
@@ -133,4 +147,8 @@ own, started with `dbus-daemon`, by a client in the test and by
 `secret-tool`, python-keyring and `git-credential-libsecret` where they are
 installed. They expect Linux 6.13 or later (`PIDFD_GET_INFO`), a mounted
 `/proc` and a bus that reports `ProcessFD` (dbus 1.15.8 or dbus-broker 34).
-No test opens a window or touches the session bus.
+The PAM module is loaded by the real libpam (one that has
+`pam_start_confdir`) from a service file in a temporary directory, with a
+module from this repository standing in for the one that asks for the
+password, so it needs no root and no file in `/etc`. logind is played by the
+test. No test opens a window or touches the session or system bus.
