@@ -1,17 +1,19 @@
-//! The socket: one thread per connection, one request at a time on each.
+//! The socket: one thread per connection, one request at a time on each,
+//! with events for the client sent in between.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use vaultd_proto::frame;
-use vaultd_proto::{Channel, ErrorBody, ErrorCode, Outcome, Request, Response};
+use vaultd_proto::{Channel, ErrorBody, ErrorCode, EventFrame, Outcome, Request, Response};
 
 use crate::core::{Caller, Core, Session};
 use crate::error::{Error, Result};
+use crate::events::{self, Sink};
 use crate::subject::{self, Subject};
 
 const MAX_CONNECTIONS: usize = 128;
@@ -94,9 +96,44 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
     // The process that called connect(). Whoever holds the socket later, this
     // is who the connection is attributed to.
     let peer = subject::peer_pidfd(sock)?;
-    let mut session = Session::default();
+    let mut session = Session::new(Sink::new()?);
+    let result = converse(sock, peer.as_fd(), core, &mut session);
+    core.disconnect(&session);
+    result
+}
 
-    while let Some(request) = frame::recv(sock)? {
+/// Answers requests and passes on events until the client leaves.
+///
+/// This thread is the only writer the socket has: the core queues events and
+/// they are sent from here, between requests, so a response is never
+/// interleaved with one and a client that stops reading stalls nobody else.
+fn converse(
+    sock: BorrowedFd<'_>,
+    peer: BorrowedFd<'_>,
+    core: &Core,
+    session: &mut Session,
+) -> io::Result<()> {
+    loop {
+        for event in session.sink().take() {
+            frame::send(sock, &frame::encode(&EventFrame { event })?, None)?;
+        }
+        if session.sink().overflowed() {
+            // Events were lost, and with them the client's picture of the
+            // store. It finds out by being disconnected.
+            return Ok(());
+        }
+        let mut fds = [
+            events::pollfd(sock),
+            events::pollfd(session.sink().wake_fd()),
+        ];
+        events::poll(&mut fds, -1)?;
+        if fds[0].revents == 0 {
+            continue;
+        }
+
+        let Some(request) = frame::recv(sock)? else {
+            return Ok(());
+        };
         let Ok(Request { id, call }) = frame::decode::<Request>(&request.payload) else {
             let body = ErrorBody::new(ErrorCode::Invalid, "malformed request");
             let reply = frame::encode(&Response {
@@ -104,13 +141,13 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
                 outcome: Outcome::Err(body),
             })?;
             frame::send(sock, &reply, None)?;
-            break;
+            return Ok(());
         };
         let method = call.name();
 
         // Inspected again for every request: the process may have exec'd
         // something else since the last one.
-        let peer_subject = core.inspector().inspect(peer.as_fd());
+        let peer_subject = core.inspector().inspect(peer);
         let forwarded = match (&request.fd, session.channel()) {
             (Some(fd), Channel::Relayed) => Some((core.inspector().inspect(fd.as_fd()), fd)),
             _ => None,
@@ -123,14 +160,14 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
             },
             None => Caller {
                 subject: &peer_subject,
-                pidfd: peer.as_fd(),
+                pidfd: peer,
                 relayer: None,
             },
         };
 
         let result = admit(&peer_subject)
             .and_then(|()| admit(caller.subject))
-            .and_then(|()| core.dispatch(&mut session, &caller, call));
+            .and_then(|()| core.dispatch(session, &caller, call));
         let outcome = match result {
             Ok(reply) => Outcome::Ok(reply),
             Err(err) => {
@@ -143,5 +180,4 @@ fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
         let reply = frame::encode(&Response { id, outcome })?;
         frame::send(sock, &reply, None)?;
     }
-    Ok(())
 }

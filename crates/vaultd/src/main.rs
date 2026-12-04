@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
 use vaultd::{secmem, server};
 
@@ -18,6 +19,10 @@ usage: vaultd [options]
 
   --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock)
   --data-dir DIR           keep the store here (default: ~/.local/share/vaultd)
+  --prompter PROGRAM       ask for consent with this program (default: the
+                           vault-prompt installed next to vaultd)
+  --no-prompter            never open a prompt; requests for consent wait to
+                           be answered with `vaultctl consent`
   --require-secure-exec    exit unless started in secure-execution mode
   -h, --help               show this text
   -V, --version            show the version
@@ -26,6 +31,8 @@ usage: vaultd [options]
 struct Options {
     socket: PathBuf,
     data_dir: Option<PathBuf>,
+    /// `None` looks for the prompter next to this program.
+    prompter: Option<Prompter>,
     require_secure_exec: bool,
 }
 
@@ -33,6 +40,7 @@ fn parse_args() -> Result<Option<Options>, String> {
     let mut options = Options {
         socket: vaultd_proto::default_socket_path(),
         data_dir: None,
+        prompter: None,
         require_secure_exec: false,
     };
     let mut args = std::env::args_os().skip(1);
@@ -45,6 +53,10 @@ fn parse_args() -> Result<Option<Options>, String> {
         match arg.to_str() {
             Some("--socket") => options.socket = value("--socket")?,
             Some("--data-dir") => options.data_dir = Some(value("--data-dir")?),
+            Some("--prompter") => {
+                options.prompter = Some(Prompter::Program(value("--prompter")?));
+            }
+            Some("--no-prompter") => options.prompter = Some(Prompter::None),
             Some("--require-secure-exec") => options.require_secure_exec = true,
             Some("-h" | "--help") => {
                 print!("{USAGE}");
@@ -116,6 +128,17 @@ fn home_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(dir.to_string_lossy().into_owned()))
 }
 
+/// The prompter that was installed with this program: the file next to it.
+/// A prompter found any other way, such as through `PATH`, could be one
+/// somebody else put there.
+fn installed_prompter() -> Prompter {
+    std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("vault-prompt"))
+        .filter(|program| program.is_file())
+        .map_or(Prompter::None, Prompter::Program)
+}
+
 /// The socket systemd passed in, if this process was socket-activated.
 fn inherited_listener() -> Option<UnixListener> {
     let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
@@ -165,11 +188,20 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             .map_err(|err| err.to_string())?
             .join(".local/share/vaultd"),
     };
+    let prompter = options.prompter.unwrap_or_else(installed_prompter);
+    let prompts = match &prompter {
+        Prompter::Program(program) => format!("prompts from {}", program.display()),
+        _ => "no prompter, so consent is given with `vaultctl consent`".to_owned(),
+    };
     let core = Core::open(
         &data_dir,
         Config {
             kdf: None,
             journal: true,
+            consent: Settings {
+                prompter,
+                ..Settings::default()
+            },
         },
     )
     .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;
@@ -187,7 +219,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     };
 
     eprintln!(
-        "vaultd: listening on {origin}; store {:?} in {}",
+        "vaultd: listening on {origin}; store {:?} in {}; {prompts}",
         core.store_state(),
         data_dir.display()
     );

@@ -1,0 +1,1414 @@
+//! Asking the user.
+//!
+//! A request that needs the user's agreement becomes a ticket in a queue.
+//! One thread takes the tickets in order and shows a prompt for each, one at
+//! a time, by starting the prompter and talking to it over a socket pair.
+//! The client is answered at once with the ticket and hears the outcome as
+//! an event, so its connection never hangs on the user.
+//!
+//! Every ticket ends in exactly one of three ways. Granted: the password
+//! was right and the grants exist. Denied: policy, or a requester that
+//! changed in the meantime, rules the request out. Dismissed: everything
+//! else, from the user saying no to the prompter crashing.
+//!
+//! A prompt that cannot be shown, because there is no prompter or no
+//! display, leaves its ticket waiting to be answered from a terminal.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vaultd_proto::frame;
+use vaultd_proto::prompt::{
+    EXIT_NO_DISPLAY, PromptAccess, PromptAnswer, PromptRequest, PromptSubject, PromptVerdict,
+    PromptWhat,
+};
+use vaultd_proto::{
+    AnswerConsent, AuditRecord, Channel, Class, ConsentInfo, ConsentState, ConsentWhat, Credential,
+    Event, Id, Level, Lifetime, ObjectMatch, Ops, Origin, Reply, RequestAccess, Secret,
+    StartConsent, StoreState,
+};
+
+use crate::core::{Caller, Cx, Inner, Session, State, Who, note};
+use crate::error::{Error, Result};
+use crate::events::{self, Sink};
+use crate::grants::NewGrant;
+use crate::subject::Subject;
+
+/// Requests that may wait at once, in all and for one process.
+const MAX_PENDING: usize = 16;
+const MAX_PER_PROCESS: usize = 4;
+/// Wrong passwords one prompt takes before it closes.
+const MAX_WRONG: u32 = 3;
+/// How long an outcome can still be asked for.
+const KEEP_FINISHED: Duration = Duration::from_secs(60);
+const MAX_FINISHED: usize = 64;
+/// The longest a requester is made to wait after being turned down.
+const COOLDOWN_MAX: Duration = Duration::from_secs(300);
+/// How long after a cool-down the next one still doubles.
+const COOLDOWN_MEMORY: Duration = Duration::from_secs(600);
+/// How often waiting requests are looked over.
+const TICK: Duration = Duration::from_millis(250);
+/// Time a prompter gets for one message, and for leaving once told to.
+const PROMPTER_IO: Duration = Duration::from_secs(5);
+const PROMPTER_EXIT: Duration = Duration::from_secs(2);
+/// Item names a prompt lists.
+const SHOWN_LABELS: usize = 3;
+const SHOWN_ANCESTORS: usize = 3;
+const MAX_LABEL_CHARS: usize = 80;
+
+/// Starts a prompter.
+pub trait Launch: Send + Sync {
+    /// `sock` is the prompter's end of the socket pair. `display` holds the
+    /// display variables the requester named, already checked.
+    fn launch(
+        &self,
+        sock: OwnedFd,
+        display: &BTreeMap<String, String>,
+    ) -> io::Result<Box<dyn Running>>;
+}
+
+/// A prompter that was started.
+pub trait Running: Send {
+    /// Called once the core has closed its end of the socket. Makes sure
+    /// the prompter is gone and returns its exit status, if it had one.
+    fn finish(self: Box<Self>) -> Option<i32>;
+}
+
+/// How prompts reach the user.
+#[derive(Clone)]
+pub enum Prompter {
+    /// Not at all: requests wait to be answered from a terminal.
+    None,
+    /// By starting this program for each prompt.
+    Program(PathBuf),
+    /// Some other way. Tests use it.
+    Custom(Arc<dyn Launch>),
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub prompter: Prompter,
+    /// How long the user has to answer one prompt.
+    pub timeout: Duration,
+    /// How long a requester waits after being turned down once. Doubles
+    /// with every further time.
+    pub cooldown: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            prompter: Prompter::None,
+            timeout: Duration::from_secs(120),
+            cooldown: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum What {
+    Unlock,
+    Access(RequestAccess),
+}
+
+/// A request waiting for the user.
+pub(crate) struct Pending {
+    id: Id,
+    what: What,
+    /// The requester as it was when it asked.
+    subject: Subject,
+    pidfd: OwnedFd,
+    channel: Channel,
+    relayer: Option<String>,
+    /// The connection the request came in on, and where its outcome goes.
+    sink: Sink,
+    display: BTreeMap<String, String>,
+    /// Lifetimes on offer, shortest first. Empty for an unlock.
+    lifetimes: Vec<Lifetime>,
+    lifetime: Lifetime,
+    created: Instant,
+    /// Set once the request is at the front of the queue.
+    deadline: Option<Instant>,
+    /// A prompt for it is, or was, on screen.
+    shown: bool,
+    /// No prompt can be shown for it; only a terminal can answer.
+    unshowable: bool,
+}
+
+struct Cooldown {
+    until: Instant,
+    step: Duration,
+}
+
+#[derive(Default)]
+pub(crate) struct Consents {
+    pending: VecDeque<Pending>,
+    finished: VecDeque<(Instant, ConsentInfo)>,
+    cooldowns: HashMap<(Class, String), Cooldown>,
+    /// The request whose prompt is up, and the core's end of its socket.
+    showing: Option<(Id, Arc<UnixStream>)>,
+    shutdown: bool,
+}
+
+/// What became of a password given for a request.
+pub(crate) enum Checked {
+    Wrong,
+    /// The request ended some other way in the meantime.
+    Gone,
+    Done(ConsentInfo),
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_owned()
+}
+
+fn exited(pidfd: BorrowedFd<'_>) -> bool {
+    let mut fds = [events::pollfd(pidfd)];
+    matches!(events::poll(&mut fds, 0), Ok(n) if n > 0)
+}
+
+/// Stops reads on a socket, which wakes whoever waits on it.
+fn hang_up(sock: &UnixStream) {
+    let _ = sock.shutdown(std::net::Shutdown::Read);
+}
+
+impl Pending {
+    fn who(&self) -> Who<'_> {
+        Who {
+            subject: &self.subject,
+            channel: self.channel,
+            fresh: false,
+        }
+    }
+
+    fn info(
+        &self,
+        state: ConsentState,
+        granted: Vec<Id>,
+        lifetime: Option<Lifetime>,
+    ) -> ConsentInfo {
+        let (items, ops) = match &self.what {
+            What::Unlock => (0, Ops::default()),
+            What::Access(request) => (request.items.len() as u32, request.ops),
+        };
+        ConsentInfo {
+            id: self.id,
+            state,
+            unlock: self.what == What::Unlock,
+            subject: Box::new(self.subject.summary()),
+            relayer: self.relayer.clone(),
+            items,
+            ops,
+            lifetimes: self.lifetimes.clone(),
+            granted,
+            lifetime,
+            age: self.created.elapsed().as_secs().min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    fn cooldown_key(&self) -> (Class, String) {
+        (self.subject.class, self.subject.exe.clone())
+    }
+}
+
+impl Consents {
+    fn get(&self, id: &Id) -> Option<&Pending> {
+        self.pending.iter().find(|pending| pending.id == *id)
+    }
+
+    fn get_mut(&mut self, id: &Id) -> Option<&mut Pending> {
+        self.pending.iter_mut().find(|pending| pending.id == *id)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self.finished.len() > MAX_FINISHED
+            || self
+                .finished
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) > KEEP_FINISHED)
+        {
+            self.finished.pop_front();
+        }
+        self.cooldowns
+            .retain(|_, cooldown| now < cooldown.until + COOLDOWN_MEMORY);
+    }
+
+    /// Seconds the requester still has to wait before asking again.
+    fn cooling(&self, key: &(Class, String), now: Instant) -> Option<u64> {
+        self.cooldowns
+            .get(key)
+            .filter(|cooldown| now < cooldown.until)
+            .map(|cooldown| (cooldown.until - now).as_secs() + 1)
+    }
+
+    fn cool(&mut self, key: (Class, String), first: Duration, now: Instant) {
+        if first.is_zero() {
+            return;
+        }
+        let step = match self.cooldowns.get(&key) {
+            Some(last) => (last.step * 2).min(COOLDOWN_MAX),
+            None => first,
+        };
+        self.cooldowns.insert(
+            key,
+            Cooldown {
+                until: now + step,
+                step,
+            },
+        );
+    }
+
+    /// Ends the thread that shows prompts, and the prompt that is up.
+    pub(crate) fn shut_down(&mut self) {
+        self.shutdown = true;
+        if let Some((_, sock)) = &self.showing {
+            hang_up(sock);
+        }
+    }
+}
+
+/// Keeps the display variables a requester may name. A requester picks
+/// which of the user's displays a prompt goes to, not an address to connect
+/// to: a Wayland display is a socket name inside the runtime directory and
+/// an X display is a local display number.
+fn clean_display(display: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    display
+        .into_iter()
+        .filter(|(name, value)| {
+            let plain = |extra: &str| {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+            };
+            match name.as_str() {
+                "WAYLAND_DISPLAY" => plain("-_.") && !value.starts_with('.'),
+                "DISPLAY" => value.strip_prefix(':').is_some_and(|number| {
+                    number.len() <= 8
+                        && number.starts_with(|c: char| c.is_ascii_digit())
+                        && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+                }),
+                "XAUTHORITY" => {
+                    value.starts_with('/') && value.len() <= 512 && !value.contains('\0')
+                }
+                "XDG_SESSION_TYPE" | "XDG_CURRENT_DESKTOP" => plain("-_:"),
+                "LANG" | "LC_ALL" | "LC_MESSAGES" | "LC_CTYPE" => plain("-_.@"),
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+/// Variables the prompter gets from the core's own environment and from
+/// nowhere else.
+const OWN_ENV: [&str; 13] = [
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_HOME",
+    "XDG_DATA_DIRS",
+    "XDG_CACHE_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+    "VAULT_PROMPT_THEME",
+];
+const DISPLAY_ENV: [&str; 5] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+];
+const LOCALE_ENV: [&str; 4] = ["LANG", "LC_ALL", "LC_MESSAGES", "LC_CTYPE"];
+
+/// The prompter's whole environment.
+///
+/// Where the core knows a display of its own, that is where prompts go and
+/// what the requester named is ignored. The requester's word is only taken
+/// when the core was started before the session and knows none.
+fn prompter_env(
+    own: impl Fn(&str) -> Option<OsString>,
+    requested: &BTreeMap<String, String>,
+) -> Vec<(&'static str, OsString)> {
+    let asked = |name: &str| requested.get(name).map(OsString::from);
+    let mut env = Vec::new();
+    for name in OWN_ENV {
+        env.extend(own(name).map(|value| (name, value)));
+    }
+    let own_display = own("WAYLAND_DISPLAY").is_some() || own("DISPLAY").is_some();
+    for name in DISPLAY_ENV {
+        let value = if own_display { own(name) } else { asked(name) };
+        env.extend(value.map(|value| (name, value)));
+    }
+    for name in LOCALE_ENV {
+        env.extend(own(name).or_else(|| asked(name)).map(|value| (name, value)));
+    }
+    env
+}
+
+struct Spawned(Child);
+
+impl Running for Spawned {
+    fn finish(mut self: Box<Self>) -> Option<i32> {
+        let deadline = Instant::now() + PROMPTER_EXIT;
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        let _ = self.0.kill();
+        self.0.wait().ok().and_then(|status| status.code())
+    }
+}
+
+fn launch_program(
+    program: &Path,
+    sock: OwnedFd,
+    display: &BTreeMap<String, String>,
+) -> io::Result<Box<dyn Running>> {
+    // The prompter refuses a descriptor that could be standard input, output
+    // or error.
+    let sock = if sock.as_raw_fd() > 2 {
+        sock
+    } else {
+        // SAFETY: duplicates a descriptor we own; the result is checked.
+        let fd = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a fresh descriptor nothing else owns.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    let raw = sock.as_raw_fd();
+
+    let mut command = Command::new(program);
+    command
+        .arg("--fd")
+        .arg(raw.to_string())
+        .env_clear()
+        .envs(prompter_env(|name| std::env::var_os(name), display))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    // SAFETY: the closure runs between fork and exec and only makes system
+    // calls on descriptors.
+    unsafe {
+        command.pre_exec(move || {
+            // The prompter inherits its socket and nothing else of the
+            // core's, whatever was opened without close-on-exec.
+            let all = libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            if all != 0 {
+                // A kernel without close_range.
+                for fd in 3..1024 {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
+            if libc::fcntl(raw, libc::F_SETFD, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    Ok(Box::new(Spawned(child)))
+}
+
+/// A prompt the thread is about to show.
+struct Job {
+    id: Id,
+    request: PromptRequest,
+    display: BTreeMap<String, String>,
+    pidfd: OwnedFd,
+}
+
+impl State {
+    /// Queues a request for the user, unless it can be settled right away.
+    pub(crate) fn start_consent(&mut self, cx: &Cx<'_>, start: StartConsent) -> Result<Reply> {
+        let now = Instant::now();
+        self.consents.prune(now);
+        let subject = cx.caller.subject;
+
+        let (what, lifetimes) = match start.what {
+            ConsentWhat::Unlock => match self.vault.state() {
+                StoreState::Uninitialised => return Err(Error::Uninitialised),
+                StoreState::Unlocked => {
+                    let done = self.ticket(cx, What::Unlock, Vec::new(), BTreeMap::new())?;
+                    let info = done.info(ConsentState::Granted, Vec::new(), None);
+                    self.consents.finished.push_back((now, info.clone()));
+                    return Ok(Reply::Consent(info));
+                }
+                StoreState::Locked => (What::Unlock, Vec::new()),
+            },
+            ConsentWhat::Access(request) => {
+                let ops = State::check_access_request(&request)?;
+                let mut longest = request.lifetime.min(subject.max_lifetime());
+                match self.vault.state() {
+                    StoreState::Uninitialised => return Err(Error::Uninitialised),
+                    // The password that answers the prompt also unlocks the
+                    // store, so the user is asked once. Policy is sealed
+                    // with the store and applies when it opens.
+                    StoreState::Locked => {
+                        for item in &request.items {
+                            self.vault.item_collection(item)?;
+                        }
+                    }
+                    StoreState::Unlocked => {
+                        let plan = self.plan_access(
+                            &cx.who(),
+                            &request.items,
+                            &ops,
+                            request.lifetime,
+                            false,
+                        )?;
+                        match plan.needs {
+                            // Nothing to ask: the outcome is known now.
+                            None => {
+                                let refused = !plan.refused.is_empty();
+                                let reply = self.request_access(cx, request.clone())?;
+                                let state = if reply.granted.is_empty() && refused {
+                                    ConsentState::Denied
+                                } else {
+                                    ConsentState::Granted
+                                };
+                                let done = self.ticket(
+                                    cx,
+                                    What::Access(request),
+                                    Vec::new(),
+                                    BTreeMap::new(),
+                                )?;
+                                let info = done.info(state, reply.granted, Some(reply.lifetime));
+                                self.consents.finished.push_back((now, info.clone()));
+                                return Ok(Reply::Consent(info));
+                            }
+                            Some(Level::Touch) => {
+                                return Err(Error::Unsupported(
+                                    "this request needs a hardware key, which is not supported yet"
+                                        .into(),
+                                ));
+                            }
+                            Some(Level::Password) => longest = longest.min(plan.cap),
+                        }
+                    }
+                }
+                let lifetimes = [
+                    Lifetime::Once,
+                    Lifetime::Process,
+                    Lifetime::Session,
+                    Lifetime::Persistent,
+                ]
+                .into_iter()
+                .filter(|lifetime| *lifetime <= longest)
+                .collect();
+                (What::Access(request), lifetimes)
+            }
+        };
+
+        let connection = cx.session.sink.id();
+        // Asking again for the same thing gets the same ticket.
+        if let Some(same) = self.consents.pending.iter().find(|pending| {
+            pending.sink.id() == connection
+                && pending.subject.instance == subject.instance
+                && pending.what == what
+        }) {
+            return Ok(Reply::Consent(same.info(
+                ConsentState::Pending,
+                Vec::new(),
+                None,
+            )));
+        }
+        let pending = self.ticket(cx, what, lifetimes, clean_display(start.display))?;
+        if let Some(wait) = self.consents.cooling(&pending.cooldown_key(), now) {
+            return Err(Error::RateLimited(format!(
+                "the last request was turned down; ask again in {wait} s"
+            )));
+        }
+        let own = self
+            .consents
+            .pending
+            .iter()
+            .filter(|other| other.subject.instance == subject.instance)
+            .count();
+        if self.consents.pending.len() >= MAX_PENDING || own >= MAX_PER_PROCESS {
+            return Err(Error::RateLimited(
+                "too many requests are waiting for an answer".into(),
+            ));
+        }
+        let info = pending.info(ConsentState::Pending, Vec::new(), None);
+        self.consents.pending.push_back(pending);
+        Ok(Reply::Consent(info))
+    }
+
+    fn ticket(
+        &self,
+        cx: &Cx<'_>,
+        what: What,
+        lifetimes: Vec<Lifetime>,
+        display: BTreeMap<String, String>,
+    ) -> Result<Pending> {
+        let subject = cx.caller.subject;
+        let shortest = lifetimes.first().copied().unwrap_or(Lifetime::Once);
+        let longest = lifetimes.last().copied().unwrap_or(Lifetime::Once);
+        // Programs with an identity that lasts are offered access until the
+        // store locks. For the rest the shortest choice is the safe one.
+        let lifetime = match subject.class {
+            Class::Package | Class::System | Class::Sandboxed => longest.min(Lifetime::Session),
+            Class::UserBinary | Class::Interpreter | Class::Opaque => shortest,
+        };
+        Ok(Pending {
+            id: Id::random(),
+            what,
+            subject: subject.clone(),
+            pidfd: cx.caller.pidfd.try_clone_to_owned()?,
+            channel: cx.session.channel,
+            relayer: cx.caller.relayer.map(|relayer| {
+                relayer
+                    .package
+                    .clone()
+                    .unwrap_or_else(|| file_name(&relayer.exe))
+            }),
+            sink: cx.session.sink.clone(),
+            display,
+            lifetimes,
+            lifetime,
+            created: Instant::now(),
+            deadline: None,
+            shown: false,
+            unshowable: false,
+        })
+    }
+
+    fn take_pending(&mut self, id: &Id) -> Option<Pending> {
+        let index = self
+            .consents
+            .pending
+            .iter()
+            .position(|pending| pending.id == *id)?;
+        self.consents.pending.remove(index)
+    }
+
+    fn take_pending_where(&mut self, which: impl Fn(&Pending) -> bool) -> Vec<Pending> {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.consents.pending)
+            .into_iter()
+            .partition(|pending| which(pending));
+        self.consents.pending = kept.into();
+        taken
+    }
+
+    /// Ends a request that was taken out of the queue: records the outcome,
+    /// tells the requester and takes down its prompt.
+    ///
+    /// `cool` makes the requester wait before it may ask again, if the user
+    /// was actually shown a prompt.
+    fn finish(
+        &mut self,
+        pending: Pending,
+        outcome: ConsentState,
+        granted: Vec<Id>,
+        lifetime: Option<Lifetime>,
+        how: &str,
+        cool: bool,
+    ) -> ConsentInfo {
+        let now = Instant::now();
+        if let Some((showing, sock)) = &self.consents.showing
+            && *showing == pending.id
+        {
+            hang_up(sock);
+        }
+        if outcome == ConsentState::Granted {
+            self.consents.cooldowns.remove(&pending.cooldown_key());
+        } else if cool && pending.shown {
+            self.consents
+                .cool(pending.cooldown_key(), self.consents_cooldown, now);
+        }
+
+        let mut record = AuditRecord {
+            event: "Consent".into(),
+            outcome: match outcome {
+                ConsentState::Granted => "granted",
+                ConsentState::Denied => "denied",
+                ConsentState::Dismissed | ConsentState::Pending => "dismissed",
+            }
+            .into(),
+            subject: Some(pending.subject.summary()),
+            channel: Some(pending.channel),
+            items: match &pending.what {
+                What::Access(_) if !granted.is_empty() => granted.clone(),
+                What::Access(request) => request.items.clone(),
+                What::Unlock => Vec::new(),
+            },
+            collection: None,
+            op: None,
+            level: Some(Level::Password),
+            grant: None,
+            detail: None,
+        };
+        if pending.what == What::Unlock {
+            note(&mut record, "unlock");
+        }
+        note(&mut record, how);
+        if let Some(lifetime) = lifetime {
+            note(&mut record, format!("lifetime {lifetime:?}").to_lowercase());
+        }
+        if let Some(relayer) = &pending.relayer {
+            note(&mut record, format!("relayed by {relayer}"));
+        }
+        self.log(record);
+
+        let info = pending.info(outcome, granted, lifetime);
+        self.consents.finished.push_back((now, info.clone()));
+        self.consents.prune(now);
+        pending.sink.push(Event::ConsentCompleted(info.clone()));
+        info
+    }
+
+    /// Everything waiting ends unanswered.
+    pub(crate) fn dismiss_all(&mut self, how: &str) {
+        for pending in self.take_pending_where(|_| true) {
+            self.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                how,
+                false,
+            );
+        }
+    }
+
+    /// The store opened, so nobody needs to be asked to open it.
+    pub(crate) fn settle_unlocks(&mut self) {
+        for pending in self.take_pending_where(|pending| pending.what == What::Unlock) {
+            self.finish(
+                pending,
+                ConsentState::Granted,
+                Vec::new(),
+                None,
+                "the store was unlocked",
+                false,
+            );
+        }
+    }
+
+    pub(crate) fn drop_connection(&mut self, connection: u64) {
+        self.unsubscribe(connection);
+        for pending in self.take_pending_where(|pending| pending.sink.id() == connection) {
+            self.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                "the requester disconnected",
+                true,
+            );
+        }
+    }
+
+    pub(crate) fn cancel_consent(&mut self, cx: &Cx<'_>, id: &Id) -> Result<Reply> {
+        let Some(pending) = self.consents.get(id) else {
+            return Err(Error::NotFound("consent request"));
+        };
+        if pending.sink.id() != cx.session.sink.id() {
+            return Err(Error::Denied(
+                "a request is withdrawn on the connection that made it".into(),
+            ));
+        }
+        let pending = self.take_pending(id).expect("found above");
+        let info = self.finish(
+            pending,
+            ConsentState::Dismissed,
+            Vec::new(),
+            None,
+            "withdrawn by the requester",
+            true,
+        );
+        Ok(Reply::Consent(info))
+    }
+
+    /// A request that is waiting, or ended within the last minute.
+    pub(crate) fn consent_info(&mut self, id: &Id) -> Result<ConsentInfo> {
+        self.consents.prune(Instant::now());
+        if let Some(pending) = self.consents.get(id) {
+            return Ok(pending.info(ConsentState::Pending, Vec::new(), None));
+        }
+        self.consents
+            .finished
+            .iter()
+            .find(|(_, info)| info.id == *id)
+            .map(|(_, info)| info.clone())
+            .ok_or(Error::NotFound("consent request"))
+    }
+
+    pub(crate) fn pending_consents(&self) -> Vec<ConsentInfo> {
+        self.consents
+            .pending
+            .iter()
+            .map(|pending| pending.info(ConsentState::Pending, Vec::new(), None))
+            .collect()
+    }
+
+    /// Ends requests whose requester has exited or whose time is up.
+    fn sweep_consents(&mut self) {
+        let now = Instant::now();
+        for pending in self.take_pending_where(|pending| exited(pending.pidfd.as_fd())) {
+            self.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                "the requester exited",
+                true,
+            );
+        }
+        for pending in self
+            .take_pending_where(|pending| pending.deadline.is_some_and(|deadline| now >= deadline))
+        {
+            self.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                "not answered in time",
+                true,
+            );
+        }
+    }
+
+    /// The next request to show a prompt for, if one can be shown.
+    fn next_prompt(&mut self, settings: &Settings) -> Option<Job> {
+        let now = Instant::now();
+        if matches!(settings.prompter, Prompter::None) {
+            for pending in &mut self.consents.pending {
+                pending.unshowable = true;
+                pending.deadline.get_or_insert(now + settings.timeout);
+            }
+            return None;
+        }
+        let next = self
+            .consents
+            .pending
+            .iter_mut()
+            .find(|pending| !pending.unshowable)?;
+        next.shown = true;
+        next.deadline = Some(now + settings.timeout);
+        let id = next.id;
+
+        let pending = self.consents.get(&id)?;
+        Some(Job {
+            id,
+            request: self.prompt_request(pending, settings.timeout),
+            display: pending.display.clone(),
+            pidfd: pending.pidfd.try_clone().ok()?,
+        })
+    }
+
+    /// The facts a prompt is made of.
+    fn prompt_request(&self, pending: &Pending, timeout: Duration) -> PromptRequest {
+        let subject = &pending.subject;
+        let name = match (subject.class, &subject.package, &subject.sandbox) {
+            (Class::Package, Some(package), _) => package.clone(),
+            (Class::Sandboxed, _, Some((_, app_id))) => app_id.clone(),
+            _ => file_name(&subject.exe),
+        };
+        let what = match &pending.what {
+            What::Unlock => PromptWhat::Unlock,
+            What::Access(request) => {
+                let locked = self.vault.state() != StoreState::Unlocked;
+                // What the user is asked about: the items that need asking.
+                let mut items = Vec::new();
+                if !locked {
+                    items = self
+                        .plan_access(
+                            &pending.who(),
+                            &request.items,
+                            &request.ops.list(),
+                            request.lifetime,
+                            false,
+                        )
+                        .map(|plan| plan.ask)
+                        .unwrap_or_default();
+                }
+                if items.is_empty() {
+                    items = request.items.clone();
+                }
+                let mut labels = Vec::new();
+                let mut collection = None;
+                if !locked {
+                    labels = items
+                        .iter()
+                        .take(SHOWN_LABELS)
+                        .filter_map(|item| self.vault.item_meta(item).ok())
+                        .map(|meta| {
+                            meta.label
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(MAX_LABEL_CHARS)
+                                .collect()
+                        })
+                        .collect();
+                    let mut homes = items
+                        .iter()
+                        .filter_map(|item| self.vault.item_collection(item).ok());
+                    if let Some(first) = homes.next()
+                        && homes.all(|other| other == first)
+                    {
+                        collection = self
+                            .vault
+                            .collection_info(&first)
+                            .ok()
+                            .and_then(|info| info.label);
+                    }
+                }
+                PromptWhat::Access(PromptAccess {
+                    collection,
+                    labels,
+                    count: items.len() as u32,
+                    ops: request.ops,
+                    locked,
+                })
+            }
+        };
+        PromptRequest {
+            what,
+            subject: PromptSubject {
+                class: subject.class,
+                name,
+                exe: subject.exe.clone(),
+                pid: subject.pid,
+                // Names, nearest first, as far up as they are known.
+                ancestry: subject
+                    .ancestry
+                    .iter()
+                    .take_while(|exe| exe.starts_with('/'))
+                    .take(SHOWN_ANCESTORS)
+                    .map(|exe| file_name(exe))
+                    .collect(),
+            },
+            relayer: pending.relayer.clone(),
+            lifetimes: pending.lifetimes.clone(),
+            lifetime: pending.lifetime,
+            timeout: timeout.as_secs().min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    /// A prompt could not be put on screen; the request waits for a terminal.
+    fn cannot_show(&mut self, id: &Id) {
+        if let Some(pending) = self.consents.get_mut(id) {
+            pending.unshowable = true;
+            pending.shown = false;
+        }
+    }
+}
+
+impl Inner {
+    /// Answers a waiting request from a terminal.
+    pub(crate) fn answer_consent(
+        &self,
+        session: &Session,
+        caller: &Caller<'_>,
+        answer: AnswerConsent,
+    ) -> Result<Reply> {
+        if session.channel != Channel::Direct {
+            return Err(Error::Unsupported(
+                "a relaying connection cannot answer for the user".into(),
+            ));
+        }
+        let by = file_name(&caller.subject.exe);
+        let Some(password) = answer.password else {
+            let mut state = self.lock();
+            let Some(pending) = state.take_pending(&answer.id) else {
+                return Err(Error::NotFound("consent request"));
+            };
+            let info = state.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                &format!("declined from a terminal by {by}"),
+                true,
+            );
+            return Ok(Reply::Consent(info));
+        };
+        {
+            let mut state = self.lock();
+            if state.consents.get(&answer.id).is_none() {
+                return Err(Error::NotFound("consent request"));
+            }
+            if let Some(wait) = state.throttled() {
+                return Err(Error::RateLimited(format!(
+                    "too many failed attempts; try again in {wait} s"
+                )));
+            }
+        }
+        let how = format!("answered from a terminal by {by}");
+        let checked = self.settle(&answer.id, password, answer.lifetime, &how);
+        self.wake.notify_all();
+        match checked? {
+            Checked::Wrong => Err(Error::Denied("wrong password".into())),
+            Checked::Gone => Err(Error::NotFound("consent request")),
+            Checked::Done(info) => Ok(Reply::Consent(info)),
+        }
+    }
+
+    /// Checks a password given for a waiting request and, if it is right,
+    /// carries the request out. The slow part runs without the state lock.
+    fn settle(
+        &self,
+        id: &Id,
+        password: Secret,
+        lifetime: Option<Lifetime>,
+        how: &str,
+    ) -> Result<Checked> {
+        let (material, pidfd) = {
+            let state = self.lock();
+            let Some(pending) = state.consents.get(id) else {
+                return Ok(Checked::Gone);
+            };
+            (state.vault.unlock_material()?, pending.pidfd.try_clone()?)
+        };
+        let master = material.try_credential(&Credential::Password(password));
+        // The requester may have become another program since it asked. The
+        // grant is for what it is now, or for nothing.
+        let current = self.inspector.inspect(pidfd.as_fd());
+
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        let Some(pending) = state.consents.get(id) else {
+            return Ok(Checked::Gone);
+        };
+        let mut record = AuditRecord {
+            event: "Consent".into(),
+            outcome: "failed".into(),
+            subject: Some(pending.subject.summary()),
+            channel: Some(pending.channel),
+            items: Vec::new(),
+            collection: None,
+            op: None,
+            level: Some(Level::Password),
+            grant: None,
+            detail: Some(format!("wrong password; {how}")),
+        };
+        let was_locked = state.vault.state() == StoreState::Locked;
+        let accepted = match master {
+            None => false,
+            Some(master) if was_locked => {
+                state.vault.install_master(master)?;
+                if let Err(err) = state.load_unlocked() {
+                    state.relock();
+                    return Err(err);
+                }
+                true
+            }
+            Some(master) => state.vault.is_master(&master),
+        };
+        if !accepted {
+            state.failures.push_back(Instant::now());
+            state.log(record);
+            return Ok(Checked::Wrong);
+        }
+        state.failures.clear();
+        let pending = state.take_pending(id).expect("found above");
+        if was_locked {
+            record.event = "Unlock".into();
+            record.outcome = "ok".into();
+            record.detail = Some(how.to_owned());
+            state.log(record);
+            state.emit(Event::Unlocked);
+            state.settle_unlocks();
+        }
+
+        let request = match &pending.what {
+            What::Unlock => {
+                let info =
+                    state.finish(pending, ConsentState::Granted, Vec::new(), None, how, false);
+                return Ok(Checked::Done(info));
+            }
+            What::Access(request) => request.clone(),
+        };
+        let same = current.class == pending.subject.class
+            && current.exe == pending.subject.exe
+            && current.matcher() == pending.subject.matcher()
+            && !current
+                .flags
+                .iter()
+                .any(|flag| matches!(*flag, "exited" | "no-pidfd-info"));
+        if !same {
+            let info = state.finish(
+                pending,
+                ConsentState::Denied,
+                Vec::new(),
+                None,
+                "the requester changed while the user was asked",
+                false,
+            );
+            return Ok(Checked::Done(info));
+        }
+
+        let offered = pending.lifetimes.last().copied().unwrap_or(Lifetime::Once);
+        let shortest = pending.lifetimes.first().copied().unwrap_or(Lifetime::Once);
+        let chosen = lifetime.unwrap_or(shortest).min(offered);
+        let granting = (|| {
+            let who = Who {
+                subject: &current,
+                channel: pending.channel,
+                fresh: false,
+            };
+            let plan =
+                state.plan_access(&who, &request.items, &request.ops.list(), chosen, true)?;
+            let mut granted = plan.granted;
+            let mut shortest = chosen;
+            for (item, lifetime) in plan.to_grant {
+                let grant = state.grants.add(
+                    &state.vault,
+                    NewGrant {
+                        subject: &current,
+                        pidfd: pidfd.as_fd(),
+                        object: ObjectMatch::Item(item),
+                        ops: request.ops,
+                        level: Some(Level::Password),
+                        lifetime,
+                        origin: Origin::Consent,
+                    },
+                )?;
+                shortest = shortest.min(grant.lifetime);
+                granted.push(item);
+            }
+            Ok::<_, Error>((granted, shortest, plan.refused.len()))
+        })();
+        match granting {
+            Ok((granted, shortest, refused)) => {
+                let outcome = if !granted.is_empty() {
+                    ConsentState::Granted
+                } else if refused > 0 {
+                    ConsentState::Denied
+                } else {
+                    // Every item is gone, or needs more than a password.
+                    ConsentState::Dismissed
+                };
+                let lifetime = (outcome == ConsentState::Granted).then_some(shortest);
+                let info = state.finish(pending, outcome, granted, lifetime, how, false);
+                Ok(Checked::Done(info))
+            }
+            Err(err) => {
+                state.finish(
+                    pending,
+                    ConsentState::Dismissed,
+                    Vec::new(),
+                    None,
+                    "the request could not be carried out",
+                    false,
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Starts the thread that shows prompts.
+pub(crate) fn spawn(inner: Arc<Inner>) -> io::Result<()> {
+    thread::Builder::new()
+        .name("consent".into())
+        .spawn(move || run(&inner))
+        .map(drop)
+}
+
+fn run(inner: &Inner) {
+    loop {
+        let job = {
+            let mut state = inner.lock();
+            loop {
+                if state.consents.shutdown {
+                    return;
+                }
+                state.sweep_consents();
+                if let Some(job) = state.next_prompt(&inner.consent) {
+                    break job;
+                }
+                // With nothing waiting there is nothing to look over.
+                state = if state.consents.pending.is_empty() {
+                    inner.wake.wait(state).expect("core state lock")
+                } else {
+                    inner
+                        .wake
+                        .wait_timeout(state, TICK)
+                        .expect("core state lock")
+                        .0
+                };
+            }
+        };
+        show(inner, job);
+    }
+}
+
+/// How a prompt came off the screen.
+enum End {
+    /// The request was dealt with.
+    Settled,
+    /// The prompter went away without an answer.
+    Lost,
+}
+
+fn show(inner: &Inner, job: Job) {
+    let pair = UnixStream::pair().and_then(|(ours, theirs)| {
+        // A prompter that stops halfway through a message does not hold up
+        // everyone behind it.
+        ours.set_read_timeout(Some(PROMPTER_IO))?;
+        ours.set_write_timeout(Some(PROMPTER_IO))?;
+        Ok((Arc::new(ours), OwnedFd::from(theirs)))
+    });
+    let launched = pair.and_then(|(ours, theirs)| {
+        let running = match &inner.consent.prompter {
+            Prompter::None => return Err(io::Error::other("no prompter is configured")),
+            Prompter::Program(program) => launch_program(program, theirs, &job.display)?,
+            Prompter::Custom(launcher) => launcher.launch(theirs, &job.display)?,
+        };
+        Ok((ours, running))
+    });
+    let (ours, running) = match launched {
+        Ok(launched) => launched,
+        Err(err) => {
+            eprintln!("vaultd: cannot start the prompter: {err}");
+            inner.lock().cannot_show(&job.id);
+            return;
+        }
+    };
+
+    let end = {
+        let mut state = inner.lock();
+        if state.consents.shutdown || state.consents.get(&job.id).is_none() {
+            End::Settled
+        } else {
+            state.consents.showing = Some((job.id, Arc::clone(&ours)));
+            drop(state);
+            let end = converse(inner, &job, &ours);
+            inner.lock().consents.showing = None;
+            end
+        }
+    };
+    drop(ours);
+    let status = running.finish();
+
+    if let End::Lost = end {
+        let mut state = inner.lock();
+        if status == Some(i32::from(EXIT_NO_DISPLAY)) {
+            state.cannot_show(&job.id);
+        } else if let Some(pending) = state.take_pending(&job.id) {
+            eprintln!("vaultd: the prompter ended without an answer (status {status:?})");
+            state.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                "the prompt ended without an answer",
+                true,
+            );
+        }
+    }
+}
+
+/// Talks to the prompter until the request is settled or the prompter is
+/// gone.
+fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
+    let tell = |verdict: PromptVerdict| {
+        if let Ok(payload) = frame::encode(&verdict) {
+            let _ = frame::send(sock.as_fd(), &payload, None);
+        }
+    };
+    let dismiss = |how: &str| {
+        let mut state = inner.lock();
+        if let Some(pending) = state.take_pending(&job.id) {
+            state.finish(
+                pending,
+                ConsentState::Dismissed,
+                Vec::new(),
+                None,
+                how,
+                true,
+            );
+        }
+    };
+
+    let sent =
+        frame::encode(&job.request).and_then(|payload| frame::send(sock.as_fd(), &payload, None));
+    if sent.is_err() {
+        return End::Lost;
+    }
+    let mut wrong = 0;
+    loop {
+        let mut fds = [
+            events::pollfd(sock.as_fd()),
+            events::pollfd(job.pidfd.as_fd()),
+        ];
+        let _ = events::poll(&mut fds, TICK.as_millis() as i32);
+        {
+            let mut state = inner.lock();
+            state.sweep_consents();
+            // Answered from a terminal, withdrawn, timed out, locked away:
+            // whatever it was, the prompt has nothing left to ask.
+            if state.consents.shutdown || state.consents.get(&job.id).is_none() {
+                drop(state);
+                tell(PromptVerdict::Closed);
+                return End::Settled;
+            }
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
+
+        let answer = match frame::recv(sock.as_fd()) {
+            Ok(Some(message)) => frame::decode::<PromptAnswer>(&message.payload),
+            _ => return End::Lost,
+        };
+        let (password, lifetime) = match answer {
+            Ok(PromptAnswer::Password { password, lifetime }) => (password, lifetime),
+            Ok(PromptAnswer::Cancel) => {
+                dismiss("declined at the prompt");
+                return End::Settled;
+            }
+            Err(_) => return End::Lost,
+        };
+        if let Some(wait) = inner.lock().throttled() {
+            tell(PromptVerdict::Throttled {
+                seconds: wait.min(u64::from(u32::MAX)) as u32,
+            });
+            continue;
+        }
+        match inner.settle(&job.id, password, Some(lifetime), "answered at the prompt") {
+            Ok(Checked::Done(info)) if info.state == ConsentState::Granted => {
+                tell(PromptVerdict::Accepted);
+                return End::Settled;
+            }
+            Ok(Checked::Done(_) | Checked::Gone) => {
+                tell(PromptVerdict::Closed);
+                return End::Settled;
+            }
+            Ok(Checked::Wrong) => {
+                wrong += 1;
+                if wrong >= MAX_WRONG {
+                    dismiss("too many wrong passwords at the prompt");
+                    tell(PromptVerdict::Closed);
+                    return End::Settled;
+                }
+                tell(PromptVerdict::WrongPassword);
+            }
+            Err(err) => {
+                eprintln!("vaultd: a consent request failed: {err}");
+                dismiss("the request could not be carried out");
+                tell(PromptVerdict::Closed);
+                return End::Settled;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_requester_names_a_display_not_an_address() {
+        let kept = clean_display(map(&[
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("DISPLAY", ":0.0"),
+            ("XAUTHORITY", "/run/user/1000/xauth"),
+            ("XDG_CURRENT_DESKTOP", "sway:wlroots"),
+            ("LANG", "de_DE.UTF-8"),
+        ]));
+        assert_eq!(kept.len(), 5);
+
+        let dropped = clean_display(map(&[
+            // Paths and hosts would send the prompt, and the password typed
+            // into it, wherever the requester likes.
+            ("WAYLAND_DISPLAY", "/tmp/evil/wayland-0"),
+            ("DISPLAY", "evil.example:0"),
+            ("XAUTHORITY", "relative"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/evil"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("LANG", "x\ny"),
+        ]));
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert!(clean_display(map(&[("WAYLAND_DISPLAY", "../x")])).is_empty());
+        assert!(clean_display(map(&[("DISPLAY", ":")])).is_empty());
+    }
+
+    #[test]
+    fn the_cores_own_display_wins_over_the_requesters() {
+        let asked = map(&[("WAYLAND_DISPLAY", "wayland-9"), ("LANG", "fr_FR.UTF-8")]);
+        let get = |env: &[(&'static str, OsString)], name: &str| {
+            env.iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, value)| value.to_string_lossy().into_owned())
+        };
+
+        let with = |name: &str| match name {
+            "WAYLAND_DISPLAY" => Some(OsString::from("wayland-1")),
+            "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+            "SECRET_TOKEN" => Some(OsString::from("x")),
+            _ => None,
+        };
+        let env = prompter_env(with, &asked);
+        assert_eq!(get(&env, "WAYLAND_DISPLAY").as_deref(), Some("wayland-1"));
+        assert_eq!(
+            get(&env, "XDG_RUNTIME_DIR").as_deref(),
+            Some("/run/user/1000")
+        );
+        // Nothing of the core's environment leaks beyond the list.
+        assert_eq!(get(&env, "SECRET_TOKEN"), None);
+        // A locale is harmless to take from the requester.
+        assert_eq!(get(&env, "LANG").as_deref(), Some("fr_FR.UTF-8"));
+
+        let env = prompter_env(|_| None, &asked);
+        assert_eq!(get(&env, "WAYLAND_DISPLAY").as_deref(), Some("wayland-9"));
+    }
+
+    #[test]
+    fn cool_downs_double_and_expire() {
+        let mut consents = Consents::default();
+        let key = (Class::UserBinary, "/home/u/tool".to_owned());
+        let start = Instant::now();
+        assert_eq!(consents.cooling(&key, start), None);
+
+        consents.cool(key.clone(), Duration::from_secs(5), start);
+        assert_eq!(consents.cooling(&key, start), Some(6));
+        assert_eq!(consents.cooling(&key, start + Duration::from_secs(5)), None);
+
+        consents.cool(key.clone(), Duration::from_secs(5), start);
+        assert_eq!(consents.cooling(&key, start), Some(11));
+        for _ in 0..10 {
+            consents.cool(key.clone(), Duration::from_secs(5), start);
+        }
+        assert_eq!(consents.cooling(&key, start), Some(301));
+
+        consents.prune(start + COOLDOWN_MAX + COOLDOWN_MEMORY);
+        assert!(consents.cooldowns.is_empty());
+        // No cool-down at all when the setting is zero.
+        consents.cool(key.clone(), Duration::ZERO, start);
+        assert_eq!(consents.cooling(&key, start), None);
+    }
+}

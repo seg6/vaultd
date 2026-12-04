@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
+use vaultd::consent::Settings;
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
 use vaultd::server;
@@ -36,6 +37,7 @@ impl Daemon {
             Config {
                 kdf: Some(KdfParams::TESTING),
                 journal: false,
+                consent: Settings::default(),
             },
         )
         .unwrap();

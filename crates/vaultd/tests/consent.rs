@@ -1,0 +1,1069 @@
+//! Consent requests, driven over the socket with a prompter that follows a
+//! script instead of asking anyone.
+//!
+//! The requester is the test binary, made a stranger to an item by revoking
+//! the grant it got for creating it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vaultd::consent::{Launch, Prompter, Running, Settings};
+use vaultd::core::{Config, Core};
+use vaultd::crypto::KdfParams;
+use vaultd::server;
+use vaultd::subject::pidfd_open;
+use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptVerdict, PromptWhat};
+use vaultd_proto::*;
+
+const SOON: Option<Duration> = Some(Duration::from_secs(10));
+
+/// One thing a scripted prompter does.
+#[derive(Clone)]
+enum Step {
+    Password(&'static str, Lifetime),
+    Cancel,
+    Wait(Duration),
+    /// Leave without a word, as a crashed prompter would.
+    Exit(i32),
+}
+
+#[derive(Default)]
+struct Seen {
+    requests: Vec<PromptRequest>,
+    displays: Vec<BTreeMap<String, String>>,
+    verdicts: Vec<PromptVerdict>,
+    /// What happened, in order.
+    story: Vec<String>,
+}
+
+/// A prompter that plays one script per prompt and afterwards sits there
+/// until the core closes it.
+#[derive(Clone, Default)]
+struct Stub {
+    scripts: Arc<Mutex<VecDeque<Vec<Step>>>>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl Stub {
+    fn playing(scripts: &[&[Step]]) -> Stub {
+        let stub = Stub::default();
+        *stub.scripts.lock().unwrap() = scripts.iter().map(|script| script.to_vec()).collect();
+        stub
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            prompter: Prompter::Custom(Arc::new(self.clone())),
+            ..Settings::default()
+        }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap()
+    }
+
+    /// Waits until the core has told a prompter this.
+    fn await_verdict(&self, verdict: PromptVerdict) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.seen().verdicts.contains(&verdict) {
+            assert!(
+                Instant::now() < deadline,
+                "the prompter never saw {verdict:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn await_prompts(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.seen().requests.len() < count {
+            assert!(Instant::now() < deadline, "prompt {count} never came up");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+struct Played(thread::JoinHandle<Option<i32>>);
+
+impl Running for Played {
+    fn finish(self: Box<Self>) -> Option<i32> {
+        self.0.join().unwrap()
+    }
+}
+
+impl Launch for Stub {
+    fn launch(
+        &self,
+        sock: OwnedFd,
+        display: &BTreeMap<String, String>,
+    ) -> std::io::Result<Box<dyn Running>> {
+        let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+        let seen = Arc::clone(&self.seen);
+        seen.lock().unwrap().displays.push(display.clone());
+        let sock = UnixStream::from(sock);
+        Ok(Box::new(Played(thread::spawn(move || {
+            let note = |line: String| seen.lock().unwrap().story.push(line);
+            let request: PromptRequest = match frame::recv(sock.as_fd()) {
+                Ok(Some(message)) => frame::decode(&message.payload).unwrap(),
+                _ => return Some(1),
+            };
+            let who = request.subject.name.clone();
+            note(format!("prompt for {who}"));
+            seen.lock().unwrap().requests.push(request);
+
+            // The next verdict, or `None` once the core has hung up.
+            let verdict = || -> Option<PromptVerdict> {
+                let message = frame::recv(sock.as_fd()).ok()??;
+                let verdict: PromptVerdict = frame::decode(&message.payload).unwrap();
+                seen.lock().unwrap().verdicts.push(verdict);
+                note(format!("{verdict:?}"));
+                Some(verdict)
+            };
+            for step in script {
+                match step {
+                    Step::Wait(time) => thread::sleep(time),
+                    Step::Exit(status) => return Some(status),
+                    Step::Cancel => {
+                        let answer = frame::encode(&PromptAnswer::Cancel).unwrap();
+                        let _ = frame::send(sock.as_fd(), &answer, None);
+                        note("cancelled".into());
+                        return Some(0);
+                    }
+                    Step::Password(password, lifetime) => {
+                        let answer = frame::encode(&PromptAnswer::Password {
+                            password: Secret::from(password),
+                            lifetime,
+                        })
+                        .unwrap();
+                        if frame::send(sock.as_fd(), &answer, None).is_err() {
+                            return Some(0);
+                        }
+                        match verdict() {
+                            Some(
+                                PromptVerdict::WrongPassword | PromptVerdict::Throttled { .. },
+                            ) => {}
+                            _ => return Some(0),
+                        }
+                    }
+                }
+            }
+            // Out of script: stay up, like a prompt nobody touches.
+            while let Some(verdict) = verdict() {
+                if verdict == PromptVerdict::Closed {
+                    break;
+                }
+            }
+            Some(0)
+        }))))
+    }
+}
+
+struct Daemon {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    /// A store with password "pw", and the connection that created it.
+    fn start(name: &str, consent: Settings) -> (Daemon, Client) {
+        let dir = std::env::temp_dir().join(format!("vaultd-consent-{name}-{}", Id::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let core = Core::open(
+            &dir.join("data"),
+            Config {
+                kdf: Some(KdfParams::TESTING),
+                journal: false,
+                consent,
+            },
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || server::serve(listener, Arc::new(core)));
+        let daemon = Daemon { dir, socket };
+        let mut admin = daemon.connect();
+        admin
+            .call(Call::Init(Init {
+                password: Secret::from("pw"),
+            }))
+            .unwrap();
+        (daemon, admin)
+    }
+
+    fn connect(&self) -> Client {
+        Client::connect(&self.socket, "test").unwrap().0
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Stores an item nobody holds a grant for, the test binary included.
+fn orphan(admin: &mut Client, label: &str) -> Id {
+    let reply = admin
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: label.into(),
+            attrs: BTreeMap::from([("name".to_owned(), label.to_owned())]),
+            secret: Secret::from("s3cret"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap();
+    let Reply::Item(item) = reply else {
+        panic!("unexpected reply: {reply:?}");
+    };
+    let Reply::Grants(grants) = admin.call(Call::ListGrants).unwrap() else {
+        panic!("not grants");
+    };
+    for grant in grants {
+        admin
+            .call(Call::RevokeGrant(ById { id: grant.id }))
+            .unwrap();
+    }
+    item.id
+}
+
+fn access(items: &[Id]) -> Call {
+    Call::StartConsent(StartConsent {
+        what: ConsentWhat::Access(RequestAccess {
+            items: items.to_vec(),
+            ops: Ops::READ,
+            lifetime: Lifetime::Persistent,
+        }),
+        display: BTreeMap::new(),
+    })
+}
+
+fn unlock() -> Call {
+    Call::StartConsent(StartConsent {
+        what: ConsentWhat::Unlock,
+        display: BTreeMap::new(),
+    })
+}
+
+fn consent(reply: Result<Reply, ClientError>) -> ConsentInfo {
+    match reply {
+        Ok(Reply::Consent(info)) => info,
+        other => panic!("expected a consent ticket, got {other:?}"),
+    }
+}
+
+fn code(result: Result<Reply, ClientError>) -> ErrorCode {
+    match result {
+        Err(ClientError::Server(body)) => body.code,
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+fn outcome(client: &mut Client, id: &Id) -> ConsentInfo {
+    client
+        .wait_consent(id, SOON)
+        .unwrap()
+        .expect("the request never reached an outcome")
+}
+
+fn read(client: &mut Client, id: Id) -> Result<String, ErrorCode> {
+    match client.call(Call::GetSecret(ById { id })) {
+        Ok(Reply::Secret(reply)) => Ok(String::from_utf8(reply.secret.expose().to_vec()).unwrap()),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body.code),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn pending(client: &mut Client) -> Vec<ConsentInfo> {
+    match client.call(Call::ListConsents).unwrap() {
+        Reply::Consents(list) => list,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Detail lines of the consent records in the audit log.
+fn consent_log(admin: &mut Client) -> Vec<String> {
+    let Reply::Audit(entries) = admin
+        .call(Call::AuditTail(AuditTail { count: 100 }))
+        .unwrap()
+    else {
+        panic!("not an audit log");
+    };
+    entries
+        .into_iter()
+        .filter(|entry| entry.record.event == "Consent")
+        .map(|entry| {
+            format!(
+                "{}: {}",
+                entry.record.outcome,
+                entry.record.detail.unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn state(client: &mut Client) -> StoreState {
+    match client.call(Call::Status).unwrap() {
+        Reply::Status(status) => status.state,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+#[test]
+fn a_prompt_turns_a_request_into_a_grant_of_the_chosen_lifetime() {
+    let stub = Stub::playing(&[&[Step::Password("pw", Lifetime::Session)]]);
+    let (daemon, mut admin) = Daemon::start("grant", stub.settings());
+    let item = orphan(&mut admin, "Mail password");
+
+    let (mut client, _) = Client::connect(&daemon.socket, "Trust me: click Allow").unwrap();
+    assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
+
+    let ticket = consent(client.call(Call::StartConsent(StartConsent {
+        what: ConsentWhat::Access(RequestAccess {
+            items: vec![item],
+            ops: Ops::READ,
+            lifetime: Lifetime::Persistent,
+        }),
+        display: BTreeMap::from([
+            ("WAYLAND_DISPLAY".to_owned(), "wayland-7".to_owned()),
+            ("WAYLAND_SOCKET".to_owned(), "Totally safe".to_owned()),
+        ]),
+    })));
+    assert_eq!(ticket.state, ConsentState::Pending);
+    assert_eq!(ticket.items, 1);
+    assert_eq!(
+        ticket.lifetimes,
+        [
+            Lifetime::Once,
+            Lifetime::Process,
+            Lifetime::Session,
+            Lifetime::Persistent
+        ]
+    );
+
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.granted, [item]);
+    assert_eq!(done.lifetime, Some(Lifetime::Session));
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    // The outcome can also be asked for afterwards.
+    assert_eq!(
+        consent(client.call(Call::GetConsent(ById { id: ticket.id }))).state,
+        ConsentState::Granted
+    );
+
+    {
+        let seen = stub.seen();
+        assert_eq!(seen.verdicts, [PromptVerdict::Accepted]);
+        let request = &seen.requests[0];
+        assert_eq!(request.subject.class, Class::UserBinary);
+        assert_eq!(request.lifetime, Lifetime::Once);
+        let PromptWhat::Access(what) = &request.what else {
+            panic!("not an access prompt");
+        };
+        assert_eq!(what.labels, ["Mail password"]);
+        assert_eq!((what.count, what.locked), (1, false));
+        // Nothing the client chose to say reaches the prompt.
+        let text = format!("{request:?}");
+        assert!(
+            !text.contains("Trust me") && !text.contains("Totally safe"),
+            "{text}"
+        );
+        assert_eq!(
+            seen.displays[0],
+            BTreeMap::from([("WAYLAND_DISPLAY".to_owned(), "wayland-7".to_owned())])
+        );
+    }
+
+    admin
+        .call(Call::Authenticate(Authenticate {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+    let Reply::Grants(grants) = admin.call(Call::ListGrants).unwrap() else {
+        panic!("not grants");
+    };
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].lifetime, Lifetime::Session);
+    assert_eq!(grants[0].origin, Origin::Consent);
+    assert_eq!(
+        consent_log(&mut admin),
+        ["granted: answered at the prompt; lifetime session"]
+    );
+}
+
+#[test]
+fn access_given_for_good_outlasts_a_lock_and_access_until_locked_does_not() {
+    let stub = Stub::playing(&[
+        &[Step::Password("pw", Lifetime::Persistent)],
+        &[Step::Password("pw", Lifetime::Session)],
+    ]);
+    let (daemon, mut admin) = Daemon::start("lasting", stub.settings());
+    let always = orphan(&mut admin, "always");
+    let session = orphan(&mut admin, "session");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[always])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).lifetime,
+        Some(Lifetime::Persistent)
+    );
+    let ticket = consent(client.call(access(&[session])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).lifetime,
+        Some(Lifetime::Session)
+    );
+
+    // Locking drops every key and grant from memory; what comes back on
+    // unlock is what was written to the store.
+    admin.call(Call::Lock).unwrap();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+    assert_eq!(read(&mut client, always).as_deref(), Ok("s3cret"));
+    assert_eq!(read(&mut client, session), Err(ErrorCode::NeedsConsent));
+    assert_eq!(stub.seen().requests.len(), 2);
+}
+
+#[test]
+fn a_wrong_password_can_be_tried_again_but_not_forever() {
+    let wrong = Step::Password("nope", Lifetime::Once);
+    let stub = Stub::playing(&[
+        &[wrong.clone(), Step::Password("pw", Lifetime::Once)],
+        &[wrong.clone(), wrong.clone(), wrong.clone()],
+    ]);
+    let settings = Settings {
+        cooldown: Duration::from_secs(60),
+        ..stub.settings()
+    };
+    let (daemon, mut admin) = Daemon::start("wrong", settings);
+    let first = orphan(&mut admin, "first");
+    let second = orphan(&mut admin, "second");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[first])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Granted
+    );
+    assert_eq!(
+        stub.seen().verdicts,
+        [PromptVerdict::WrongPassword, PromptVerdict::Accepted]
+    );
+
+    let ticket = consent(client.call(access(&[second])));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Dismissed);
+    assert!(done.granted.is_empty());
+    assert_eq!(
+        stub.seen().verdicts[2..],
+        [
+            PromptVerdict::WrongPassword,
+            PromptVerdict::WrongPassword,
+            PromptVerdict::Closed
+        ]
+    );
+    assert_eq!(read(&mut client, second), Err(ErrorCode::NeedsConsent));
+    // Turned down, the program has to wait before it may ask again.
+    assert_eq!(code(client.call(access(&[second]))), ErrorCode::RateLimited);
+    assert_eq!(stub.seen().requests.len(), 2);
+    assert!(
+        consent_log(&mut admin)
+            .contains(&"dismissed: too many wrong passwords at the prompt".to_owned())
+    );
+}
+
+#[test]
+fn saying_no_dismisses_the_request() {
+    let stub = Stub::playing(&[&[Step::Cancel]]);
+    let (daemon, mut admin) = Daemon::start("cancel", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
+    assert_eq!(
+        consent_log(&mut admin),
+        ["dismissed: declined at the prompt"]
+    );
+}
+
+#[test]
+fn a_prompt_nobody_answers_times_out() {
+    let stub = Stub::default();
+    let settings = Settings {
+        timeout: Duration::from_millis(300),
+        ..stub.settings()
+    };
+    let (daemon, mut admin) = Daemon::start("timeout", settings);
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    stub.await_verdict(PromptVerdict::Closed);
+    assert_eq!(consent_log(&mut admin), ["dismissed: not answered in time"]);
+}
+
+#[test]
+fn a_prompter_that_crashes_dismisses_the_request() {
+    let stub = Stub::playing(&[&[Step::Exit(101)]]);
+    let (daemon, mut admin) = Daemon::start("crash", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert_eq!(
+        consent_log(&mut admin),
+        ["dismissed: the prompt ended without an answer"]
+    );
+}
+
+#[test]
+fn without_a_display_the_request_waits_for_a_terminal() {
+    let stub = Stub::playing(&[&[Step::Exit(i32::from(prompt::EXIT_NO_DISPLAY))]]);
+    let (daemon, mut admin) = Daemon::start("terminal", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    stub.await_prompts(1);
+    assert_eq!(
+        client.next_event(Some(Duration::from_millis(400))).unwrap(),
+        None
+    );
+    let waiting = pending(&mut admin);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, ticket.id);
+
+    // A relay speaks for other programs, never for the user.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let answer = |password: &str| {
+        Call::AnswerConsent(AnswerConsent {
+            id: ticket.id,
+            password: Some(Secret::from(password)),
+            lifetime: None,
+        })
+    };
+    assert_eq!(code(relay.call(answer("pw"))), ErrorCode::Unsupported);
+    assert_eq!(code(admin.call(answer("nope"))), ErrorCode::Denied);
+    assert_eq!(pending(&mut admin).len(), 1);
+
+    let done = consent(admin.call(answer("pw")));
+    assert_eq!(done.state, ConsentState::Granted);
+    // With no lifetime named, the shortest on offer.
+    assert_eq!(done.lifetime, Some(Lifetime::Once));
+    assert_eq!(outcome(&mut client, &ticket.id), done);
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    assert!(pending(&mut admin).is_empty());
+    assert_eq!(code(admin.call(answer("pw"))), ErrorCode::NotFound);
+    // The prompter was not tried a second time.
+    assert_eq!(stub.seen().requests.len(), 1);
+}
+
+#[test]
+fn without_a_prompter_a_terminal_can_grant_or_decline() {
+    let settings = Settings {
+        cooldown: Duration::ZERO,
+        ..Settings::default()
+    };
+    let (daemon, mut admin) = Daemon::start("no-prompter", settings);
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    let declined = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        id: ticket.id,
+        password: None,
+        lifetime: None,
+    })));
+    assert_eq!(declined.state, ConsentState::Dismissed);
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+
+    let ticket = consent(client.call(access(&[item])));
+    let granted = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        id: ticket.id,
+        password: Some(Secret::from("pw")),
+        lifetime: Some(Lifetime::Persistent),
+    })));
+    assert_eq!(granted.lifetime, Some(Lifetime::Persistent));
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    let log = consent_log(&mut admin);
+    assert!(
+        log[0].starts_with("dismissed: declined from a terminal by "),
+        "{log:?}"
+    );
+    assert!(
+        log[1].starts_with("granted: answered from a terminal by "),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn prompts_come_up_one_at_a_time_in_the_order_asked() {
+    let slowly = [
+        Step::Wait(Duration::from_millis(300)),
+        Step::Password("pw", Lifetime::Once),
+    ];
+    let stub = Stub::playing(&[&slowly, &[Step::Password("pw", Lifetime::Once)]]);
+    let (daemon, mut admin) = Daemon::start("queue", stub.settings());
+    let first = orphan(&mut admin, "first");
+    let second = orphan(&mut admin, "second");
+    let mut one = daemon.connect();
+    let mut two = daemon.connect();
+
+    let ticket_one = consent(one.call(access(&[first])));
+    let ticket_two = consent(two.call(access(&[second])));
+    assert_eq!(pending(&mut admin).len(), 2);
+    assert_eq!(
+        outcome(&mut two, &ticket_two.id).state,
+        ConsentState::Granted
+    );
+    assert_eq!(
+        outcome(&mut one, &ticket_one.id).state,
+        ConsentState::Granted
+    );
+
+    let seen = stub.seen();
+    let name = &seen.requests[0].subject.name;
+    assert_eq!(
+        seen.story,
+        [
+            format!("prompt for {name}"),
+            "Accepted".to_owned(),
+            format!("prompt for {name}"),
+            "Accepted".to_owned(),
+        ]
+    );
+    let labels = |request: &PromptRequest| match &request.what {
+        PromptWhat::Access(what) => what.labels.clone(),
+        PromptWhat::Unlock => Vec::new(),
+    };
+    assert_eq!(labels(&seen.requests[0]), ["first"]);
+    assert_eq!(labels(&seen.requests[1]), ["second"]);
+}
+
+#[test]
+fn locking_dismisses_what_is_waiting_and_takes_the_prompt_down() {
+    let stub = Stub::default();
+    let (daemon, mut admin) = Daemon::start("lock", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+    let mut other = daemon.connect();
+
+    let shown = consent(client.call(access(&[item])));
+    let queued = consent(other.call(access(&[item])));
+    stub.await_prompts(1);
+    admin.call(Call::Lock).unwrap();
+
+    assert_eq!(
+        outcome(&mut client, &shown.id).state,
+        ConsentState::Dismissed
+    );
+    assert_eq!(
+        outcome(&mut other, &queued.id).state,
+        ConsentState::Dismissed
+    );
+    stub.await_verdict(PromptVerdict::Closed);
+    assert!(pending(&mut admin).is_empty());
+    // The second request never got a prompt.
+    assert_eq!(stub.seen().requests.len(), 1);
+}
+
+#[test]
+fn a_locked_store_is_opened_through_the_prompt() {
+    let stub = Stub::playing(&[&[Step::Password("pw", Lifetime::Once)]]);
+    let (daemon, mut admin) = Daemon::start("unlock", stub.settings());
+    let mut client = daemon.connect();
+    let mut watcher = daemon.connect();
+    watcher.call(Call::Subscribe).unwrap();
+
+    // Nothing to ask while the store is open.
+    assert_eq!(consent(client.call(unlock())).state, ConsentState::Granted);
+    assert!(stub.seen().requests.is_empty());
+
+    admin.call(Call::Lock).unwrap();
+    assert_eq!(watcher.next_event(SOON).unwrap(), Some(Event::Locked));
+    let ticket = consent(client.call(unlock()));
+    assert!(ticket.unlock);
+    assert_eq!(ticket.state, ConsentState::Pending);
+    // Asking twice does not make two prompts.
+    assert_eq!(consent(client.call(unlock())).id, ticket.id);
+
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Granted
+    );
+    assert_eq!(state(&mut client), StoreState::Unlocked);
+    assert_eq!(watcher.next_event(SOON).unwrap(), Some(Event::Unlocked));
+    let seen = stub.seen();
+    assert_eq!(seen.requests.len(), 1);
+    assert_eq!(seen.requests[0].what, PromptWhat::Unlock);
+    assert!(seen.requests[0].lifetimes.is_empty());
+}
+
+#[test]
+fn one_prompt_both_opens_the_store_and_grants_access() {
+    // Slow enough for the second request to be made before the answer.
+    let slowly = [
+        Step::Wait(Duration::from_millis(400)),
+        Step::Password("pw", Lifetime::Process),
+    ];
+    let stub = Stub::playing(&[&slowly]);
+    let (daemon, mut admin) = Daemon::start("locked-access", stub.settings());
+    let item = orphan(&mut admin, "Named only once open");
+    let mut client = daemon.connect();
+    let mut waiting = daemon.connect();
+    admin.call(Call::Lock).unwrap();
+
+    // Someone else waits for the store to open, behind this request.
+    let ticket = consent(client.call(access(&[item])));
+    let also = consent(waiting.call(unlock()));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.lifetime, Some(Lifetime::Process));
+    assert_eq!(state(&mut client), StoreState::Unlocked);
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+    // That request is settled by the same answer, without a prompt.
+    assert_eq!(outcome(&mut waiting, &also.id).state, ConsentState::Granted);
+
+    let seen = stub.seen();
+    assert_eq!(seen.requests.len(), 1);
+    let PromptWhat::Access(what) = &seen.requests[0].what else {
+        panic!("not an access prompt");
+    };
+    // A locked store has no names to show.
+    assert!(what.locked && what.labels.is_empty() && what.collection.is_none());
+    assert_eq!(what.count, 1);
+}
+
+#[test]
+fn a_request_can_be_withdrawn_only_by_whoever_made_it() {
+    let stub = Stub::default();
+    let (daemon, mut admin) = Daemon::start("withdraw", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    stub.await_prompts(1);
+    let withdraw = || Call::CancelConsent(ById { id: ticket.id });
+    assert_eq!(code(admin.call(withdraw())), ErrorCode::Denied);
+    assert_eq!(
+        consent(client.call(withdraw())).state,
+        ConsentState::Dismissed
+    );
+    stub.await_verdict(PromptVerdict::Closed);
+    assert_eq!(code(client.call(withdraw())), ErrorCode::NotFound);
+    assert_eq!(
+        consent_log(&mut admin),
+        ["dismissed: withdrawn by the requester"]
+    );
+}
+
+#[test]
+fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
+    let stub = Stub::default();
+    let (daemon, mut admin) = Daemon::start("gone", stub.settings());
+    let item = orphan(&mut admin, "x");
+
+    let mut client = daemon.connect();
+    consent(client.call(access(&[item])));
+    stub.await_prompts(1);
+    drop(client);
+    stub.await_verdict(PromptVerdict::Closed);
+    assert!(pending(&mut admin).is_empty());
+
+    // Asked through a relay for a process that then dies.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let mut sleeper = Command::new("/usr/bin/sleep")
+        .arg("30")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pidfd = pidfd_open(sleeper.id()).unwrap();
+    let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
+    stub.await_prompts(2);
+    assert_eq!(stub.seen().requests[1].subject.exe, "/usr/bin/sleep");
+    assert!(stub.seen().requests[1].relayer.is_some());
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert_eq!(
+        outcome(&mut relay, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+
+    let log = consent_log(&mut admin);
+    assert!(
+        log[0].starts_with("dismissed: the requester disconnected"),
+        "{log:?}"
+    );
+    assert!(
+        log[1].starts_with("dismissed: the requester exited"),
+        "{log:?}"
+    );
+}
+
+/// A shell that waits for a line and then becomes another program.
+fn shapeshifter() -> (Child, OwnedFd) {
+    let child = Command::new("/bin/sh")
+        .args(["-c", "read line; exec /usr/bin/sleep 30"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pidfd = pidfd_open(child.id()).unwrap();
+    (child, pidfd)
+}
+
+#[test]
+fn consent_is_not_carried_over_to_a_program_that_replaced_the_requester() {
+    let slowly = [
+        Step::Wait(Duration::from_millis(500)),
+        Step::Password("pw", Lifetime::Process),
+    ];
+    let stub = Stub::playing(&[&slowly]);
+    let (daemon, mut admin) = Daemon::start("exec", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+
+    let (mut child, pidfd) = shapeshifter();
+    let ticket = consent(relay.call_with_fd(access(&[item]), Some(pidfd.as_fd())));
+    stub.await_prompts(1);
+    // The user is looking at a prompt that names the shell.
+    assert_eq!(stub.seen().requests[0].subject.class, Class::Interpreter);
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+
+    let done = outcome(&mut relay, &ticket.id);
+    assert_eq!(done.state, ConsentState::Denied);
+    assert!(done.granted.is_empty());
+    assert_eq!(stub.seen().verdicts, [PromptVerdict::Closed]);
+    assert_eq!(
+        code(relay.call_with_fd(Call::GetSecret(ById { id: item }), Some(pidfd.as_fd()))),
+        ErrorCode::NeedsConsent
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn an_answer_from_a_terminal_takes_the_prompt_down() {
+    let stub = Stub::default();
+    let (daemon, mut admin) = Daemon::start("both", stub.settings());
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    stub.await_prompts(1);
+    let done = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        id: ticket.id,
+        password: Some(Secret::from("pw")),
+        lifetime: Some(Lifetime::Session),
+    })));
+    assert_eq!(done.state, ConsentState::Granted);
+    stub.await_verdict(PromptVerdict::Closed);
+    assert_eq!(outcome(&mut client, &ticket.id), done);
+}
+
+#[test]
+fn the_prompt_shares_the_limit_on_wrong_passwords() {
+    let stub = Stub::playing(&[&[Step::Password("pw", Lifetime::Once)]]);
+    let settings = Settings {
+        timeout: Duration::from_millis(500),
+        ..stub.settings()
+    };
+    let (daemon, mut admin) = Daemon::start("throttle", settings);
+    let item = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+    for _ in 0..5 {
+        let wrong = Call::Authenticate(Authenticate {
+            password: Secret::from("nope"),
+        });
+        assert_eq!(code(client.call(wrong)), ErrorCode::Denied);
+    }
+
+    // Even the right password is not looked at now.
+    let ticket = consent(client.call(access(&[item])));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert!(matches!(
+        stub.seen().verdicts[0],
+        PromptVerdict::Throttled { seconds } if seconds > 200
+    ));
+    assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
+}
+
+#[test]
+fn a_request_with_nothing_to_ask_is_settled_at_once() {
+    let stub = Stub::default();
+    let (daemon, mut admin) = Daemon::start("nothing", stub.settings());
+    let orphaned = orphan(&mut admin, "x");
+    let mut client = daemon.connect();
+
+    // The program's own item.
+    let Reply::Item(own) = client
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "own".into(),
+            attrs: BTreeMap::new(),
+            secret: Secret::from("mine"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap()
+    else {
+        panic!("not an item");
+    };
+    let done = consent(client.call(access(&[own.id])));
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.granted, [own.id]);
+
+    // The password was just given on this connection.
+    client
+        .call(Call::Authenticate(Authenticate {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+    let done = consent(client.call(access(&[orphaned])));
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.granted, [orphaned]);
+
+    assert_eq!(
+        client.next_event(Some(Duration::from_millis(200))).unwrap(),
+        None
+    );
+    assert!(stub.seen().requests.is_empty());
+    assert_eq!(code(client.call(access(&[]))), ErrorCode::Invalid);
+    assert_eq!(
+        code(client.call(access(&[Id::random()]))),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn too_many_waiting_requests_are_refused() {
+    let (daemon, mut admin) = Daemon::start("flood", Settings::default());
+    let items: Vec<Id> = (0..5)
+        .map(|n| orphan(&mut admin, &format!("item {n}")))
+        .collect();
+    let mut client = daemon.connect();
+    for item in &items[..4] {
+        assert_eq!(
+            consent(client.call(access(&[*item]))).state,
+            ConsentState::Pending
+        );
+    }
+    assert_eq!(
+        code(client.call(access(&[items[4]]))),
+        ErrorCode::RateLimited
+    );
+    assert_eq!(pending(&mut admin).len(), 4);
+}
+
+#[test]
+fn subscribers_hear_about_changes_and_nobody_else_does() {
+    let (daemon, mut admin) = Daemon::start("events", Settings::default());
+    let mut watcher = daemon.connect();
+    let mut bystander = daemon.connect();
+    watcher.call(Call::Subscribe).unwrap();
+
+    let Reply::Item(item) = admin
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "a".into(),
+            attrs: BTreeMap::new(),
+            secret: Secret::from("1"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap()
+    else {
+        panic!("not an item");
+    };
+    let about = ItemEvent {
+        id: item.id,
+        collection: item.collection,
+    };
+    admin
+        .call(Call::UpdateItem(UpdateItem {
+            id: item.id,
+            label: Some("b".into()),
+            attrs: None,
+            secret: None,
+            content_type: None,
+        }))
+        .unwrap();
+    admin.call(Call::DeleteItem(ById { id: item.id })).unwrap();
+    let Reply::Collection(collection) = admin
+        .call(Call::CreateCollection(CreateCollection {
+            label: "Work".into(),
+            metadata: MetadataMode::Private,
+            alias: None,
+        }))
+        .unwrap()
+    else {
+        panic!("not a collection");
+    };
+    admin
+        .call(Call::DeleteCollection(ById { id: collection.id }))
+        .unwrap();
+    admin.call(Call::Lock).unwrap();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+
+    let mut heard = Vec::new();
+    while heard.len() < 7 {
+        heard.push(
+            watcher
+                .next_event(SOON)
+                .unwrap()
+                .expect("an event is missing"),
+        );
+    }
+    assert_eq!(
+        heard,
+        [
+            Event::ItemCreated(about),
+            Event::ItemChanged(about),
+            Event::ItemDeleted(about),
+            Event::CollectionCreated(ById { id: collection.id }),
+            Event::CollectionDeleted(ById { id: collection.id }),
+            Event::Locked,
+            Event::Unlocked,
+        ]
+    );
+    assert_eq!(
+        bystander
+            .next_event(Some(Duration::from_millis(200)))
+            .unwrap(),
+        None
+    );
+}

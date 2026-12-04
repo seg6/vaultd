@@ -3,20 +3,22 @@
 use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Access, AccessReply, Action, AuditRecord, Call, Channel, CreateItem, Credential, HelloReply,
-    Id, InitReply, ItemRef, Level, Lifetime, MetadataMode, Mode, ObjectMatch, Op, Ops, Origin,
-    PROTOCOL_VERSION, Policy, Reply, RequestAccess, Secret, SecretReply, StatusReply, StoreState,
-    UpdateItem,
+    Access, AccessReply, Action, AuditRecord, ById, Call, Channel, CreateItem, Credential, Event,
+    HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime, MetadataMode, Mode,
+    ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply, RequestAccess, Secret,
+    SecretReply, StatusReply, StoreState, UpdateItem,
 };
 
 use crate::audit::Audit;
+use crate::consent::{self, Consents, Settings};
 use crate::crypto::{self, KdfParams};
 use crate::error::{Error, Result};
+use crate::events::Sink;
 use crate::grants::{Grants, NewGrant};
 use crate::policy::{self, Decision, Query};
 use crate::subject::{Inspector, Subject};
@@ -36,29 +38,36 @@ pub struct Config {
     pub kdf: Option<KdfParams>,
     /// Copy audit records to the journal.
     pub journal: bool,
+    /// How the user is asked for consent.
+    pub consent: Settings,
 }
 
 /// Per-connection state.
 pub struct Session {
     hello: bool,
-    channel: Channel,
+    pub(crate) channel: Channel,
     client: String,
     /// When the password was last presented here, and the lock epoch then.
     authenticated: Option<(Instant, u64)>,
+    /// Where events for this connection go.
+    pub(crate) sink: Sink,
 }
 
-impl Default for Session {
-    fn default() -> Self {
+impl Session {
+    pub fn new(sink: Sink) -> Self {
         Session {
             hello: false,
             channel: Channel::Direct,
             client: String::new(),
             authenticated: None,
+            sink,
         }
     }
-}
 
-impl Session {
+    pub fn sink(&self) -> &Sink {
+        &self.sink
+    }
+
     pub fn channel(&self) -> Channel {
         self.channel
     }
@@ -82,26 +91,47 @@ pub struct Caller<'a> {
 }
 
 pub struct Core {
-    state: Mutex<State>,
-    kdf: OnceLock<KdfParams>,
-    inspector: Inspector,
+    inner: Arc<Inner>,
 }
 
-struct State {
-    vault: Vault,
-    grants: Grants,
+/// What the core's threads share: connections and the one showing prompts.
+pub(crate) struct Inner {
+    state: Mutex<State>,
+    kdf: OnceLock<KdfParams>,
+    pub(crate) inspector: Inspector,
+    /// Signalled when the queue of consent requests changes.
+    pub(crate) wake: Condvar,
+    pub(crate) consent: Settings,
+}
+
+pub(crate) struct State {
+    pub(crate) vault: Vault,
+    pub(crate) grants: Grants,
     policy: Policy,
     audit: Audit,
-    failures: VecDeque<Instant>,
+    pub(crate) failures: VecDeque<Instant>,
     /// Bumped on every lock, so a password presented before it stops counting.
     epoch: u64,
+    pub(crate) consents: Consents,
+    /// What a requester waits after being turned down for the first time.
+    pub(crate) consents_cooldown: Duration,
+    /// Connections that asked to hear about changes to the store.
+    subscribers: Vec<Sink>,
 }
 
 /// One request as the handlers see it.
-struct Cx<'a> {
-    session: &'a Session,
-    caller: &'a Caller<'a>,
-    fresh: bool,
+pub(crate) struct Cx<'a> {
+    pub(crate) session: &'a Session,
+    pub(crate) caller: &'a Caller<'a>,
+    pub(crate) fresh: bool,
+}
+
+/// Who a decision is about.
+pub(crate) struct Who<'a> {
+    pub(crate) subject: &'a Subject,
+    pub(crate) channel: Channel,
+    /// The password was just presented on the subject's own connection.
+    pub(crate) fresh: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,7 +150,22 @@ struct Verdict {
     decision: Decision,
 }
 
-fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
+/// What to do with each item of an access request.
+pub(crate) struct Plan {
+    /// Usable already.
+    pub(crate) granted: Vec<Id>,
+    /// Consent is present; a grant of at most this lifetime is due.
+    pub(crate) to_grant: Vec<(Id, Lifetime)>,
+    pub(crate) refused: Vec<Id>,
+    /// Items the user has yet to be asked about.
+    pub(crate) ask: Vec<Id>,
+    /// The consent level still missing, if any.
+    pub(crate) needs: Option<Level>,
+    /// The longest lifetime policy allows for every item that needs asking.
+    pub(crate) cap: Lifetime,
+}
+
+pub(crate) fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
     match &mut record.detail {
         Some(detail) => {
             detail.push_str("; ");
@@ -131,7 +176,15 @@ fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
 }
 
 impl Cx<'_> {
-    fn record(&self, event: &str, outcome: &str) -> AuditRecord {
+    pub(crate) fn who(&self) -> Who<'_> {
+        Who {
+            subject: self.caller.subject,
+            channel: self.session.channel,
+            fresh: self.fresh,
+        }
+    }
+
+    pub(crate) fn record(&self, event: &str, outcome: &str) -> AuditRecord {
         let mut record = AuditRecord {
             event: event.to_owned(),
             outcome: outcome.to_owned(),
@@ -165,7 +218,7 @@ impl Core {
         if let Some(params) = config.kdf {
             let _ = kdf.set(params);
         }
-        Ok(Core {
+        let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 vault: Vault::open(dir)?,
                 grants: Grants::default(),
@@ -173,21 +226,54 @@ impl Core {
                 audit: Audit::new(config.journal),
                 failures: VecDeque::new(),
                 epoch: 0,
+                consents: Consents::default(),
+                consents_cooldown: config.consent.cooldown,
+                subscribers: Vec::new(),
             }),
             kdf,
             inspector: Inspector::default(),
-        })
+            wake: Condvar::new(),
+            consent: config.consent,
+        });
+        consent::spawn(Arc::clone(&inner))?;
+        Ok(Core { inner })
     }
 
     pub fn inspector(&self) -> &Inspector {
-        &self.inspector
+        &self.inner.inspector
     }
 
     pub fn store_state(&self) -> StoreState {
-        self.lock().vault.state()
+        self.inner.lock().vault.state()
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub fn dispatch(
+        &self,
+        session: &mut Session,
+        caller: &Caller<'_>,
+        call: Call,
+    ) -> Result<Reply> {
+        self.inner.dispatch(session, caller, call)
+    }
+
+    /// Forgets a connection that has closed: its subscription, and any
+    /// consent request it was still waiting for.
+    pub fn disconnect(&self, session: &Session) {
+        self.inner.lock().drop_connection(session.sink.id());
+        self.inner.wake.notify_all();
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // Lets the thread that shows prompts end.
+        self.inner.lock().consents.shut_down();
+        self.inner.wake.notify_all();
+    }
+}
+
+impl Inner {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         // A panic aborts the process, so the lock is never left poisoned.
         self.state.lock().expect("core state lock")
     }
@@ -197,12 +283,7 @@ impl Core {
         *self.kdf.get_or_init(|| crypto::calibrate(KDF_TARGET_MS))
     }
 
-    pub fn dispatch(
-        &self,
-        session: &mut Session,
-        caller: &Caller<'_>,
-        call: Call,
-    ) -> Result<Reply> {
+    fn dispatch(&self, session: &mut Session, caller: &Caller<'_>, call: Call) -> Result<Reply> {
         if !session.hello && !matches!(call, Call::Hello(_)) {
             return Err(Error::invalid("the first request must be Hello"));
         }
@@ -222,7 +303,7 @@ impl Core {
                 Ok(Reply::Hello(HelloReply {
                     version: PROTOCOL_VERSION,
                     mode: Mode::User,
-                    state: self.store_state(),
+                    state: self.lock().vault.state(),
                 }))
             }
             Call::Init(init) => {
@@ -238,7 +319,13 @@ impl Core {
             Call::Authenticate(auth) => {
                 self.present(session, caller, Credential::Password(auth.password), false)
             }
-            other => self.lock().handle(session, caller, other),
+            Call::AnswerConsent(answer) => self.answer_consent(session, caller, answer),
+            other => {
+                let reply = self.lock().handle(session, caller, other);
+                // The queue of consent requests may have changed.
+                self.wake.notify_all();
+                reply
+            }
         }
     }
 
@@ -284,6 +371,10 @@ impl Core {
                         state.relock();
                         return Err(err);
                     }
+                    state.emit(Event::Unlocked);
+                    // Whoever was being asked to unlock no longer needs to.
+                    state.settle_unlocks();
+                    self.wake.notify_all();
                     true
                 }
                 _ => return Err(Error::Locked),
@@ -314,7 +405,7 @@ impl Core {
 }
 
 impl State {
-    fn cx<'a>(&self, session: &'a Session, caller: &'a Caller<'a>) -> Cx<'a> {
+    pub(crate) fn cx<'a>(&self, session: &'a Session, caller: &'a Caller<'a>) -> Cx<'a> {
         Cx {
             session,
             caller,
@@ -322,13 +413,25 @@ impl State {
         }
     }
 
-    fn log(&self, record: AuditRecord) {
+    pub(crate) fn log(&self, record: AuditRecord) {
         if let Err(err) = self.audit.append(&self.vault, &record) {
             eprintln!("vaultd: cannot write the audit log: {err}");
         }
     }
 
-    fn require_unlocked(&self) -> Result<()> {
+    /// Tells every subscribed connection. Never blocks.
+    pub(crate) fn emit(&mut self, event: Event) {
+        self.subscribers.retain(|sink| !sink.overflowed());
+        for sink in &self.subscribers {
+            sink.push(event.clone());
+        }
+    }
+
+    pub(crate) fn unsubscribe(&mut self, connection: u64) {
+        self.subscribers.retain(|sink| sink.id() != connection);
+    }
+
+    pub(crate) fn require_unlocked(&self) -> Result<()> {
         match self.vault.state() {
             StoreState::Unlocked => Ok(()),
             StoreState::Locked => Err(Error::Locked),
@@ -336,7 +439,8 @@ impl State {
         }
     }
 
-    fn throttle(&mut self) -> Result<()> {
+    /// Seconds until another password may be tried, after too many wrong ones.
+    pub(crate) fn throttled(&mut self) -> Option<u64> {
         while self
             .failures
             .front()
@@ -346,17 +450,23 @@ impl State {
         }
         match self.failures.front() {
             Some(oldest) if self.failures.len() >= FAILURE_LIMIT => {
-                let wait = FAILURE_WINDOW.saturating_sub(oldest.elapsed()).as_secs() + 1;
-                Err(Error::RateLimited(format!(
-                    "too many failed attempts; try again in {wait} s"
-                )))
+                Some(FAILURE_WINDOW.saturating_sub(oldest.elapsed()).as_secs() + 1)
             }
-            _ => Ok(()),
+            _ => None,
+        }
+    }
+
+    fn throttle(&mut self) -> Result<()> {
+        match self.throttled() {
+            Some(wait) => Err(Error::RateLimited(format!(
+                "too many failed attempts; try again in {wait} s"
+            ))),
+            None => Ok(()),
         }
     }
 
     /// Loads what only exists under the master key.
-    fn load_unlocked(&mut self) -> Result<()> {
+    pub(crate) fn load_unlocked(&mut self) -> Result<()> {
         self.grants.load(&self.vault)?;
         self.policy = match self.vault.sealed_get("policy")? {
             Some(bytes) => decode(&bytes).map_err(|_| Error::Corrupt("policy"))?,
@@ -365,11 +475,14 @@ impl State {
         Ok(())
     }
 
-    fn relock(&mut self) {
+    pub(crate) fn relock(&mut self) {
         self.vault.lock();
         self.grants.clear();
         self.policy = policy::default_policy();
         self.epoch += 1;
+        // A lock ends everything that was waiting on the user.
+        self.dismiss_all("the store was locked");
+        self.emit(Event::Locked);
     }
 
     fn init(
@@ -462,6 +575,7 @@ impl State {
                 let mut record = cx.record("CreateCollection", "ok");
                 record.collection = Some(info.id);
                 self.log(record);
+                self.emit(Event::CollectionCreated(ById { id: info.id }));
                 Ok(Reply::Collection(info))
             }
             Call::DeleteCollection(by) => {
@@ -478,6 +592,7 @@ impl State {
                 record.collection = Some(by.id);
                 note(&mut record, format!("{} items", items.len()));
                 self.log(record);
+                self.emit(Event::CollectionDeleted(by));
                 Ok(Reply::Done)
             }
             Call::SetAlias(alias) => {
@@ -488,6 +603,9 @@ impl State {
                 record.collection = alias.collection;
                 note(&mut record, format!("alias {}", alias.name));
                 self.log(record);
+                if let Some(id) = alias.collection {
+                    self.emit(Event::CollectionChanged(ById { id }));
+                }
                 Ok(Reply::Done)
             }
 
@@ -525,9 +643,13 @@ impl State {
                     Op::Delete,
                     &verdict,
                 ));
+                self.emit(Event::ItemDeleted(ItemEvent {
+                    id: by.id,
+                    collection,
+                }));
                 Ok(Reply::Done)
             }
-            Call::RequestAccess(request) => self.request_access(&cx, request),
+            Call::RequestAccess(request) => self.request_access(&cx, request).map(Reply::Access),
             Call::GetSecret(by) => {
                 self.require_unlocked()?;
                 let collection = self.vault.item_collection(&by.id)?;
@@ -594,25 +716,44 @@ impl State {
             Call::AuditTail(tail) => Ok(Reply::Audit(self.audit.tail(&self.vault, tail.count)?)),
             Call::AuditVerify => Ok(Reply::AuditVerify(self.audit.verify(&self.vault)?)),
 
+            Call::Subscribe => {
+                let sink = &cx.session.sink;
+                if !self.subscribers.iter().any(|known| known.id() == sink.id()) {
+                    self.subscribers.push(sink.clone());
+                }
+                Ok(Reply::Done)
+            }
+            Call::StartConsent(start) => self.start_consent(&cx, start),
+            Call::GetConsent(by) => self.consent_info(&by.id).map(Reply::Consent),
+            Call::CancelConsent(by) => self.cancel_consent(&cx, &by.id),
+            Call::ListConsents => Ok(Reply::Consents(self.pending_consents())),
+
             Call::Hello(_)
             | Call::Init(_)
             | Call::Unlock(_)
             | Call::Authenticate(_)
-            | Call::SetPassword(_) => Err(Error::Internal(
+            | Call::SetPassword(_)
+            | Call::AnswerConsent(_) => Err(Error::Internal(
                 "request routed to the wrong handler".into(),
             )),
         }
     }
 
     /// Deny rule, then grant, then the first matching rule.
-    fn verdict(&self, cx: &Cx<'_>, item: Option<&Id>, collection: &Id, op: Op) -> Result<Verdict> {
+    fn verdict(
+        &self,
+        who: &Who<'_>,
+        item: Option<&Id>,
+        collection: &Id,
+        op: Op,
+    ) -> Result<Verdict> {
         let mut names = vec![collection.to_string()];
         names.extend(self.vault.db().aliases_of(collection)?);
         let decision = policy::evaluate(
             &self.policy,
             &Query {
-                subject: cx.caller.subject,
-                channel: cx.session.channel,
+                subject: who.subject,
+                channel: who.channel,
                 collection: &names,
                 op,
             },
@@ -625,12 +766,12 @@ impl State {
         };
         if decision.action == Action::Deny {
             verdict.outcome = Outcome::Deny;
-        } else if let Some(grant) = self.grants.find(cx.caller.subject, item, collection, op) {
+        } else if let Some(grant) = self.grants.find(who.subject, item, collection, op) {
             verdict.outcome = Outcome::Allow;
             verdict.grant = Some(grant.id);
         } else if decision.action == Action::Allow {
             verdict.outcome = Outcome::Allow;
-        } else if cx.fresh && decision.level == Level::Password {
+        } else if who.fresh && decision.level == Level::Password {
             verdict.outcome = Outcome::Allow;
             verdict.inline = true;
         }
@@ -647,7 +788,7 @@ impl State {
         collection: &Id,
         op: Op,
     ) -> Result<Verdict> {
-        let verdict = self.verdict(cx, Some(item), collection, op)?;
+        let verdict = self.verdict(&cx.who(), Some(item), collection, op)?;
         let (outcome, err) = match verdict.outcome {
             Outcome::Allow => return Ok(verdict),
             Outcome::Ask => ("needs-consent", Error::NeedsConsent(verdict.decision.level)),
@@ -705,7 +846,10 @@ impl State {
                 meta: None,
             });
         }
-        let access = match self.verdict(cx, Some(&id), &collection, Op::Read)?.outcome {
+        let access = match self
+            .verdict(&cx.who(), Some(&id), &collection, Op::Read)?
+            .outcome
+        {
             Outcome::Allow => Access::Granted,
             Outcome::Ask => Access::Ask,
             Outcome::Deny => Access::Denied,
@@ -754,12 +898,20 @@ impl State {
                 Op::Write,
                 &verdict,
             ));
+            self.emit(Event::ItemChanged(ItemEvent {
+                id: existing,
+                collection,
+            }));
             return Ok(Reply::Item(self.item_ref(cx, existing, collection)?));
         }
 
         // Storing a secret discloses nothing, so it needs no consent. A deny
         // rule still applies.
-        if self.verdict(cx, None, &collection, Op::Write)?.outcome == Outcome::Deny {
+        if self
+            .verdict(&cx.who(), None, &collection, Op::Write)?
+            .outcome
+            == Outcome::Deny
+        {
             let mut record = cx.record("CreateItem", "denied");
             record.collection = Some(collection);
             record.op = Some(Op::Write);
@@ -791,6 +943,7 @@ impl State {
         record.op = Some(Op::Write);
         record.grant = Some(grant.id);
         self.log(record);
+        self.emit(Event::ItemCreated(ItemEvent { id, collection }));
         Ok(Reply::Item(self.item_ref(cx, id, collection)?))
     }
 
@@ -817,12 +970,76 @@ impl State {
             Op::Write,
             &verdict,
         ));
+        self.emit(Event::ItemChanged(ItemEvent {
+            id: update.id,
+            collection,
+        }));
         Ok(Reply::Item(self.item_ref(cx, update.id, collection)?))
     }
 
-    /// Turns a consent that is already present on the connection into grants.
-    fn request_access(&mut self, cx: &Cx<'_>, request: RequestAccess) -> Result<Reply> {
-        self.require_unlocked()?;
+    /// Sorts the items of an access request by what stands between the
+    /// subject and each of them.
+    ///
+    /// `consented` says the user has just agreed to the request through a
+    /// prompt, which is worth what a password on the connection is worth.
+    /// Items that have been deleted meanwhile are then passed over.
+    pub(crate) fn plan_access(
+        &self,
+        who: &Who<'_>,
+        items: &[Id],
+        ops: &[Op],
+        lifetime: Lifetime,
+        consented: bool,
+    ) -> Result<Plan> {
+        let mut plan = Plan {
+            granted: Vec::new(),
+            to_grant: Vec::new(),
+            refused: Vec::new(),
+            ask: Vec::new(),
+            needs: None,
+            cap: Lifetime::Persistent,
+        };
+        for item in items {
+            let collection = match self.vault.item_collection(item) {
+                Ok(collection) => collection,
+                Err(Error::NotFound(_)) if consented => continue,
+                Err(err) => return Err(err),
+            };
+            let mut lifetime = lifetime;
+            let mut wanted = false;
+            let mut asking = false;
+            let mut denied = false;
+            for op in ops {
+                let verdict = self.verdict(who, Some(item), &collection, *op)?;
+                let level = verdict.decision.level;
+                match verdict.outcome {
+                    Outcome::Deny => denied = true,
+                    Outcome::Allow if !verdict.inline => {}
+                    Outcome::Ask if !(consented && level == Level::Password) => {
+                        asking = true;
+                        plan.needs = Some(plan.needs.map_or(level, |known| known.max(level)));
+                        plan.cap = plan.cap.min(verdict.decision.max_lifetime);
+                    }
+                    Outcome::Allow | Outcome::Ask => {
+                        wanted = true;
+                        lifetime = lifetime.min(verdict.decision.max_lifetime);
+                    }
+                }
+            }
+            if denied {
+                plan.refused.push(*item);
+            } else if asking {
+                plan.ask.push(*item);
+            } else if wanted {
+                plan.to_grant.push((*item, lifetime));
+            } else {
+                plan.granted.push(*item);
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn check_access_request(request: &RequestAccess) -> Result<Vec<Op>> {
         let ops = request.ops.list();
         if request.items.is_empty() || request.items.len() > MAX_BATCH {
             return Err(Error::invalid(format!(
@@ -832,37 +1049,26 @@ impl State {
         if ops.is_empty() {
             return Err(Error::invalid("no operation was requested"));
         }
+        Ok(ops)
+    }
+
+    /// Turns a consent that is already present on the connection into grants.
+    pub(crate) fn request_access(
+        &mut self,
+        cx: &Cx<'_>,
+        request: RequestAccess,
+    ) -> Result<AccessReply> {
+        self.require_unlocked()?;
+        let ops = State::check_access_request(&request)?;
 
         // Decide everything before granting anything.
-        let mut granted = Vec::new();
-        let mut to_grant = Vec::new();
-        let mut refused = Vec::new();
-        let mut needs = None;
-        for item in &request.items {
-            let collection = self.vault.item_collection(item)?;
-            let mut lifetime = request.lifetime;
-            let mut wanted = false;
-            let mut denied = false;
-            for op in &ops {
-                let verdict = self.verdict(cx, Some(item), &collection, *op)?;
-                match verdict.outcome {
-                    Outcome::Deny => denied = true,
-                    Outcome::Ask => needs = Some(verdict.decision.level),
-                    Outcome::Allow if verdict.inline => {
-                        wanted = true;
-                        lifetime = lifetime.min(verdict.decision.max_lifetime);
-                    }
-                    Outcome::Allow => {}
-                }
-            }
-            if denied {
-                refused.push(*item);
-            } else if wanted {
-                to_grant.push((*item, lifetime));
-            } else {
-                granted.push(*item);
-            }
-        }
+        let Plan {
+            mut granted,
+            to_grant,
+            refused,
+            needs,
+            ..
+        } = self.plan_access(&cx.who(), &request.items, &ops, request.lifetime, false)?;
         if let Some(level) = needs {
             let mut record = cx.record("RequestAccess", "needs-consent");
             record.items = request.items.clone();
@@ -897,9 +1103,9 @@ impl State {
             note(&mut record, format!("{} denied by policy", refused.len()));
         }
         self.log(record);
-        Ok(Reply::Access(AccessReply {
+        Ok(AccessReply {
             granted,
             lifetime: shortest,
-        }))
+        })
     }
 }

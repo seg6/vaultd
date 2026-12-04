@@ -61,6 +61,12 @@ pub enum Call {
     SetPolicy(SetPolicy),
     AuditTail(AuditTail),
     AuditVerify,
+    Subscribe,
+    StartConsent(StartConsent),
+    GetConsent(ById),
+    CancelConsent(ById),
+    ListConsents,
+    AnswerConsent(AnswerConsent),
 }
 
 impl Call {
@@ -93,6 +99,12 @@ impl Call {
             Call::SetPolicy(_) => "SetPolicy",
             Call::AuditTail(_) => "AuditTail",
             Call::AuditVerify => "AuditVerify",
+            Call::Subscribe => "Subscribe",
+            Call::StartConsent(_) => "StartConsent",
+            Call::GetConsent(_) => "GetConsent",
+            Call::CancelConsent(_) => "CancelConsent",
+            Call::ListConsents => "ListConsents",
+            Call::AnswerConsent(_) => "AnswerConsent",
         }
     }
 }
@@ -114,6 +126,49 @@ pub enum Reply {
     Policy(Policy),
     Audit(Vec<AuditEntry>),
     AuditVerify(AuditVerifyReply),
+    Consent(ConsentInfo),
+    Consents(Vec<ConsentInfo>),
+}
+
+/// Something the core tells a connection without being asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    /// A consent request made on this connection reached an outcome.
+    ConsentCompleted(ConsentInfo),
+    // The rest go to connections that sent `Subscribe`.
+    Locked,
+    Unlocked,
+    ItemCreated(ItemEvent),
+    ItemChanged(ItemEvent),
+    ItemDeleted(ItemEvent),
+    CollectionCreated(ById),
+    CollectionChanged(ById),
+    CollectionDeleted(ById),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemEvent {
+    pub id: Id,
+    pub collection: Id,
+}
+
+/// An event on the wire. It has no `id`, which tells it from a response.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EventFrame {
+    pub event: Event,
+}
+
+/// Any frame the core sends: a response or an event.
+#[derive(Debug, Deserialize)]
+pub struct Incoming {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub ok: Option<Reply>,
+    #[serde(default)]
+    pub err: Option<ErrorBody>,
+    #[serde(default)]
+    pub event: Option<Event>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,7 +293,7 @@ pub struct SetPassword {
 
 // --- collections and items -------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ById {
     pub id: Id,
 }
@@ -441,7 +496,7 @@ pub enum Level {
     Touch,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestAccess {
     pub items: Vec<Id>,
     pub ops: Ops,
@@ -460,6 +515,82 @@ pub struct AccessReply {
 pub struct SecretReply {
     pub secret: Secret,
     pub content_type: String,
+}
+
+// --- consent ---------------------------------------------------------------
+
+/// Asks the user. The reply comes at once; the outcome follows as an
+/// [`Event::ConsentCompleted`] on the same connection unless the reply
+/// already carries it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StartConsent {
+    pub what: ConsentWhat,
+    /// Where the requester's session shows windows: display variables such
+    /// as `WAYLAND_DISPLAY`. The core may have been started before the
+    /// session existed and then has none of its own. Unknown names are
+    /// dropped.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsentWhat {
+    /// Open the store.
+    Unlock,
+    /// Grants for the calling subject on these items.
+    Access(RequestAccess),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsentState {
+    Pending,
+    /// The user agreed, or nothing needed asking.
+    Granted,
+    /// The user declined, did not answer in time, or the request was
+    /// withdrawn.
+    Dismissed,
+    /// Policy refuses the request; asking again will not help.
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentInfo {
+    pub id: Id,
+    pub state: ConsentState,
+    /// The request is for unlocking the store, not for items.
+    pub unlock: bool,
+    pub subject: Box<SubjectSummary>,
+    /// Name of the forwarding service, for a relayed request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayer: Option<String>,
+    /// How many items were asked for.
+    pub items: u32,
+    pub ops: Ops,
+    /// Lifetimes the user may choose from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifetimes: Vec<Lifetime>,
+    /// Items the subject may now use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted: Vec<Id>,
+    /// Lifetime of the grants given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
+    /// Seconds since the request was made.
+    pub age: u32,
+}
+
+/// Answers a pending request from a terminal.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AnswerConsent {
+    pub id: Id,
+    /// The store password. `None` declines the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+    /// Defaults to the shortest lifetime on offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<Lifetime>,
 }
 
 // --- grants ----------------------------------------------------------------

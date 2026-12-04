@@ -1,14 +1,16 @@
 //! A blocking client for the core protocol.
 
+use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::frame;
 use crate::{
-    Call, Channel, ErrorBody, Hello, HelloReply, Outcome, PROTOCOL_VERSION, Reply, Request,
-    Response,
+    Call, Channel, ConsentInfo, ErrorBody, Event, Hello, HelloReply, Id, Incoming,
+    PROTOCOL_VERSION, Reply, Request,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +26,16 @@ pub enum ClientError {
 pub struct Client {
     sock: UnixStream,
     next_id: u64,
+    /// Events that arrived while a response was being waited for.
+    events: VecDeque<Event>,
+}
+
+impl AsFd for Client {
+    /// The socket, for a caller that waits on several things at once. When
+    /// it is readable, [`Client::next_event`] has something to return.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sock.as_fd()
+    }
 }
 
 impl Client {
@@ -40,7 +52,11 @@ impl Client {
         channel: Channel,
     ) -> Result<(Self, HelloReply), ClientError> {
         let sock = UnixStream::connect(path)?;
-        let mut client = Client { sock, next_id: 1 };
+        let mut client = Client {
+            sock,
+            next_id: 1,
+            events: VecDeque::new(),
+        };
         let reply = client.call(Call::Hello(Hello {
             version: PROTOCOL_VERSION,
             channel,
@@ -69,18 +85,89 @@ impl Client {
         let payload = frame::encode(&Request { id, call })?;
         frame::send(self.sock.as_fd(), &payload, fd)?;
 
+        loop {
+            let incoming = self.recv()?;
+            if let Some(event) = incoming.event {
+                self.events.push_back(event);
+                continue;
+            }
+            if incoming.id != Some(id) {
+                return Err(ClientError::Protocol(format!(
+                    "response {:?} does not answer request {id}",
+                    incoming.id
+                )));
+            }
+            return match (incoming.ok, incoming.err) {
+                (Some(reply), None) => Ok(reply),
+                (None, Some(body)) => Err(ClientError::Server(body)),
+                _ => Err(ClientError::Protocol(
+                    "a response is neither ok nor err".into(),
+                )),
+            };
+        }
+    }
+
+    fn recv(&mut self) -> Result<Incoming, ClientError> {
         let frame = frame::recv(self.sock.as_fd())?
             .ok_or_else(|| ClientError::Protocol("the core closed the connection".into()))?;
-        let response: Response = frame::decode(&frame.payload)?;
-        if response.id != id {
-            return Err(ClientError::Protocol(format!(
-                "response {} does not answer request {id}",
-                response.id
-            )));
+        Ok(frame::decode(&frame.payload)?)
+    }
+
+    /// The next event, waiting up to `timeout` for one; forever if `None`.
+    pub fn next_event(&mut self, timeout: Option<Duration>) -> Result<Option<Event>, ClientError> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(Some(event));
         }
-        match response.outcome {
-            Outcome::Ok(reply) => Ok(reply),
-            Outcome::Err(body) => Err(ClientError::Server(body)),
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        loop {
+            let wait = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    left.as_millis().min(i32::MAX as u128) as i32
+                }
+                None => -1,
+            };
+            let mut poll = libc::pollfd {
+                fd: self.sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd that lives across the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, wait) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            if ready == 0 {
+                return Ok(None);
+            }
+            return match self.recv()?.event {
+                Some(event) => Ok(Some(event)),
+                None => Err(ClientError::Protocol(
+                    "a response arrived with no request waiting".into(),
+                )),
+            };
+        }
+    }
+
+    /// Waits for the outcome of a consent request started on this
+    /// connection. Other events that arrive meanwhile are dropped.
+    pub fn wait_consent(
+        &mut self,
+        id: &Id,
+        timeout: Option<Duration>,
+    ) -> Result<Option<ConsentInfo>, ClientError> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        loop {
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            match self.next_event(left)? {
+                Some(Event::ConsentCompleted(info)) if info.id == *id => return Ok(Some(info)),
+                Some(_) => {}
+                None => return Ok(None),
+            }
         }
     }
 }
