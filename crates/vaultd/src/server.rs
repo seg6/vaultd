@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use vaultd_proto::frame;
-use vaultd_proto::{Channel, ErrorBody, ErrorCode, EventFrame, Outcome, Request, Response};
+use vaultd_proto::{
+    Channel, ErrorBody, ErrorCode, EventFrame, MAX_REPLY, Outcome, Request, Response,
+};
 
 use crate::core::{Caller, Core, Session};
 use crate::error::{Error, Result};
@@ -271,7 +273,20 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 Outcome::Err(err.body())
             }
         };
-        let reply = frame::encode(&Response { id, outcome })?;
+        // An answer can be a list of everything in the store, and how
+        // long that is depends on what programs have put there. One that
+        // is too long even so is a refusal, not the end of the connection.
+        let reply = match frame::encode_large(&Response { id, outcome }) {
+            Ok(reply) if reply.len() <= MAX_REPLY => reply,
+            Ok(_) => frame::encode(&Response {
+                id,
+                outcome: Outcome::Err(ErrorBody::new(
+                    ErrorCode::Invalid,
+                    "the answer is too long to send; ask about less at a time",
+                )),
+            })?,
+            Err(err) => return Err(err),
+        };
         frame::send(sock, &reply, None)?;
     }
 }

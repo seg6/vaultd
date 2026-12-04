@@ -22,6 +22,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Largest frame either side will send or accept.
 pub const MAX_FRAME: usize = 1 << 20;
+/// The largest answer the core sends and a client takes. A request is one
+/// frame of at most [`MAX_FRAME`]; an answer can be a list of everything
+/// in the store, and how long that is depends on what programs have put
+/// there.
+pub const MAX_REPLY: usize = 64 << 20;
 
 /// Largest secret the store keeps: what still fits a frame on its way out.
 pub const MAX_SECRET: usize = MAX_FRAME - 4096;

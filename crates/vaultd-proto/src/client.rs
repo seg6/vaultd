@@ -123,7 +123,7 @@ impl Client {
     }
 
     fn recv(&mut self) -> Result<Incoming, ClientError> {
-        let frame = frame::recv(self.sock.as_fd())?
+        let frame = frame::recv_reply(self.sock.as_fd())?
             .ok_or_else(|| ClientError::Protocol("the core closed the connection".into()))?;
         Ok(frame::decode(&frame.payload)?)
     }

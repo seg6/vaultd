@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::MAX_FRAME;
+use crate::{MAX_FRAME, MAX_REPLY};
 
 /// One received frame.
 pub struct Frame {
@@ -83,8 +83,9 @@ pub fn encode<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
-/// Serialises to CBOR something that does not travel as a frame, such as
-/// the contents of a backup, and so may be larger than one.
+/// Serialises to CBOR something that may be larger than a request: an
+/// answer, or the contents of a backup, which does not travel as a frame
+/// at all.
 pub fn encode_large<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut out = WipingWriter(Vec::with_capacity(512));
     ciborium::into_writer(msg, &mut out).map_err(|e| invalid(e.to_string()))?;
@@ -106,8 +107,11 @@ pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
 }
 
 /// Sends one frame, attaching `pass` to its first byte.
+///
+/// Whether the other side takes a frame longer than [`MAX_FRAME`] is up
+/// to how it receives: with [`recv`] it does not.
 pub fn send(sock: BorrowedFd<'_>, payload: &[u8], pass: Option<BorrowedFd<'_>>) -> io::Result<()> {
-    if payload.len() > MAX_FRAME {
+    if payload.len() > MAX_REPLY {
         return Err(invalid("message exceeds the frame limit"));
     }
     let header = (payload.len() as u32).to_le_bytes();
@@ -193,6 +197,17 @@ pub fn send(sock: BorrowedFd<'_>, payload: &[u8], pass: Option<BorrowedFd<'_>>) 
 /// frame put together from more than one sender is refused. So nobody can
 /// have part of a request written by a program it started for the purpose.
 pub fn recv(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
+    recv_within(sock, MAX_FRAME)
+}
+
+/// Receives one frame that may be as long as an answer of the core's,
+/// [`MAX_REPLY`]. For clients, which have to trust the core in any case;
+/// room for the whole frame is made on the word of its first four bytes.
+pub fn recv_reply(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
+    recv_within(sock, MAX_REPLY)
+}
+
+fn recv_within(sock: BorrowedFd<'_>, limit: usize) -> io::Result<Option<Frame>> {
     let mut header = [0u8; 4];
     let mut got = 0;
     let mut fd = None;
@@ -225,7 +240,7 @@ pub fn recv(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
     }
 
     let len = u32::from_le_bytes(header) as usize;
-    if len > MAX_FRAME {
+    if len > limit {
         return Err(invalid("frame exceeds the limit"));
     }
 
