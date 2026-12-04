@@ -1,0 +1,171 @@
+//! The session bus: owning the name, reading what arrives, and asking the
+//! bus which process a caller is.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+
+use zbus::blocking::{Connection, MessageIterator, connection};
+use zbus::fdo::{ConnectionCredentials, RequestNameFlags, RequestNameReply};
+use zbus::message::{Message, Type};
+
+use crate::fault::Fault;
+use crate::service::Input;
+
+pub const NAME: &str = "org.freedesktop.secrets";
+
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+
+/// Method calls that may wait to be handled. Past this, callers are told
+/// to slow down instead of being queued without bound.
+const MAX_BACKLOG: usize = 512;
+
+/// Connects to the session bus, or to the bus at `address`.
+pub fn connect(address: Option<&str>) -> zbus::Result<Connection> {
+    match address {
+        Some(address) => connection::Builder::address(address)?.build(),
+        None => Connection::session(),
+    }
+}
+
+/// Takes the Secret Service name. With `replace`, from a service that
+/// allows being replaced.
+pub fn own_name(bus: &Connection, replace: bool) -> Result<(), String> {
+    let mut flags = RequestNameFlags::DoNotQueue.into();
+    if replace {
+        flags |= RequestNameFlags::ReplaceExisting;
+    }
+    match bus.request_name_with_flags(NAME, flags) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
+        Ok(_) | Err(zbus::Error::NameTaken) => Err(format!(
+            "another service owns {NAME}{}; stop it first",
+            owner(bus).map_or(String::new(), |who| format!(" ({who})")),
+        )),
+        Err(err) => Err(format!("cannot take the name {NAME}: {err}")),
+    }
+}
+
+/// Describes the current owner of the name, for an error message.
+fn owner(bus: &Connection) -> Option<String> {
+    let reply = bus
+        .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(NAME,))
+        .ok()?;
+    let unique: String = reply.body().deserialize().ok()?;
+    let reply = bus
+        .call_method(
+            Some(BUS),
+            BUS_PATH,
+            Some(BUS),
+            "GetConnectionUnixProcessID",
+            &(unique.as_str(),),
+        )
+        .ok()?;
+    let pid: u32 = reply.body().deserialize().ok()?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "an unknown program".into());
+    Some(format!("{exe}, process {pid}"))
+}
+
+/// Asks to hear when clients leave the bus.
+pub fn watch_departures(bus: &Connection) -> zbus::Result<()> {
+    // The third argument is the new owner: empty when a name is given up.
+    let rule = format!(
+        "type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',\
+         member='NameOwnerChanged',arg2=''"
+    );
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &(rule,))?;
+    Ok(())
+}
+
+/// The process behind a unique bus name, as a pidfd the bus took from the
+/// client's socket. A bus that cannot say is not guessed around: a PID
+/// could have been reused by the time anyone looks at it.
+pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
+    let refuse = |why: &str| Fault::AccessDenied(format!("cannot tell who is calling: {why}"));
+    let reply = bus
+        .call_method(
+            Some(BUS),
+            BUS_PATH,
+            Some(BUS),
+            "GetConnectionCredentials",
+            &(sender,),
+        )
+        .map_err(|err| refuse(&err.to_string()))?;
+    let credentials: ConnectionCredentials = reply
+        .body()
+        .deserialize()
+        .map_err(|err| refuse(&err.to_string()))?;
+    let fd = credentials
+        .process_fd()
+        .ok_or_else(|| refuse("the message bus is too old to identify processes"))?;
+    fd.as_fd()
+        .try_clone_to_owned()
+        .map_err(|err| refuse(&err.to_string()))
+}
+
+/// Counts method calls that have been read and not handled yet.
+#[derive(Clone, Default)]
+pub struct Backlog(Arc<AtomicUsize>);
+
+impl Backlog {
+    pub fn handled(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Passes on what arrives from the bus until the connection ends.
+///
+/// This thread never waits on the service: the bus library hands every
+/// message to every reader, so a reader that stalls would also hold up the
+/// replies the service's own thread is waiting for.
+pub fn read(messages: MessageIterator, bus: Connection, out: Sender<Input>, backlog: Backlog) {
+    for msg in messages {
+        let Ok(msg) = msg else { break };
+        let input = match msg.message_type() {
+            Type::MethodCall => {
+                if backlog.0.fetch_add(1, Ordering::Relaxed) >= MAX_BACKLOG {
+                    backlog.handled();
+                    let _ = bus.reply_error(
+                        &msg.header(),
+                        "org.freedesktop.DBus.Error.LimitsExceeded",
+                        &("too many calls are waiting",),
+                    );
+                    continue;
+                }
+                Input::Call(msg)
+            }
+            Type::Signal => match from_the_bus(&msg) {
+                Some(input) => input,
+                None => continue,
+            },
+            _ => continue,
+        };
+        if out.send(input).is_err() {
+            return;
+        }
+    }
+    let _ = out.send(Input::Closed);
+}
+
+/// What a signal from the bus itself means to the service.
+fn from_the_bus(msg: &Message) -> Option<Input> {
+    let header = msg.header();
+    if header.sender()?.as_str() != BUS || header.interface()?.as_str() != BUS {
+        return None;
+    }
+    let body = msg.body();
+    match header.member()?.as_str() {
+        "NameOwnerChanged" => {
+            let (name, _, new): (String, String, String) = body.deserialize().ok()?;
+            (new.is_empty() && name.starts_with(':')).then_some(Input::Gone(name))
+        }
+        "NameLost" => {
+            let name: String = body.deserialize().ok()?;
+            (name == NAME).then_some(Input::NameLost)
+        }
+        _ => None,
+    }
+}

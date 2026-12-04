@@ -1,0 +1,164 @@
+//! The connection to the core.
+//!
+//! One relayed connection carries every request. Requests are made by the
+//! service's own thread; a second thread watches the socket so events arrive
+//! while nothing is being asked. When the core goes away the next request
+//! connects again, which also starts a socket-activated core.
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use vaultd_proto::{Call, Channel, Client, ClientError, ErrorBody, Event, Reply};
+
+/// Name the core logs for this client.
+const CLIENT_NAME: &str = "vault-session";
+
+/// What the core sends without being asked.
+pub enum Notice {
+    Event(Event),
+    /// The connection ended. Requests it was still waiting on are lost.
+    Lost,
+}
+
+#[derive(Debug)]
+pub enum LinkError {
+    /// The core cannot be reached.
+    Down(String),
+    /// The core answered with an error.
+    Refused(ErrorBody),
+}
+
+struct Live {
+    client: Client,
+    /// Tells the watcher of an earlier connection that it is out of date.
+    generation: u64,
+}
+
+struct Shared {
+    path: PathBuf,
+    live: Mutex<Option<Live>>,
+    connections: AtomicU64,
+    notices: Sender<Notice>,
+}
+
+#[derive(Clone)]
+pub struct Link(Arc<Shared>);
+
+impl Link {
+    /// Does not connect yet: the first request does.
+    pub fn new(path: &Path, notices: Sender<Notice>) -> Link {
+        Link(Arc::new(Shared {
+            path: path.to_owned(),
+            live: Mutex::new(None),
+            connections: AtomicU64::new(0),
+            notices,
+        }))
+    }
+
+    fn live(&self) -> MutexGuard<'_, Option<Live>> {
+        self.0.live.lock().expect("core link lock")
+    }
+
+    fn notify(&self, notice: Notice) {
+        // The receiver only goes away when the service is shutting down.
+        let _ = self.0.notices.send(notice);
+    }
+
+    /// Sends one request, for the process behind `pidfd` or, without one,
+    /// for this service itself.
+    pub fn call(&self, call: Call, pidfd: Option<BorrowedFd<'_>>) -> Result<Reply, LinkError> {
+        let mut live = self.live();
+        if live.is_none() {
+            *live = Some(self.connect()?);
+        }
+        let current = live.as_mut().expect("connected above");
+        let result = current.client.call_with_fd(call, pidfd);
+        // Events that arrived ahead of the response sit in the client now,
+        // where the watcher cannot see them.
+        let drained = match &result {
+            Err(ClientError::Io(_) | ClientError::Protocol(_)) => Ok(()),
+            _ => self.drain(&mut current.client),
+        };
+        match (result, drained) {
+            (Ok(reply), Ok(())) => Ok(reply),
+            (Err(ClientError::Server(body)), Ok(())) => Err(LinkError::Refused(body)),
+            (Err(err), _) | (_, Err(err)) => {
+                *live = None;
+                self.notify(Notice::Lost);
+                Err(LinkError::Down(err.to_string()))
+            }
+        }
+    }
+
+    /// Passes on every event that can be had without waiting.
+    fn drain(&self, client: &mut Client) -> Result<(), ClientError> {
+        while let Some(event) = client.next_event(Some(Duration::ZERO))? {
+            self.notify(Notice::Event(event));
+        }
+        Ok(())
+    }
+
+    fn connect(&self) -> Result<Live, LinkError> {
+        let down = |err: &dyn std::fmt::Display| LinkError::Down(err.to_string());
+        let (mut client, _) = Client::connect_on(&self.0.path, CLIENT_NAME, Channel::Relayed)
+            .map_err(|e| down(&e))?;
+        client.call(Call::Subscribe).map_err(|e| down(&e))?;
+        let generation = self.0.connections.fetch_add(1, Ordering::Relaxed) + 1;
+        let socket = client
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|err| down(&err))?;
+        let link = self.clone();
+        thread::Builder::new()
+            .name("core-events".into())
+            .spawn(move || link.watch(socket, generation))
+            .map_err(|err| down(&err))?;
+        Ok(Live { client, generation })
+    }
+
+    /// Runs on its own thread for as long as one connection lives.
+    fn watch(&self, socket: OwnedFd, generation: u64) {
+        loop {
+            if readable(socket.as_fd()).is_err() {
+                return;
+            }
+            // A request in flight holds the lock until its response has
+            // been read, so whatever is readable after this is an event or
+            // the end of the connection.
+            let mut live = self.live();
+            let Some(current) = live.as_mut().filter(|live| live.generation == generation) else {
+                return;
+            };
+            if self.drain(&mut current.client).is_err() {
+                *live = None;
+                self.notify(Notice::Lost);
+                return;
+            }
+        }
+    }
+}
+
+/// Waits until `fd` has something to read or has been closed by the peer.
+fn readable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    loop {
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd that lives across the call.
+        if unsafe { libc::poll(&mut poll, 1, -1) } >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
