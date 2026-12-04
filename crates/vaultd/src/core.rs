@@ -1108,7 +1108,6 @@ impl State {
         Err(err)
     }
 
-    /// The audit record for a decision about one item.
     /// Hands out a secret. `command` is what the caller says it reads it
     /// for, which the log repeats as the caller's word.
     fn get_secret(&mut self, cx: &Cx<'_>, id: &Id, command: Option<&str>) -> Result<Reply> {
@@ -1152,6 +1151,7 @@ impl State {
         }))
     }
 
+    /// The audit record for a decision about one item.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn allowed(
         &self,
