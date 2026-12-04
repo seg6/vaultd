@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use vault_session::bus::NAME;
+use vault_session::bus::{KWALLET_NAMES, NAME};
+use vault_session::import::Provider;
 use vaultd_proto::{
     Call, Channel, Hello, Mode, Outcome, PROTOCOL_VERSION, Reply, Request, Response, StoreState,
     frame,
@@ -514,7 +515,21 @@ fn bus(report: &mut Report, address: Option<&str>) {
             "systemctl --user enable --now vault-session.service",
         ),
     }
-    // Only for the session's own bus: another bus has other files.
+    // Whom the bus would start is only known for the session's own bus:
+    // another bus has other files.
+    let dirs = match address {
+        Some(_) => Vec::new(),
+        None => service_dirs(),
+    };
+    let names: Vec<KWalletName> = KWALLET_NAMES
+        .into_iter()
+        .map(|name| KWalletName {
+            name,
+            holder: vault_session::import::holder_of(&bus, name),
+            started: activation(&dirs, name),
+        })
+        .collect();
+    kwallet(report, &names);
     if address.is_some() {
         return;
     }
@@ -533,6 +548,101 @@ fn bus(report: &mut Report, address: Option<&str>) {
              -t ~/.local/share/dbus-1/services, where the bus goes by it instead",
         ),
         None => report.ok("the bus starts nobody for the name when nobody has it"),
+    }
+}
+
+/// One of the names KWallet's daemon goes by: who has it, and whom the
+/// bus would start for it.
+struct KWalletName {
+    name: &'static str,
+    holder: Option<Provider>,
+    started: Option<Activation>,
+}
+
+const KWALLET_HINT: &str = "to have vaultd answer them, /usr/share/vaultd/vault-session-kwallet.conf \
+                            says which files go where";
+
+/// Who answers programs that speak to KWallet and not to the Secret
+/// Service. Nobody has to: this says where such a program's secrets go.
+fn kwallet(report: &mut Report, names: &[KWalletName]) {
+    let listed = |names: &[&KWalletName]| {
+        let names: Vec<&str> = names.iter().map(|name| name.name).collect();
+        names.join(" and ")
+    };
+    let belong = |names: &[&KWalletName]| match names.len() {
+        1 => "belongs",
+        _ => "belong",
+    };
+    let (held, free): (Vec<&KWalletName>, Vec<&KWalletName>) =
+        names.iter().partition(|name| name.holder.is_some());
+    let theirs: Vec<&KWalletName> = held
+        .iter()
+        .copied()
+        .filter(|name| name.holder.as_ref().is_some_and(|holder| !holder.ours()))
+        .collect();
+    if let Some(first) = theirs.first() {
+        let holder = first
+            .holder
+            .as_ref()
+            .map(Provider::name)
+            .unwrap_or_default();
+        report.note(
+            format!(
+                "{} {} to {holder}: programs that speak to KWallet keep their \
+                 secrets where it keeps them",
+                listed(&theirs),
+                belong(&theirs)
+            ),
+            "from KDE Frameworks 6.14 that is the Secret Service, and so vaultd when \
+             vault-session has org.freedesktop.secrets",
+        );
+        return;
+    }
+    if let Some(first) = held.first() {
+        let holder = first
+            .holder
+            .as_ref()
+            .map(Provider::name)
+            .unwrap_or_default();
+        report.ok(format!(
+            "{} {} to {holder}: programs that speak to KWallet are served by vaultd",
+            listed(&held),
+            belong(&held)
+        ));
+        return;
+    }
+    // Nobody has them now. What matters is who the bus would start.
+    let other = free.iter().find_map(|name| {
+        let started = name.started.as_ref()?;
+        (!is_vault_session(&started.exec)).then_some((name.name, started))
+    });
+    let known = free.iter().any(|name| name.started.is_some());
+    match other {
+        Some((name, started)) => report.note(
+            format!(
+                "nothing has {name} now, and the bus starts `{}` for it ({})",
+                started.exec,
+                started.file.display()
+            ),
+            KWALLET_HINT,
+        ),
+        None if known => report.note(
+            format!(
+                "nothing has {} though the bus would start vault-session for them: \
+                 the service that is running was not told to answer",
+                listed(&free)
+            ),
+            "systemctl --user daemon-reload && systemctl --user restart \
+             vault-session.service, once vault-session-kwallet.conf is in place",
+        ),
+        None => report.note(
+            format!(
+                "nothing has {}: programs that only speak to KWallet have nowhere \
+                 to keep secrets",
+                listed(&free)
+            ),
+            KWALLET_HINT,
+        ),
     }
 }
 
@@ -915,6 +1025,88 @@ mod tests {
         // A file for another name is not one for this.
         assert_eq!(activation(&dirs[1..], "org.kde.kwalletd6"), None);
         assert_eq!(activation(&[dir.0.join("nowhere")], NAME), None);
+    }
+
+    #[test]
+    fn kwallets_names_are_judged_by_who_has_them_and_who_would_be_started() {
+        let program = |path: &str| {
+            Some(Provider {
+                pid: Some(7),
+                program: Some(path.to_owned()),
+            })
+        };
+        let started = |exec: &str| {
+            Some(Activation {
+                file: PathBuf::from("/usr/share/dbus-1/services/org.kde.kwalletd6.service"),
+                exec: exec.to_owned(),
+            })
+        };
+        let judge = |holders: [Option<Provider>; 2], starts: [Option<Activation>; 2]| {
+            let names: Vec<KWalletName> = KWALLET_NAMES
+                .into_iter()
+                .zip(holders.into_iter().zip(starts))
+                .map(|(name, (holder, started))| KWalletName {
+                    name,
+                    holder,
+                    started,
+                })
+                .collect();
+            let mut report = Report::default();
+            kwallet(&mut report, &names);
+            assert_eq!(report.0.len(), 1, "one line for the two names");
+            let finding = report.0.remove(0);
+            (finding.level, finding.text)
+        };
+        let ours = || program("/usr/bin/vault-session");
+        let kde = || program("/usr/bin/kwalletd6");
+
+        // The front end has both: said, and nothing to do.
+        let (level, text) = judge([ours(), ours()], [None, None]);
+        assert_eq!(level, Level::Ok);
+        assert_eq!(
+            text,
+            "org.kde.kwalletd6 and org.kde.kwalletd5 belong to vault-session (process 7): \
+             programs that speak to KWallet are served by vaultd"
+        );
+
+        // KDE's own daemon has them, which is how its desktop is meant
+        // to be: worth knowing, and no problem.
+        let (level, text) = judge([kde(), kde()], [started("/usr/bin/kwalletd6"), None]);
+        assert_eq!(level, Level::Note);
+        assert!(
+            text.starts_with(
+                "org.kde.kwalletd6 and org.kde.kwalletd5 belong to kwalletd6 (process 7)"
+            ),
+            "{text}"
+        );
+        // One name each: the one that is not served from here is named.
+        let (level, text) = judge([kde(), ours()], [None, None]);
+        assert_eq!(level, Level::Note);
+        assert!(
+            text.starts_with("org.kde.kwalletd6 belongs to kwalletd6"),
+            "{text}"
+        );
+
+        // Nobody has them: who the bus would start is what counts.
+        let (level, text) = judge([None, None], [started("/usr/bin/kwalletd6"), None]);
+        assert_eq!(level, Level::Note);
+        assert!(
+            text.starts_with(
+                "nothing has org.kde.kwalletd6 now, and the bus starts `/usr/bin/kwalletd6`"
+            ),
+            "{text}"
+        );
+        let ours_file = || started("/usr/bin/vault-session --kwallet");
+        let (level, text) = judge([None, None], [ours_file(), ours_file()]);
+        assert_eq!(level, Level::Note);
+        assert!(text.contains("was not told to answer"), "{text}");
+        let (level, text) = judge([None, None], [None, None]);
+        assert_eq!(level, Level::Note);
+        assert!(
+            text.starts_with("nothing has org.kde.kwalletd6 and org.kde.kwalletd5: "),
+            "{text}"
+        );
+        assert_eq!(Report::default().problems(), 0);
     }
 
     #[test]

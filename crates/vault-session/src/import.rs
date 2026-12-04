@@ -156,13 +156,23 @@ fn text(value: Option<&OwnedValue>) -> Option<String> {
     value.and_then(|value| <&str>::try_from(value).ok().map(str::to_owned))
 }
 
-/// The unique name of whoever owns the Secret Service name on `bus`.
-fn owner(bus: &Connection) -> Option<String> {
-    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(NAME,))
+/// The unique name of whoever owns `name` on `bus`.
+fn owner_of(bus: &Connection, name: &str) -> Option<String> {
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
         .ok()?
         .body()
         .deserialize::<String>()
         .ok()
+}
+
+/// The unique name of whoever owns the Secret Service name on `bus`.
+fn owner(bus: &Connection) -> Option<String> {
+    owner_of(bus, NAME)
+}
+
+/// Who owns `name` on `bus` right now. Nobody is started to find out.
+pub fn holder_of(bus: &Connection, name: &str) -> Option<Provider> {
+    owner_of(bus, name).map(|owner| described(bus, &owner))
 }
 
 /// Who owns the Secret Service name on `bus` right now. Nobody is started
