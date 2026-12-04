@@ -1,0 +1,18 @@
+[Unit]
+Description=vaultd Secret Service front end
+Documentation=https://github.com/seg6/vaultd
+# The core is reached through its socket, which starts it when needed.
+Requires=vaultd.socket
+After=vaultd.socket
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.secrets
+ExecStart=/usr/bin/vault-session
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target
