@@ -142,6 +142,9 @@ pub(crate) struct Pending {
     shown: bool,
     /// No prompt can be shown for it; only a terminal can answer.
     unshowable: bool,
+    /// The items the prompt on screen is about, once there is one. A yes
+    /// at the prompt is a yes to these.
+    asked: Option<Vec<Id>>,
 }
 
 struct Cooldown {
@@ -596,6 +599,7 @@ impl State {
             deadline: None,
             shown: false,
             unshowable: false,
+            asked: None,
         })
     }
 
@@ -815,16 +819,25 @@ impl State {
         let id = next.id;
 
         let pending = self.consents.get(&id)?;
-        Some(Job {
+        let (request, asked) = self.prompt_request(pending, settings.timeout);
+        let job = Job {
             id,
-            request: self.prompt_request(pending, settings.timeout),
+            request,
             display: pending.display.clone(),
             pidfd: pending.pidfd.try_clone().ok()?,
-        })
+        };
+        self.consents.get_mut(&id)?.asked = asked;
+        Some(job)
     }
 
-    /// The facts a prompt is made of.
-    fn prompt_request(&self, pending: &Pending, timeout: Duration) -> PromptRequest {
+    /// The facts a prompt is made of, and the items it is about when it is
+    /// about items.
+    fn prompt_request(
+        &self,
+        pending: &Pending,
+        timeout: Duration,
+    ) -> (PromptRequest, Option<Vec<Id>>) {
+        let mut asked = None;
         let subject = &pending.subject;
         let name = match (subject.class, &subject.package, &subject.sandbox) {
             (Class::Package, Some(package), _) => package.clone(),
@@ -880,16 +893,18 @@ impl State {
                             .and_then(|info| info.label);
                     }
                 }
+                let count = items.len() as u32;
+                asked = Some(items);
                 PromptWhat::Access(PromptAccess {
                     collection,
                     labels,
-                    count: items.len() as u32,
+                    count,
                     ops: request.ops,
                     locked,
                 })
             }
         };
-        PromptRequest {
+        let request = PromptRequest {
             what,
             subject: PromptSubject {
                 class: subject.class,
@@ -909,7 +924,8 @@ impl State {
             lifetimes: pending.lifetimes.clone(),
             lifetime: pending.lifetime,
             timeout: timeout.as_secs().min(u64::from(u32::MAX)) as u32,
-        }
+        };
+        (request, asked)
     }
 
     /// A prompt could not be put on screen; the request waits for a terminal.
@@ -1087,7 +1103,17 @@ impl Inner {
                 state.plan_access(&who, &request.items, &request.ops.list(), chosen, true)?;
             let mut granted = plan.granted;
             let mut shortest = chosen;
-            for (item, lifetime) in plan.to_grant {
+            // What the user said yes to is what the prompt listed. An item
+            // that needed no asking then and needs it now, because what
+            // covered it ran out while the prompt was up, is left for a
+            // request of its own.
+            let listed = |item: &Id| {
+                pending
+                    .asked
+                    .as_ref()
+                    .is_none_or(|asked| asked.contains(item))
+            };
+            for (item, lifetime) in plan.to_grant.into_iter().filter(|(item, _)| listed(item)) {
                 let grant = state.grants.add(
                     &state.vault,
                     NewGrant {

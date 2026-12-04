@@ -1126,3 +1126,47 @@ fn subscribers_hear_about_changes_and_nobody_else_does() {
         None
     );
 }
+
+/// A yes at the prompt is a yes to what the prompt listed. An item that
+/// needed no asking when the prompt came up, and needs it by the time the
+/// answer comes, was not what the user looked at.
+#[test]
+fn a_yes_covers_what_the_prompt_listed_and_nothing_that_came_up_since() {
+    let stub = Stub::playing(&[
+        &[Step::Password("pw", Lifetime::Once)],
+        &[Step::Hold, Step::Password("pw", Lifetime::Persistent)],
+    ]);
+    let (daemon, mut admin) = Daemon::start("listed", stub.settings());
+    let first = orphan(&mut admin, "First");
+    let second = orphan(&mut admin, "Second");
+    let mut client = daemon.connect();
+
+    // The first, for one use.
+    let ticket = consent(client.call(access(&[first])));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(
+        (done.state, done.lifetime),
+        (ConsentState::Granted, Some(Lifetime::Once))
+    );
+
+    // Both: the first is covered, so the prompt is about the second alone.
+    let ticket = consent(client.call(access(&[first, second])));
+    stub.await_prompts(2);
+    match &stub.seen().requests[1].what {
+        PromptWhat::Access(about) => {
+            assert_eq!(about.count, 1);
+            assert_eq!(about.labels, ["Second"]);
+        }
+        other => panic!("a prompt about {other:?}"),
+    }
+    // While the prompt is up, the one use is spent.
+    assert_eq!(read(&mut client, first).as_deref(), Ok("s3cret"));
+    assert_eq!(read(&mut client, first), Err(ErrorCode::NeedsConsent));
+
+    stub.release();
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.granted, [second]);
+    assert_eq!(read(&mut client, second).as_deref(), Ok("s3cret"));
+    assert_eq!(read(&mut client, first), Err(ErrorCode::NeedsConsent));
+}
