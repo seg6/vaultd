@@ -10,9 +10,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use vaultd_proto::client::unexpected;
 use vaultd_proto::{
-    Access, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef, CreateCollection,
-    CreateItem, Credential, Id, Init, ItemRef, ListItems, MetadataMode, Policy, Reply, Search,
-    Secret, SetAlias, SetPassword, SetPolicy, StoreState,
+    Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
+    ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, Id, Init, ItemRef,
+    Lifetime, ListItems, MetadataMode, Policy, Reply, Search, Secret, SetAlias, SetPassword,
+    SetPolicy, StoreState,
 };
 
 use crate::output::{fields, short, table, time, word};
@@ -65,6 +66,9 @@ enum Command {
     /// Store, find and read items
     #[command(subcommand)]
     Item(ItemCommand),
+    /// Answer programs that are waiting for consent
+    #[command(subcommand)]
+    Consent(ConsentCommand),
     /// Inspect and revoke standing permissions
     #[command(subcommand)]
     Grant(GrantCommand),
@@ -142,6 +146,48 @@ enum ItemCommand {
     },
     /// Delete an item
     Rm { item: String },
+}
+
+#[derive(Subcommand)]
+enum ConsentCommand {
+    /// List the requests waiting for an answer
+    List,
+    /// Allow a request, with the store password
+    Allow {
+        /// Request id; not needed while only one request is waiting
+        request: Option<String>,
+        /// How long the access lasts; the shortest on offer if left out
+        #[arg(long = "for", value_name = "LIFETIME")]
+        lifetime: Option<LifetimeArg>,
+    },
+    /// Turn a request down
+    Deny {
+        /// Request id; not needed while only one request is waiting
+        request: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LifetimeArg {
+    /// One read
+    Once,
+    /// Until the program exits
+    Process,
+    /// Until the store locks
+    Session,
+    /// Until revoked
+    Persistent,
+}
+
+impl From<LifetimeArg> for Lifetime {
+    fn from(arg: LifetimeArg) -> Lifetime {
+        match arg {
+            LifetimeArg::Once => Lifetime::Once,
+            LifetimeArg::Process => Lifetime::Process,
+            LifetimeArg::Session => Lifetime::Session,
+            LifetimeArg::Persistent => Lifetime::Persistent,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -334,6 +380,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Collection(command) => collection(&mut session, command)?,
         Command::Item(command) => item(&mut session, command)?,
+        Command::Consent(command) => consent(&mut session, command)?,
         Command::Grant(command) => grant(&mut session, command)?,
         Command::Policy(command) => policy(&mut session, command)?,
         Command::Audit(AuditCommand::Tail { count }) => {
@@ -538,6 +585,88 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
             let id = item_id(session, &item)?;
             session.request(|| Call::DeleteItem(ById { id }))?;
         }
+    }
+    Ok(())
+}
+
+/// The request a command is about: the one named, or the only one waiting.
+fn waiting_request(waiting: &[ConsentInfo], named: Option<&str>) -> Result<ConsentInfo> {
+    match (named, waiting) {
+        (Some(text), _) => {
+            let id = pick(text, waiting.iter().map(|info| info.id), "request")?;
+            waiting
+                .iter()
+                .find(|info| info.id == id)
+                .cloned()
+                .ok_or_else(|| Failure::new("that request is not waiting any more"))
+        }
+        (None, [only]) => Ok(only.clone()),
+        (None, []) => Err(Failure::new("no request is waiting")),
+        (None, _) => Err(Failure::new(
+            "several requests are waiting; name one of those `vaultctl consent list` shows",
+        )),
+    }
+}
+
+fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
+    let waiting = match session.call(Call::ListConsents)? {
+        Reply::Consents(waiting) => waiting,
+        other => return Err(unexpected(&other).into()),
+    };
+    let (request, answer, lifetime) = match command {
+        ConsentCommand::List => {
+            if waiting.is_empty() {
+                println!("No request is waiting.");
+            } else {
+                output::consents(&waiting);
+            }
+            return Ok(());
+        }
+        ConsentCommand::Allow { request, lifetime } => {
+            (request, true, lifetime.map(Lifetime::from))
+        }
+        ConsentCommand::Deny { request } => (request, false, None),
+    };
+    let info = waiting_request(&waiting, request.as_deref())?;
+    if let Some(lifetime) = lifetime
+        && !info.unlock
+        && !info.lifetimes.contains(&lifetime)
+    {
+        let offered: Vec<String> = info.lifetimes.iter().map(|l| word(*l)).collect();
+        return Err(Failure(format!(
+            "this request can be allowed for: {}",
+            offered.join(", ")
+        )));
+    }
+    let password = if answer {
+        // What is being agreed to, before the password is asked for.
+        output::consent(&info);
+        Some(session.password("Password")?)
+    } else {
+        None
+    };
+    let done = match session.call(Call::AnswerConsent(AnswerConsent {
+        id: info.id,
+        password,
+        lifetime,
+    }))? {
+        Reply::Consent(done) => done,
+        other => return Err(unexpected(&other).into()),
+    };
+    match (done.state, answer) {
+        (ConsentState::Granted, _) if done.unlock => println!("Unlocked."),
+        (ConsentState::Granted, _) => println!(
+            "Allowed {} {}.",
+            output::count(done.granted.len(), "item"),
+            done.lifetime.map_or("", output::lasting)
+        ),
+        (ConsentState::Dismissed, false) => println!("Turned down."),
+        (ConsentState::Denied, _) => {
+            return Err(Failure::new(
+                "not allowed: policy denies the request, or the program changed since it asked",
+            ));
+        }
+        _ => return Err(Failure::new("the request ended without being allowed")),
     }
     Ok(())
 }

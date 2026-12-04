@@ -14,7 +14,10 @@ use vaultd::consent::Settings;
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
 use vaultd::server;
-use vaultd_proto::Id;
+use vaultd_proto::{
+    ById, Call, Client, ClientError, ConsentState, ConsentWhat, ErrorCode, Id, Lifetime, Ops,
+    Reply, RequestAccess, StartConsent,
+};
 
 struct Daemon {
     dir: PathBuf,
@@ -309,5 +312,98 @@ fn collections_and_grants_are_administered_with_the_password() {
             .run(&["collection", "list"], "")
             .stdout
             .contains("Work")
+    );
+}
+
+#[test]
+fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
+    let daemon = Daemon::start("consent");
+    daemon.init();
+    let item: Id = daemon
+        .add("Mail", &["host=mail"], "s3cret")
+        .parse()
+        .unwrap();
+    assert!(
+        daemon
+            .run(&["consent", "list"], "")
+            .stdout
+            .contains("No request")
+    );
+    assert!(!daemon.run(&["consent", "deny"], "").ok);
+
+    // This test is the program that asks: it never held the item.
+    let (mut program, _) = Client::connect(&daemon.socket, "test").unwrap();
+    let ask = |program: &mut Client| match program.call(Call::StartConsent(StartConsent {
+        what: ConsentWhat::Access(RequestAccess {
+            items: vec![item],
+            ops: Ops::READ,
+            lifetime: Lifetime::Persistent,
+        }),
+        display: Default::default(),
+    })) {
+        Ok(Reply::Consent(ticket)) => ticket,
+        other => panic!("no ticket: {other:?}"),
+    };
+    let outcome = |program: &mut Client, id: &Id| {
+        let wait = Some(std::time::Duration::from_secs(10));
+        program.wait_consent(id, wait).unwrap().expect("no outcome")
+    };
+
+    let ticket = ask(&mut program);
+    let listed = daemon.run(&["consent", "list"], "").stdout;
+    let id = ticket.id.to_string();
+    assert!(
+        listed.contains(&id[..12]) && listed.contains("read 1 item"),
+        "{listed}"
+    );
+
+    let wrong = daemon.run(&["--password-fd", "0", "consent", "allow"], "nope\n");
+    assert!(
+        !wrong.ok && wrong.stderr.contains("wrong password"),
+        "{}",
+        wrong.stderr
+    );
+    let unoffered = daemon.run(&["consent", "allow", "--for", "forever"], "");
+    assert!(!unoffered.ok);
+
+    let allowed = daemon.with_password(&["consent", "allow", &id[..8], "--for", "session"], "pw\n");
+    assert!(
+        allowed.contains("wants to:") && allowed.contains("read 1 item"),
+        "{allowed}"
+    );
+    assert!(
+        allowed.contains("Allowed 1 item until the store locks."),
+        "{allowed}"
+    );
+    let done = outcome(&mut program, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.lifetime, Some(Lifetime::Session));
+    assert!(matches!(
+        program.call(Call::GetSecret(ById { id: item })),
+        Ok(Reply::Secret(_))
+    ));
+
+    // Locked again, the same program asks again and is turned down.
+    assert!(daemon.run(&["lock"], "").ok);
+    daemon.with_password(&["unlock"], "pw\n");
+    let ticket = ask(&mut program);
+    let denied = daemon.run(&["consent", "deny"], "");
+    assert!(
+        denied.ok && denied.stdout.contains("Turned down."),
+        "{}",
+        denied.stderr
+    );
+    assert_eq!(
+        outcome(&mut program, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert!(matches!(
+        program.call(Call::GetSecret(ById { id: item })),
+        Err(ClientError::Server(body)) if body.code == ErrorCode::NeedsConsent
+    ));
+    let log = daemon.with_password(&["audit", "tail"], "pw\n");
+    assert!(
+        log.contains("answered from a terminal by vaultctl"),
+        "{log}"
     );
 }

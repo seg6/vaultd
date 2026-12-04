@@ -2,7 +2,9 @@
 
 use std::fmt::Debug;
 
-use vaultd_proto::{AuditEntry, GrantInfo, ObjectMatch, SubjectMatch, SubjectSummary};
+use vaultd_proto::{
+    AuditEntry, ConsentInfo, GrantInfo, Lifetime, ObjectMatch, SubjectMatch, SubjectSummary,
+};
 
 /// Number of id digits shown in tables. Commands accept any unique prefix.
 const SHORT: usize = 12;
@@ -119,6 +121,79 @@ pub fn subject(subject: &SubjectSummary) {
     }
     if !subject.flags.is_empty() {
         pairs.push(("flags", subject.flags.join(", ")));
+    }
+    fields(&pairs);
+}
+
+/// `1 item`, `3 items`.
+pub fn count(n: usize, what: &str) -> String {
+    match n {
+        1 => format!("1 {what}"),
+        n => format!("{n} {what}s"),
+    }
+}
+
+/// How long access of a lifetime lasts, to end a sentence with.
+pub fn lasting(lifetime: Lifetime) -> &'static str {
+    match lifetime {
+        Lifetime::Once => "for one read",
+        Lifetime::Process => "until the program exits",
+        Lifetime::Session => "until the store locks",
+        Lifetime::Persistent => "until revoked",
+    }
+}
+
+/// Who is asking, on one line.
+fn requester(info: &ConsentInfo) -> String {
+    let subject = &info.subject;
+    let name = match (&subject.package, &subject.app_id) {
+        (Some(package), _) => format!("{} (package {package})", subject.exe),
+        (None, Some(app_id)) => format!("{} (sandboxed app {app_id})", subject.exe),
+        (None, None) if subject.exe.is_empty() => "an unidentified process".to_owned(),
+        (None, None) => format!("{} ({})", subject.exe, subject.class),
+    };
+    match &info.relayer {
+        Some(relayer) => format!("{name}, asking through {relayer}"),
+        None => name,
+    }
+}
+
+fn wanted(info: &ConsentInfo) -> String {
+    if info.unlock {
+        return "unlock the store".to_owned();
+    }
+    let ops: Vec<String> = info.ops.list().iter().map(ToString::to_string).collect();
+    format!("{} {}", ops.join(", "), count(info.items as usize, "item"))
+}
+
+pub fn consents(waiting: &[ConsentInfo]) {
+    let rows: Vec<Vec<String>> = waiting
+        .iter()
+        .map(|info| {
+            vec![
+                short(info.id),
+                format!("{} s", info.age),
+                wanted(info),
+                requester(info),
+            ]
+        })
+        .collect();
+    table(&["REQUEST", "WAITING", "WANTS TO", "PROGRAM"], &rows);
+}
+
+/// One request in full, as shown before it is allowed.
+pub fn consent(info: &ConsentInfo) {
+    let mut pairs = vec![
+        ("program", requester(info)),
+        ("pid", info.subject.pid.to_string()),
+        ("wants to", wanted(info)),
+    ];
+    if !info.subject.ancestry.is_empty() {
+        pairs.push(("started by", info.subject.ancestry.join(" ← ")));
+    }
+    if !info.lifetimes.is_empty() {
+        let offered: Vec<String> = info.lifetimes.iter().map(|l| word(*l)).collect();
+        pairs.push(("can last", offered.join(", ")));
     }
     fields(&pairs);
 }
