@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -159,6 +160,9 @@ enum Front {
     HereWatchingLogind,
     /// None: the test starts the real program.
     Absent,
+    /// On a thread of the test, with a core that starts no prompt and
+    /// has this program started for it.
+    HereStartingPrompts(PathBuf),
 }
 
 struct Rig {
@@ -219,6 +223,13 @@ impl Rig {
         assert!(!address.is_empty(), "dbus-daemon printed no address");
 
         let stub = Stub::default();
+        let prompter = match &front {
+            Front::HereStartingPrompts(program) => Prompter::Attached {
+                program: program.clone(),
+                wait: Duration::from_secs(10),
+            },
+            _ => Prompter::Custom(Arc::new(stub.clone())),
+        };
         let socket = dir.join("core.sock");
         let core = Core::open(
             &dir.join("data"),
@@ -231,7 +242,7 @@ impl Rig {
                 ],
                 audit_keep: None,
                 consent: Settings {
-                    prompter: Prompter::Custom(Arc::new(stub.clone())),
+                    prompter,
                     // No waiting between a refusal and the next request.
                     cooldown: Duration::ZERO,
                     ..Settings::default()
@@ -249,8 +260,12 @@ impl Rig {
             .unwrap();
 
         prepare(&address);
+        let prompt = match &front {
+            Front::HereStartingPrompts(program) => Some(program.clone()),
+            _ => None,
+        };
         let watch = match front {
-            Front::Here => Some(None),
+            Front::Here | Front::HereStartingPrompts(_) => Some(None),
             Front::HereWatchingLogind => Some(Some(Watch {
                 address: Some(address.clone()),
                 sleep: true,
@@ -264,6 +279,7 @@ impl Rig {
                 bus: Some(address.clone()),
                 replace: false,
                 watch,
+                prompt,
             };
             let (ready_tx, ready_rx) = mpsc::channel();
             thread::spawn(move || {
@@ -1822,6 +1838,52 @@ fn the_store_locks_when_the_last_session_is_gone() {
 /// Starts the real program on the rig's bus and waits until it serves.
 /// What it goes on to say is to be read from the second value, which has
 /// to outlive it.
+/// A core that runs as a user of its own cannot reach the display. It
+/// says that a prompt is wanted, and this service starts one.
+#[test]
+fn the_prompt_is_started_here_for_a_core_that_cannot_start_one() {
+    let dir = std::env::temp_dir().join(format!("vault-session-prompt-{}", Id::random()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Stands in for the prompt: writes down how it was started.
+    let program = dir.join("prompt");
+    let ran = dir.join("ran");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+
+    let mut rig = Rig::build("prompts", Front::HereStartingPrompts(program), |_| {});
+    // The service connects to the core with its first request, and
+    // hears what the core announces from then on.
+    rig.app().search(&[("no", "such")]);
+    assert!(!ran.exists());
+
+    // A request for the user, from any program: this one makes it on the
+    // core's own socket.
+    rig.admin.call(Call::Lock).unwrap();
+    let (mut asker, _) = vaultd_proto::Client::connect(&rig.socket, "asker").unwrap();
+    asker
+        .call(Call::StartConsent(vaultd_proto::StartConsent {
+            what: vaultd_proto::ConsentWhat::Unlock,
+            display: BTreeMap::new(),
+        }))
+        .unwrap();
+
+    let deadline = Instant::now() + SOON;
+    while !ran.exists() {
+        assert!(Instant::now() < deadline, "no prompt was started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let args = std::fs::read_to_string(&ran).unwrap();
+    assert_eq!(args, format!("--attach\n{}\n", rig.socket.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn front_end(rig: &Rig) -> (Child, BufReader<std::process::ChildStderr>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vault-session"))
         .arg("--socket")

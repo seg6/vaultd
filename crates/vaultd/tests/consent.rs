@@ -1180,3 +1180,213 @@ fn a_yes_covers_what_the_prompt_listed_and_nothing_that_came_up_since() {
     assert_eq!(read(&mut client, second).as_deref(), Ok("s3cret"));
     assert_eq!(read(&mut client, first), Err(ErrorCode::NeedsConsent));
 }
+
+// --- a prompt that connects by itself ------------------------------------------
+//
+// A core that runs as a user of its own cannot start a prompt on the
+// owner's display. It says that one is wanted, and the prompt the front
+// end then starts connects like any client and asks for the request.
+
+fn attached(program: PathBuf, wait: Duration) -> Settings {
+    Settings {
+        prompter: Prompter::Attached { program, wait },
+        ..Settings::default()
+    }
+}
+
+/// The prompt's first step, on a connection of its own.
+fn show(daemon: &Daemon) -> Result<UnixStream, ErrorCode> {
+    let mut client = daemon.connect();
+    match client.call(Call::ShowConsent) {
+        Ok(Reply::Done) => Ok(client.into_socket()),
+        Err(ClientError::Server(body)) => Err(body.code),
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+/// The front end's part: a connection that hears what the core announces.
+fn front_end(daemon: &Daemon) -> Client {
+    let mut client = daemon.connect();
+    client.call(Call::Subscribe).unwrap();
+    client
+}
+
+fn await_prompt_wanted(front_end: &mut Client) {
+    loop {
+        match front_end.next_event(SOON).unwrap() {
+            Some(Event::PromptWanted) => return,
+            Some(_) => {}
+            None => panic!("the core never said it wants a prompt"),
+        }
+    }
+}
+
+fn said<T: serde::de::DeserializeOwned>(prompt: &UnixStream) -> T {
+    let message = frame::recv(prompt.as_fd())
+        .unwrap()
+        .expect("the core hung up");
+    frame::decode(&message.payload).unwrap()
+}
+
+fn say(prompt: &UnixStream, answer: &PromptAnswer) {
+    frame::send(prompt.as_fd(), &frame::encode(answer).unwrap(), None).unwrap();
+}
+
+fn password(password: &str) -> PromptAnswer {
+    PromptAnswer::Password {
+        password: Secret::from(password),
+        lifetime: Lifetime::Session,
+    }
+}
+
+fn answer_at_a_terminal(admin: &mut Client, ticket: &ConsentInfo) -> ConsentInfo {
+    consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        id: ticket.id,
+        password: Some(Secret::from("pw")),
+        lifetime: None,
+    })))
+}
+
+#[test]
+fn a_prompt_that_connects_by_itself_is_given_the_request_and_answers_it() {
+    let me = std::env::current_exe().unwrap();
+    let (daemon, mut admin) = Daemon::start("attach", attached(me, Duration::from_secs(10)));
+    let item = orphan(&mut admin, "Mail password");
+    let mut front_end = front_end(&daemon);
+
+    // With nothing to ask, a prompt is sent away.
+    assert_eq!(show(&daemon).err(), Some(ErrorCode::NotFound));
+
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(access(&[item])));
+    await_prompt_wanted(&mut front_end);
+    let prompt = show(&daemon).unwrap();
+    // One request, one prompt.
+    assert_eq!(show(&daemon).err(), Some(ErrorCode::NotFound));
+
+    let request: PromptRequest = said(&prompt);
+    assert_eq!(request.subject.pid, std::process::id());
+    match &request.what {
+        PromptWhat::Access(access) => {
+            assert_eq!(access.count, 1);
+            assert_eq!(access.labels, ["Mail password"]);
+        }
+        other => panic!("asked for {other:?}"),
+    }
+    say(&prompt, &password("nope"));
+    assert_eq!(said::<PromptVerdict>(&prompt), PromptVerdict::WrongPassword);
+    say(&prompt, &password("pw"));
+    assert_eq!(said::<PromptVerdict>(&prompt), PromptVerdict::Accepted);
+
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.lifetime, Some(Lifetime::Session));
+    assert_eq!(read(&mut client, item).unwrap(), "s3cret");
+
+    // The next request is announced again, and declined this time.
+    let other = orphan(&mut admin, "Another");
+    let ticket = consent(client.call(access(&[other])));
+    await_prompt_wanted(&mut front_end);
+    let prompt = show(&daemon).unwrap();
+    let _: PromptRequest = said(&prompt);
+    say(&prompt, &PromptAnswer::Cancel);
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+}
+
+#[test]
+fn a_request_no_prompt_comes_for_waits_for_a_terminal() {
+    let me = std::env::current_exe().unwrap();
+    let (daemon, mut admin) = Daemon::start("unattended", attached(me, Duration::from_millis(200)));
+    let item = orphan(&mut admin, "Mail password");
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(access(&[item])));
+
+    // Nobody starts a prompt. After the wait the request is still there,
+    // and a prompt that comes late is not given it.
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(pending(&mut admin).len(), 1);
+    assert_eq!(show(&daemon).err(), Some(ErrorCode::NotFound));
+
+    assert_eq!(
+        answer_at_a_terminal(&mut admin, &ticket).state,
+        ConsentState::Granted
+    );
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Granted
+    );
+    assert_eq!(read(&mut client, item).unwrap(), "s3cret");
+}
+
+#[test]
+fn only_the_prompt_the_core_was_told_of_is_given_a_request() {
+    let another = PathBuf::from("/usr/lib/vaultd-test/not-this-test");
+    let (daemon, mut admin) = Daemon::start("not-it", attached(another, Duration::from_secs(10)));
+    let item = orphan(&mut admin, "Mail password");
+    let mut front_end = front_end(&daemon);
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(access(&[item])));
+    await_prompt_wanted(&mut front_end);
+
+    assert_eq!(show(&daemon).err(), Some(ErrorCode::Denied));
+    // Nor does a front end get to be the prompt.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    assert_eq!(code(relay.call(Call::ShowConsent)), ErrorCode::Denied);
+    assert_eq!(
+        answer_at_a_terminal(&mut admin, &ticket).state,
+        ConsentState::Granted
+    );
+}
+
+#[test]
+fn a_prompt_with_nowhere_to_show_leaves_the_request_to_a_terminal() {
+    let me = std::env::current_exe().unwrap();
+    let (daemon, mut admin) = Daemon::start("nowhere", attached(me, Duration::from_secs(10)));
+    let item = orphan(&mut admin, "Mail password");
+    let mut front_end = front_end(&daemon);
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(access(&[item])));
+    await_prompt_wanted(&mut front_end);
+
+    let prompt = show(&daemon).unwrap();
+    let _: PromptRequest = said(&prompt);
+    say(&prompt, &PromptAnswer::NoDisplay);
+    drop(prompt);
+
+    // Still waiting, and not announced a second time.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(pending(&mut admin).len(), 1);
+    assert_eq!(show(&daemon).err(), Some(ErrorCode::NotFound));
+    assert_eq!(
+        answer_at_a_terminal(&mut admin, &ticket).state,
+        ConsentState::Granted
+    );
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Granted
+    );
+}
+
+#[test]
+fn a_prompt_that_goes_away_without_a_word_ends_the_request() {
+    let me = std::env::current_exe().unwrap();
+    let (daemon, mut admin) = Daemon::start("gone", attached(me, Duration::from_secs(10)));
+    let item = orphan(&mut admin, "Mail password");
+    let mut front_end = front_end(&daemon);
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(access(&[item])));
+    await_prompt_wanted(&mut front_end);
+
+    let prompt = show(&daemon).unwrap();
+    let _: PromptRequest = said(&prompt);
+    drop(prompt);
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Dismissed
+    );
+    assert!(pending(&mut admin).is_empty());
+    assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
+}

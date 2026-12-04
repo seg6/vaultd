@@ -147,6 +147,7 @@ impl Vaultd {
                 bus: Some(address.clone()),
                 replace: false,
                 watch: None,
+                prompt: None,
             };
             let (ready_tx, ready_rx) = mpsc::channel();
             thread::spawn(move || {

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use vaultd_proto::{
     AddGrant, AnswerConsent, Authenticate, ById, Call, Client, ClientError, CollectionRef,
     ConsentState, ConsentWhat, CreateItem, Credential, ErrorCode, Export, Id, Import, Init,
-    Lifetime, ObjectMatch, Ops, Reply, RequestAccess, Secret, StartConsent, SubjectMatch,
+    Lifetime, Mode, ObjectMatch, Ops, Reply, RequestAccess, Secret, StartConsent, SubjectMatch,
     SubjectSummary, Unlock,
 };
 
@@ -619,7 +619,8 @@ fn owner_boundary(dir: &Path) {
 /// The other side of [`owner_boundary`]: with the core as the owner's own
 /// process, the files are the owner's and so is the process.
 fn owner_contrast(dir: &Path) {
-    let mut client = connect();
+    let (mut client, hello) = Client::connect(&socket(), "stage").unwrap();
+    assert_eq!(hello.mode, Mode::User);
     init(&mut client);
     add(&mut client, "mail");
     let data = dir.join("home/data");
@@ -634,7 +635,8 @@ fn owner_contrast(dir: &Path) {
 /// Bar 42, as far as it is the core's: what a program does with the
 /// store, done by a program of the owner's.
 fn owner_works(dir: &Path) {
-    let mut client = connect();
+    let (mut client, hello) = Client::connect(&socket(), "stage").unwrap();
+    assert_eq!(hello.mode, Mode::System);
     init(&mut client);
     let item = add(&mut client, "mail");
     assert_eq!(read(&mut client, item).unwrap(), SECRET);
