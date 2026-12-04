@@ -19,49 +19,44 @@ vault\-prompt \- the consent prompt of vaultd
 .RI [ LABEL ...]
 .SH DESCRIPTION
 .B vault\-prompt
-shows one request: which program wants which secrets, or that the store
-is to be unlocked. It sends back the store password the user types and
-for how long the answer holds. It holds no keys and decides nothing.
+shows one request. The request says which program wants which secrets,
+or that the store is to be unlocked. The prompt sends the core the store
+password that the user types and how long the answer holds. It holds no
+keys and decides nothing.
 .PP
-On a Wayland compositor that has the layer shell, which sway and the
-others built on wlroots, Hyprland, niri and KWin do, the prompt is shown
-above all windows and has the keyboard to itself until it is answered,
-dismissed with Escape or taken away by the core. A window that opens in
-the meantime does not get what is typed. Everywhere else, and when the
-overlay cannot be set up, the prompt is a window of its own, and it is
-the desktop that decides which window is typed into.
-.PP
-It is started by
-.BR vaultd (1),
-which starts the one installed next to itself and no other. Where the
-system keeps the store the core cannot reach the display, and
+.BR vaultd (1)
+starts the prompt. The core starts only the prompt installed next to
+itself. A system mode core cannot reach the display, so
 .BR vault\-session (1)
-starts the prompt in its place. There is no
-reason to run it by hand except with
+starts the prompt for it. There is no reason to run vault\-prompt by
+hand except with
 .BR \-\-demo .
 .SH OPTIONS
 .TP
+.B \-\-window
+Show an ordinary window even where the prompt could be an overlay. This
+option must come before the others.
+.TP
 .BI \-\-fd " N"
-The socket inherited from the core.
+Use the socket on file descriptor
+.IR N ,
+inherited from the core.
 .TP
 .BI \-\-attach " SOCKET"
 Connect to the core that listens at
 .I SOCKET
-and show the request that waits for a prompt there. If none does, exit.
+and show the request that waits for a prompt there. If no request waits,
+exit.
 .TP
-.B \-\-window
-Show a window even where the prompt could be an overlay. Given before
-the other options.
-.TP
-.BI \-\-demo " KIND\fR[:\fPCLASS\fR]"
+.BI \-\-demo " KIND\fR[:\fPCLASS\fR] [\fPLABEL\fR ...]\fP"
 Show a made-up request without a core.
 .I KIND
 is
 .B unlock
 or
-.BR access ;
+.BR access .
 .I CLASS
-is
+is the kind of program that asks:
 .BR package ,
 .BR system ,
 .BR sandboxed ,
@@ -69,30 +64,77 @@ is
 .B interpreter
 or
 .BR opaque .
-The password is "demo".
+The default is
+.BR package .
+Each
+.I LABEL
+names an item in the request. The password is "demo".
 .TP
 .BR \-h ", " \-\-help
-Show the options.
+Show the options and exit.
 .TP
 .BR \-V ", " \-\-version
-Show the version.
+Show the version and exit.
+.SH OVERLAY AND WINDOW
+On a Wayland compositor with the layer shell, the prompt is an overlay.
+sway and the other compositors built on wlroots, Hyprland, niri and KWin
+have the layer shell. The overlay is shown above all windows and has the
+keyboard to itself until the user answers it, the user dismisses it with
+Escape, or the core takes it away. A window that opens in the meantime
+does not receive what the user types.
+.PP
+Everywhere else, and when the overlay cannot be set up, the prompt is an
+ordinary window. The desktop then decides which window receives what the
+user types.
+.PP
+As an overlay the prompt is a layer surface with the namespace
+.BR vault\-prompt .
+As a window its application id is
+.BR vault\-prompt .
+Compositor rules can match either.
 .SH ENVIRONMENT
+The core passes these variables on from its environment to the prompt.
+In system mode
+.BR vault\-session (1)
+starts the prompt, and the prompt inherits its environment.
 .TP
 .B VAULT_PROMPT_WINDOW
-Set to anything, the same as
+When set to any non-empty value, the same as
 .BR \-\-window .
-The core passes it on from its own environment, so this is how to have
-windows for good: with
-.B systemctl \-\-user edit vaultd.service
-and a line
-.B Environment=VAULT_PROMPT_WINDOW=1
-under
-.BR [Service] .
-.SH NOTES
-As an overlay the prompt is a layer surface with the namespace
-.BR vault\-prompt ,
-and as a window its application id is the same, for compositors that
-have rules by either.
+To always get a window in user mode, run
+.RS
+.PP
+.EX
+systemctl \-\-user edit vaultd.service
+.EE
+.PP
+and add
+.PP
+.EX
+[Service]
+Environment=VAULT_PROMPT_WINDOW=1
+.EE
+.RE
+.TP
+.B VAULT_PROMPT_THEME
+.B light
+or
+.B dark
+picks the colours. Without it the prompt asks the desktop's settings
+portal and uses dark if no answer comes in time.
+.SH EXIT STATUS
+.TP
+.B 0
+The prompt was shown and ended, or
+.B \-\-attach
+found no request waiting.
+.TP
+.B 2
+The arguments were wrong, or the request could not be read.
+.TP
+.B 3
+The prompt could not be shown, or it went away before the user answered.
 .SH SEE ALSO
 .BR vaultd (1),
+.BR vault\-session (1),
 .BR vaultctl (1)

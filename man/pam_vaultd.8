@@ -1,54 +1,101 @@
 .TH PAM_VAULTD 8 "December 2026" "vaultd 0.1" "System Administration"
 .SH NAME
-pam_vaultd \- open the vaultd store with the login password
+pam_vaultd \- unlock the vaultd store with the login password
 .SH SYNOPSIS
 .B pam_vaultd.so
-.RI [ arguments ]
+.RB [ helper=\c
+.IR PATH ]
+.RB [ socket=\c
+.IR PATH ]
+.RB [ timeout=\c
+.IR SECONDS ]
+.RB [ debug ]
 .SH DESCRIPTION
 .B pam_vaultd
-hands the password someone logs in with to their
+hands the password a user logs in with to that user's
 .BR vaultd (1),
-so the store is open when the session starts. In a screen locker's file
-it opens the store again after a suspend locked it. On the password
-stack it changes the store password along with the login password.
+so the store is unlocked when the session starts. It does three things,
+depending on where it is configured:
+.IP \(bu 2
+In the file of a login manager it unlocks the store at login.
+.IP \(bu
+In the file of a screen locker it unlocks the store again after a
+suspend locked it.
+.IP \(bu
+On the password stack it changes the store password along with the login
+password.
 .PP
-The module cannot fail or hold up a login. Whatever goes wrong, it
-answers
+The module cannot fail a login or hold one up. Whatever goes wrong, it
+returns
 .B PAM_IGNORE
 and the store stays locked until it is first used.
-.SH CONFIGURATION
-In the file of a login manager, each line after the lines of its kind
-that are already there:
 .PP
-.nf
-\-auth      optional  pam_vaultd.so
-\-session   optional  pam_vaultd.so
-\-password  optional  pam_vaultd.so
-.fi
-.PP
-The password line has to come after the module that changes the login
-password. In the file of a screen locker, the auth line only.
-.SH ARGUMENTS
+The module never talks to the core. It starts the helper,
+.BR vaultctl (1),
+as the user, gives it the password on standard input and waits no longer
+than the timeout.
+.SH MODULE TYPES PROVIDED
+.TP
+.B auth
+Remembers the password. If the user's core can already be reached, as
+when a screen is unlocked, the module unlocks the store right away.
+Without a typed password (autologin, a fingerprint, a key) it does
+nothing.
+.TP
+.B session
+Unlocks the store with the remembered password at a first login, once
+the core's socket exists.
+.TP
+.B password
+Changes the store password to the new login password. It needs both the
+old and the new password. When root sets a user's password the old one
+is not known, and the store keeps its password.
+.SH OPTIONS
 .TP
 .BI helper= PATH
 The program that talks to the core. The default is
 .IR /usr/bin/vaultctl .
 .TP
 .BI socket= PATH
-The core's socket, if not the usual one. That is
-.IR /run/vaultd/UID.sock
-where the system keeps the user's store (see
-.BR vaultd\-system (8)),
-and the one in the user's runtime directory everywhere else. Once the
-system keeps a store the module looks nowhere else, so that the password
-does not go to something the user's own programs put in its place.
+The core's socket, if it is not the usual one. The usual one is
+.I /run/vaultd/UID.sock
+in system mode (see
+.BR vaultd\-system (8))
+and
+.I vaultd/core.sock
+in the user's runtime directory in user mode. Once the system keeps a
+user's store the module looks nowhere else. The password then cannot go
+to a socket that one of the user's programs put in the core's place.
 .TP
 .BI timeout= SECONDS
-How long the helper gets, 1 to 30. The default is 5.
+How long the helper gets, from 1 to 30 seconds. The default is 5.
 .TP
 .B debug
-Say what happened in the system log.
+Log what happened to the system log.
+.SH EXAMPLES
+In the file of a login manager, add each line after the existing lines
+of the same type:
+.PP
+.EX
+\-auth      optional  pam_vaultd.so
+\-session   optional  pam_vaultd.so
+\-password  optional  pam_vaultd.so
+.EE
+.PP
+The
+.B password
+line has to come after the module that changes the login password.
+.PP
+In the file of a screen locker, add the
+.B auth
+line only.
+.SH RETURN VALUES
+.TP
+.B PAM_IGNORE
+Always.
 .SH SEE ALSO
 .BR vaultd (1),
 .BR vaultctl (1),
-.BR pam.conf (5)
+.BR vaultd\-system (8),
+.BR pam.conf (5),
+.BR pam (8)

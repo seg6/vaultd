@@ -6,66 +6,76 @@ vaultd \- the core of the vaultd secret store
 .RI [ options ]
 .SH DESCRIPTION
 .B vaultd
-keeps the keys, decides who may read which secret, and writes down every
-decision. It listens on a socket and is never on a message bus. Programs
-reach it through
+is the core of the store. It keeps the keys, decides which program may
+read which secret, and records every decision in the audit log.
+.PP
+The core listens on a unix socket and never connects to a message bus.
+Programs reach it through
 .BR vault\-session (1),
-which serves the freedesktop.org Secret Service, and people through
+which serves the freedesktop.org Secret Service. People reach it with
 .BR vaultctl (1).
 .PP
-It is normally started by its socket unit when first needed:
+A systemd socket unit normally starts the core when it is first needed.
+In user mode the unit is
 .BR vaultd.socket ,
-one of the user's own units, or
+one of the user's units. In system mode it is
 .BI vaultd@ UID .socket
-where the system keeps that user's store (see
+(see
 .B "SYSTEM MODE"
-below). For every request it looks at the process on the other
-end: which executable it runs, which package, Flatpak or snap that belongs
-to, and whether it could be looked at at all. A program reads without a
-question what it stored itself; for anything else the user is asked, with
-the store password, by
+below).
+.PP
+For every request the core looks at the process on the other end of the
+socket. It records which executable the process runs, which package,
+Flatpak or snap the executable belongs to, and whether the process could
+be inspected at all. A program reads an item it stored without the user
+being asked. For any other item the core asks the user, who answers with
+the store password at
 .BR vault\-prompt (1).
 .SH OPTIONS
 .TP
 .BI \-\-socket " PATH"
-Listen here. The default is
-.IR /run/user/UID/vaultd/core.sock .
-A socket passed by the service manager is used instead.
+Listen on this socket. The default is
+.IR /run/user/UID/vaultd/core.sock ,
+or
+.I /run/vaultd/UID.sock
+with
+.BR \-\-owner .
+The core uses a socket passed by the service manager instead of either.
+.TP
+.BI \-\-ssh\-agent\-socket " PATH"
+Serve SSH keys as an agent on this socket. The default is
+.I ssh\-agent.sock
+beside the core's socket, or
+.I /run/vaultd/UID.ssh\-agent.sock
+with
+.BR \-\-owner .
+The core uses a second socket passed by the service manager instead of
+either.
+.TP
+.B \-\-no\-ssh\-agent
+Do not serve SSH keys.
 .TP
 .BI \-\-data\-dir " DIR"
-Keep the store here. The default is
+Keep the store in this directory. The default is
 .IR ~/.local/share/vaultd .
 .TP
 .BI \-\-owner " UID"
-Keep the store of this user while running as another. Only that user's
-programs are answered. Needs
+Keep the store of this user while running as another user (system mode).
+The core answers only that user's programs. This option needs
 .B \-\-data\-dir
 and the capabilities
 .B CAP_SETUID
 and
 .B CAP_SETGID
-to start with; all capabilities are given up before the first request is
-read. The default socket is then
-.IR /run/vaultd/UID.sock .
-The core refuses to run as root, and to keep root's store.
+at start. The core gives up all capabilities before it reads the first
+request. The core refuses to run as root and refuses to keep root's
+store.
 .TP
 .BI \-\-owner\-group " GID"
 With
 .BR \-\-owner ,
-the group that user's programs run as. The default is the one the user
-database has for them.
-.TP
-.BI \-\-ssh\-agent\-socket " PATH"
-Serve SSH keys as an agent here. The default is
-.I ssh\-agent.sock
-beside the core's socket, and
-.IR /run/vaultd/UID.ssh\-agent.sock
-with
-.BR \-\-owner .
-A second socket passed by the service manager is used instead.
-.TP
-.B \-\-no\-ssh\-agent
-Do not serve SSH keys.
+the group that user's programs run as. The default is the user's group
+in the user database.
 .TP
 .BI \-\-prompter " PROGRAM"
 Ask for consent with this program. The default is the
@@ -74,32 +84,35 @@ installed next to
 .BR vaultd .
 .TP
 .B \-\-no\-prompter
-Never open a prompt. Requests for consent wait to be answered with
+Never open a prompt. Requests for consent wait until the user answers
+them with
 .BR "vaultctl consent" .
 .TP
 .B \-\-front\-end\-prompts
-Do not start the prompt. The front end is told that one is wanted and
-starts it, and the prompt connects to the core by itself; it is taken if
-it is the program
+Do not start the prompt. The core tells the front end that a prompt is
+wanted, and the front end starts it. The prompt then connects to the
+core. The core accepts the prompt only if it is the program that
 .B \-\-prompter
-names. Always so with
-.BR \-\-owner ,
-where the user's display is out of the core's reach.
+names. With
+.B \-\-owner
+the core always works this way, because it cannot reach the user's
+display.
 .TP
 .BI \-\-front\-end " PROGRAM"
-Take the requests of other programs from
+Accept the requests of other programs from
 .I PROGRAM
 only. The default is the
 .BR vault\-session (1)
 installed next to
 .BR vaultd .
-Whoever passes on a request says which process it is from and is
-believed, so no other program may.
+A front end tells the core which process a request comes from, and the
+core believes it. For that reason the core lets no other program pass
+requests on.
 .TP
 .BI \-\-audit\-keep\-days " N"
 Remove audit records older than
 .I N
-days; 0 keeps them for ever. The default is 365.
+days. 0 keeps them for ever. The default is 365.
 .TP
 .BI \-\-journal\-socket " PATH"
 Copy audit records to the journal that listens on
@@ -108,60 +121,107 @@ The default is
 .IR /run/systemd/journal/socket .
 .TP
 .B \-\-require\-secure\-exec
-Exit unless started in secure-execution mode, which is what a file
-capability on the executable brings about. The unit passes this.
+Exit unless the kernel started the core in secure-execution mode. A file
+capability on the executable puts the core in that mode (see
+.BR "FILE CAPABILITIES" ).
+The user unit
+.B vaultd.service
+passes this option.
 .TP
 .BR \-h ", " \-\-help
-Show the options.
+Show the options and exit.
 .TP
 .BR \-V ", " \-\-version
-Show the version.
-.SH FILES
-.TP
-.I ~/.local/share/vaultd
-The store:
-.IR store.db ,
-an SQLite database in which every secret is encrypted, and
-.IR service.key ,
-which lets attributes be matched while the store is locked and protects
-no secret.
-.TP
-.I /run/user/UID/vaultd/core.sock
-The socket.
-.TP
-.I /var/lib/vaultd/UID
-The store of a user where the system keeps it, and
-.I /run/vaultd/UID.sock
-the socket to it.
+Show the version and exit.
 .SH SYSTEM MODE
-As one of the user's own programs the core is closed to the others by the
-kernel, but its files are the user's, and so is the unit that starts it.
+In user mode the core is one of the user's programs. The kernel closes
+it to the user's other programs, but the store's files belong to the
+user, and so does the unit that starts the core.
+.PP
 Root can have the system keep a user's store instead, with
 .BR vaultd\-system (8).
-The core for that user then runs as a system user of its own,
-.BI vaultd\- UID \fR:\fP
-no program of the store's owner can read or change the store's files,
-signal or trace the core, or put a socket of its own where clients look.
-Everything else stays as it is, the store's format and password included.
+The core for that user then runs as a separate system user,
+.BI vaultd\- UID \fR.\fP
+No program of the store's owner can then do any of the following:
+.IP \(bu 2
+read or change the store's files,
+.IP \(bu
+signal or trace the core,
+.IP \(bu
+put a socket where clients look for the core.
 .PP
-To see which programs call it, a few threads of such a core read files as
-the store's owner does. That is what the two capabilities are for.
-.SH NOTES
+Everything else stays the same, including the store's format and its
+password.
+.PP
+To see which programs call it, a few threads of a system mode core read
+files as the store's owner does. The capabilities
+.B CAP_SETUID
+and
+.B CAP_SETGID
+exist for that purpose only.
+.SH FILE CAPABILITIES
 The executable carries the file capability
-.B cap_ipc_lock
-so that the kernel starts it closed to other programs of the same user:
-they cannot attach to it or read its memory. Without the capability the
-core closes itself a moment after it starts, and says so on standard error.
-The capability's other half,
+.BR cap_ipc_lock .
+With it the kernel starts the core closed to other programs of the same
+user. They cannot attach to the core or read its memory. Without the
+capability the core closes itself a moment after it starts and reports
+that on standard error.
+.PP
+The executable also carries
 .B cap_setuid
 and
 .B cap_setgid
-as inheritable, gives nothing to a user who starts the core. It lets the
-system's unit hand over the two capabilities
+as inheritable capabilities. They give nothing to a user who starts the
+core. They let the system unit hand over the two capabilities that
 .B \-\-owner
 needs.
-.PP
-It needs Linux 6.9 or later and refuses to start on an older kernel.
+.SH REQUIREMENTS
+The core needs Linux 6.9 or later and refuses to start on an older
+kernel.
+.SH FILES
+.TP
+.I ~/.local/share/vaultd
+The store in user mode. It holds
+.IR store.db ,
+an SQLite database in which every secret is encrypted, and
+.IR service.key .
+The service key lets the core match attributes while the store is
+locked. It protects no secret.
+.TP
+.I /run/user/UID/vaultd/core.sock
+The core's socket in user mode.
+.TP
+.I /run/user/UID/vaultd/ssh\-agent.sock
+The SSH agent socket in user mode.
+.TP
+.I /var/lib/vaultd/UID
+The store of a user in system mode.
+.TP
+.I /run/vaultd/UID.sock
+The core's socket in system mode.
+.TP
+.I /run/vaultd/UID.ssh\-agent.sock
+The SSH agent socket in system mode.
+.SH ENVIRONMENT
+.TP
+.BR LISTEN_PID ", " LISTEN_FDS
+Set by the service manager when it passes sockets to the core. See
+.BR sd_listen_fds (3).
+.TP
+.BR VAULT_PROMPT_WINDOW ", " VAULT_PROMPT_THEME
+The core passes these variables on to the prompt it starts. See
+.BR vault\-prompt (1).
+.SH EXIT STATUS
+.TP
+.B 0
+The core ended normally, or showed its help or version.
+.TP
+.B 1
+The core could not start or failed while running. The reason is on
+standard error.
+.TP
+.B 2
+The command line was not understood.
 .SH SEE ALSO
 .BR vaultctl (1),
 .BR vault\-session (1),

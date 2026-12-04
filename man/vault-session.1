@@ -6,36 +6,37 @@ vault\-session \- the Secret Service front end of vaultd
 .RI [ options ]
 .SH DESCRIPTION
 .B vault\-session
-takes the name
+serves the freedesktop.org Secret Service. It owns the name
 .B org.freedesktop.secrets
-on the session bus and passes what programs ask of it on to
+on the session bus and passes every request on to
 .BR vaultd (1),
-together with which process asked. It holds no keys and decides nothing.
-It also answers the desktop portal for the keys of sandboxed programs.
+together with which process made the request. It holds no keys and
+decides nothing. It also answers the desktop portal for the keys of
+sandboxed programs.
 .PP
-It locks the store before the machine sleeps, when the session ends and
-when it is stopped. It is started with the user's session by
-.BR vault\-session.service .
+vault\-session locks the store before the machine sleeps, when the
+session ends and when the service is stopped. The user unit
+.B vault\-session.service
+starts it with the user's session.
 .PP
-Only one program can have the name. If another keyring has it,
-.B vault\-session
-says which and leaves; see
+Only one program can own the name. If another keyring owns it,
+vault\-session reports which one and exits. See
 .B "vaultctl doctor"
-and the guide for moving over.
+and the guide for how to switch over.
 .SH OPTIONS
 .TP
 .BI \-\-socket " PATH"
 The core's socket. The default is
-.IR /run/vaultd/UID.sock
-where the system keeps the user's store, and
-.I $XDG_RUNTIME_DIR/vaultd/core.sock
-everywhere else.
+.I /run/vaultd/UID.sock
+in system mode and
+.I /run/user/UID/vaultd/core.sock
+in user mode.
 .TP
 .BI \-\-prompt " PROGRAM"
-The prompt to start for a core that cannot start one itself, which is the
-case where the system keeps the store: such a core says that a request
-is waiting, and the prompt is started here, in the session, and connects
-to the core. The default is the
+The prompt to start for a core that cannot start one. A system mode core
+cannot reach the display. It tells vault\-session that a request is
+waiting. vault\-session then starts the prompt in the session, and the
+prompt connects to the core. The default is the
 .BR vault\-prompt (1)
 installed next to this program.
 .TP
@@ -43,28 +44,8 @@ installed next to this program.
 Take the name from a service that allows being replaced.
 .TP
 .B \-\-kwallet
-Also answer KWallet's own interface, for programs that speak to its
-daemon and not to the Secret Service: take the names
-.B org.kde.kwalletd6
-and
-.B org.kde.kwalletd5
-where no other service has them, and serve
-.B org.kde.KWallet
-at
-.I /modules/kwalletd6
-and
-.IR /modules/kwalletd5 .
-A wallet is a collection,
-.B kdewallet
-the default one, and an entry is the item KWallet's daemon itself keeps
-in the Secret Service, so either finds what the other stored. A name
-that has an owner is left to it, whatever
-.B \-\-replace
-says. The files that turn this on for the service the session starts
-are in
-.IR /usr/share/vaultd :
-.I vault\-session\-kwallet.conf
-says where each goes.
+Also answer the KWallet interface. See
+.BR "KWALLET INTERFACE" .
 .TP
 .B \-\-keep\-open\-on\-sleep
 Do not lock the store before suspend or hibernate.
@@ -73,15 +54,61 @@ Do not lock the store before suspend or hibernate.
 Do not lock the store at logout or when this service stops.
 .TP
 .BR \-h ", " \-\-help
-Show the options.
+Show the options and exit.
 .TP
 .BR \-V ", " \-\-version
-Show the version.
-.SH NOTES
-The message bus has to say which process a caller is: dbus 1.15.8 or
-later, or dbus\-broker 34 or later. On an older bus
-.B vault\-session
-does not take the name.
+Show the version and exit.
+.SH KWALLET INTERFACE
+Some programs talk to the KWallet daemon directly and do not use the
+Secret Service. With
+.B \-\-kwallet
+vault\-session answers those programs too. It takes the names
+.B org.kde.kwalletd6
+and
+.B org.kde.kwalletd5
+where no other service owns them, and serves
+.B org.kde.KWallet
+at
+.I /modules/kwalletd6
+and
+.IR /modules/kwalletd5 .
+.PP
+A wallet is a collection, and
+.B kdewallet
+is the default collection. An entry is stored as the same item that the
+KWallet daemon keeps in the Secret Service, so a program that uses either
+interface finds what a program stored through the other.
+.PP
+vault\-session leaves a name that already has an owner to that owner,
+even with
+.BR \-\-replace .
+.PP
+To turn the interface on for the service that the session starts, follow
+the instructions in
+.IR /usr/share/vaultd/vault\-session\-kwallet.conf .
+.SH REQUIREMENTS
+The message bus must be able to tell vault\-session which process a
+caller is. That needs dbus 1.15.8 or later, or dbus\-broker 34 or later.
+On an older bus vault\-session does not take the name.
+.SH FILES
+.TP
+.I /usr/share/vaultd/vault\-session\-kwallet.conf
+A systemd drop-in that adds
+.B \-\-kwallet
+to the service. Its comments say where it and the two D-Bus service
+files beside it go.
+.SH EXIT STATUS
+.TP
+.B 0
+The service ended because the message bus went away, because another
+service took the name, or because it was told to stop.
+.TP
+.B 1
+The service could not start or failed. The reason is on standard error.
+.TP
+.B 2
+The command line was not understood.
 .SH SEE ALSO
 .BR vaultd (1),
-.BR vaultctl (1)
+.BR vaultctl (1),
+.BR vault\-prompt (1)

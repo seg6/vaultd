@@ -3,161 +3,452 @@
 vaultctl \- command line of the vaultd secret store
 .SH SYNOPSIS
 .B vaultctl
-.RI [ options ]
+.RB [ \-\-socket
+.IR PATH ]
+.RB [ \-\-password\-fd
+.IR FD ]
 .I command
 .RI [ arguments ]
 .SH DESCRIPTION
 .B vaultctl
 talks to
 .BR vaultd (1)
-over its socket: it creates and unlocks the store, stores and reads
-items, answers programs that wait for consent, and looks after
-permissions, policy, the audit log and backups.
+over its socket. It creates and unlocks the store, stores and reads
+items, answers programs that wait for consent, and manages grants, the
+policy, the audit log and backups.
 .PP
-Commands that change who may read what, or that read everything at once,
-ask for the store password even when the store is open. Every command and
-subcommand describes itself with
-.BR \-\-help .
+vaultctl asks for the store password when the core requires it. Commands
+that change which program may read what, and commands that read
+everything at once, ask for the password even when the store is
+unlocked.
+.PP
+Items, collections, grants, keys and requests have ids. A command accepts
+a full id or the first digits of one, at least four, when no other id
+starts with them. A collection can also be named by an alias, such as
+.BR default .
 .SH OPTIONS
+These options work with every command, before or after the command name.
 .TP
 .BI \-\-socket " PATH"
 The core's socket. The default is
-.IR /run/vaultd/UID.sock
-where the system keeps the user's store, and
+.I /run/vaultd/UID.sock
+in system mode and
 .I /run/user/UID/vaultd/core.sock
-everywhere else.
+in user mode.
 .TP
 .BI \-\-password\-fd " FD"
-Read the store password from this descriptor, one line, instead of from
-the terminal.
+Read the store password from this file descriptor, one line for each
+password, instead of from the terminal.
+.TP
+.BR \-h ", " \-\-help
+Show help for vaultctl or for the command given.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
 .SH COMMANDS
 .SS The store
 .TP
 .B init
-Create the store and print its recovery code, which is not shown again.
+Create the store and print its recovery code. vaultctl asks for a new
+password. The recovery code unlocks the store if the password is lost.
+It is not shown again.
 .TP
 .B status
-Show whether the store is unlocked and how much it holds.
+Show whether the store is unlocked, which mode the core runs in, and how
+many collections and items the store holds.
+.TP
+.B whoami
+Show how the core sees this process.
 .TP
 .BR unlock " [" \-\-recovery "] [" \-\-if\-locked ]
-Unlock the store with the password or the recovery code.
+Unlock the store with the password.
+.RS
+.TP
+.B \-\-recovery
+Use the recovery code instead of the password.
+.TP
+.B \-\-if\-locked
+Do nothing, and read no password, unless the store is locked.
+.RE
 .TP
 .B lock
 Drop every key from the core's memory.
 .TP
 .BR passwd " [" \-\-recovery ]
-Change the store password.
+Change the store password. vaultctl asks for the old password first.
+.RS
 .TP
-.B whoami
-Show how the core sees this process.
-.SS Secrets
+.B \-\-recovery
+Prove ownership with the recovery code instead of the old password.
+.RE
+.SS Collections
 .TP
-.BR collection " ..."
-List, create and delete collections, and point aliases at them.
+.B collection list
+List the collections with their ids, labels, item counts and aliases.
 .TP
-.BR item " ..."
-Store, list, search, show, read and delete items.
+.BI "collection create \fR[\fP\-\-open\fR] [\fP\-\-alias " ALIAS "\fR]\fP " LABEL
+Create a collection and print its id.
+.RS
+.TP
+.B \-\-open
+Let every program of this user read the labels and attributes of the
+items in the collection.
+.TP
+.BI \-\-alias " ALIAS"
+A name the collection can be referred to by.
+.RE
+.TP
+.BI "collection delete " COLLECTION
+Delete a collection and everything in it.
+.TP
+.BI "collection alias " "NAME COLLECTION"
+Point the alias
+.I NAME
+at a collection.
+.TP
+.BI "collection alias \-\-remove " NAME
+Remove the alias
+.IR NAME .
+.SS Items
+.TP
+.BI "item add \-\-label " LABEL " \fR[\fIoptions\fR]"
+Store a secret and print the id of the new item. vaultctl reads the
+secret from standard input when that is not a terminal. Otherwise you
+type it, and it is not echoed.
+.RS
+.TP
+.BI \-\-label " LABEL"
+The label of the item. Required.
+.TP
+.BR \-a ", " \-\-attr " \fIKEY\fR=\fIVALUE\fR"
+An attribute to find the item by. Can be given more than once.
+.TP
+.BR \-c ", " \-\-collection " \fICOLLECTION\fR"
+The collection to store in. The default is
+.BR default .
+.TP
+.B \-\-replace
+Overwrite the item that has exactly these attributes.
+.TP
+.BI \-\-type " MIME"
+The content type of the secret. The default is
+.BR text/plain .
+.RE
+.TP
+.BR "item search" " [" \-a " \fIKEY\fR=\fIVALUE\fR ...] [" \-c " \fICOLLECTION\fR]"
+List the items that carry every given attribute.
+.RS
+.TP
+.BR \-a ", " \-\-attr " \fIKEY\fR=\fIVALUE\fR"
+An attribute the item must have. Can be given more than once.
+.TP
+.BR \-c ", " \-\-collection " \fICOLLECTION\fR"
+Search this collection only. The default is every collection.
+.RE
+.TP
+.BR "item list" " [" \-c " \fICOLLECTION\fR]"
+List the items of a collection. The default collection is
+.BR default .
+.TP
+.BI "item show " ITEM
+Show the label, attributes, content type and dates of an item.
+.TP
+.BI "item get " ITEM
+.TQ
+.BR "item get \-a" " \fIKEY\fR=\fIVALUE\fR ..."
+Print the secret of an item. Name the item by id, or select it with
+.BR \-a ", " \-\-attr .
+The attributes must match exactly one item. vaultctl adds a newline only
+when standard output is a terminal.
+.TP
+.BI "item rm " ITEM
+Delete an item.
 .SS SSH keys
-The core holds SSH keys and signs with them, as an agent. A key is used
-and never read: no program is given one, with or without a permission.
+The core holds SSH keys and signs with them, as an SSH agent. The core
+uses a key and never gives it out. No program receives a key, with or
+without a grant.
+.PP
+When a program asks for a signature, the core asks the user as it does
+for a secret. Where the core can tell, the request says what the
+signature is for, such as a login as a user or a git commit signature.
+The core supports Ed25519 keys only.
 .TP
-.BR "ssh generate" " [" \-\-label " \fINAME\fR]"
-Have the core make an Ed25519 key, and print its public half.
+.BI "ssh generate \-\-label " LABEL
+Make a new Ed25519 key in the core and print its public key.
 .TP
 .BI "ssh add " FILE ...
-Hand key files over, by running
+Hand the keys in these files to the core. vaultctl runs
 .BR ssh\-add (1)
-against the core's agent. The files stay where they are; delete them once
-the key works from the store.
+against the core's agent socket, and the exit status is that of
+.BR ssh\-add .
+The files stay where they are. Delete them once the key works from the
+store.
 .TP
 .BR "ssh list" " [" \-\-public ]
-List the keys, or print their public halves as
-.I authorized_keys
-lines.
+List the keys with their ids, labels and fingerprints.
+.RS
+.TP
+.B \-\-public
+Print only the public keys, one to a line, in the format of
+.IR authorized_keys .
+.RE
 .TP
 .BI "ssh rm " KEY
-Remove a key, named by label or id.
+Delete a key, named by label or id.
 .TP
 .B ssh socket
-Print the agent's socket, for
+Print the path of the core's agent socket. Use it as
 .B SSH_AUTH_SOCK
-or
+or as
 .B IdentityAgent
 in
 .BR ssh_config (5).
-.PP
-A program that asks for a signature is asked about like one that asks for
-a secret, and the request says what the signature is for where that can
-be told: a login as a user, or a signature such as git's on a commit.
-Ed25519 keys only.
-.SS Handing a secret to a command
+.SS Running a command with secrets
 .TP
-.BR run " " \-e " \fINAME\fR=\fIITEM\fR ... " \-\- " \fICOMMAND\fR [\fIARG\fR ...]"
+.BR run " " \-e " \fINAME\fR=\fIITEM\fR ... [" \-\- "] \fICOMMAND\fR [\fIARG\fR ...]"
 Start
 .I COMMAND
-with each
+with secrets in its environment. The secrets appear in no argument and
+no file. vaultctl asks for the store password every time, and the audit
+log names the command. The exit status is that of the command.
+.RS
+.TP
+.BR \-e ", " \-\-env " \fINAME\fR=\fIITEM\fR"
+Set the variable
 .I NAME
-in its environment set to the secret of
-.IR ITEM ,
-which is an id or attributes as
-.IR key = value , key = value .
-The secret is in no argument and no file. The password is asked for
-every time, and the log names the command; the exit status is the
-command's. For a job that runs with nobody there this is the wrong tool:
-give that job's program a permission instead
-.RB ( "grant add" ).
-.SS Who may read what
+to the secret of
+.IR ITEM .
+.I ITEM
+is an id, or attributes written as
+.IR key = value , key = value
+that match exactly one item. Required, and can be given more than once.
+.RE
+.IP
+Do not use
+.B run
+for a job that runs unattended. Give that job's program a grant instead,
+with
+.BR "grant add" .
+.SS Consent, grants and policy
 .TP
-.BR consent " ..."
-List the requests that wait for an answer, and allow or deny them from a
-terminal.
+.B consent list
+List the requests that wait for an answer.
 .TP
-.BR grant " " list | revoke | add
-Show and take back standing permissions.
-.B "grant add \-\-exe"
-.I PATH
-gives the program at a path a permission for an item or a collection
-without it having to ask.
+.BR "consent allow" " [" \-\-for " \fILIFETIME\fR] [\fIREQUEST\fR]"
+Allow a request. vaultctl shows the request and asks for the store
+password.
+.I REQUEST
+can be left out while only one request is waiting.
+.RS
 .TP
-.BR policy " ..."
-Show or replace the access policy, as TOML.
+.BI \-\-for " LIFETIME"
+How long the access lasts. The default is the shortest lifetime the
+request offers.
+.I LIFETIME
+is one of:
+.RS
+.TP 12
+.B once
+One read.
+.TQ
+.B process
+Until the program exits.
+.TQ
+.B session
+Until the store locks.
+.TQ
+.B persistent
+Until the grant is revoked.
+.RE
+.RE
 .TP
-.BR audit " ..."
-Read the log of decisions and verify that nothing was removed from it.
-.SS Backups and moving
+.BR "consent deny" " [\fIREQUEST\fR]"
+Turn a request down.
 .TP
-.BR export " [" \-\-plain "] [" \-\-passphrase ] " FILE"
-Write an encrypted backup, or with
+.B grant list
+List every grant.
+.TP
+.BI "grant revoke " GRANT
+Revoke a grant.
+.TP
+.BI "grant add \-\-exe " PATH " \fR{\fP\-\-item " ITEM " \fR|\fP \-\-collection " COLLECTION "\fR} [\fP\-\-ops " OPS \fR]\fP
+Let a program use an item, or everything in a collection, without being
+asked. vaultctl asks for the store password.
+.RS
+.TP
+.BI \-\-exe " PATH"
+The program, by the path of its executable. Required.
+.TP
+.BI \-\-item " ITEM"
+The item, by id.
+.TP
+.BI \-\-collection " COLLECTION"
+The collection, by alias or id.
+.TP
+.BI \-\-ops " OPS"
+What the program may do, as a comma-separated list of
+.BR read ,
+.B write
+and
+.BR delete .
+The default is
+.BR read,write,delete .
+.RE
+.TP
+.B policy show
+Print the access policy as TOML.
+.TP
+.BR "policy set" " [" \-\-allow\-empty "] \fIFILE\fR"
+Replace the policy with the rules in a TOML file.
+.RS
+.TP
+.B \-\-allow\-empty
+Accept a file without rules. Only the built-in fallback is then left.
+The core asks for the password every time and remembers nothing.
+.RE
+.SS The audit log
+.TP
+.BR "audit tail" " [" \-n " \fICOUNT\fR]"
+Show the newest records of the audit log.
+.RS
+.TP
+.BR \-n ", " \-\-count " \fICOUNT\fR"
+How many records to show. The default is 20.
+.RE
+.TP
+.B audit verify
+Check the chain of the audit log. A pass shows that no record in the
+store was changed or taken out of the middle. Records removed from the
+end do not show here. The journal has a copy of each record
+.RB ( "journalctl \-\-user \-t vaultd" ).
+.SS Backups and migration
+.TP
+.BR export " [" \-\-plain " | " \-\-passphrase "] \fIFILE\fR"
+Write an encrypted backup to
+.IR FILE .
+The backup is encrypted under the store password.
+.RS
+.TP
+.B \-\-passphrase
+Encrypt the backup under a separate passphrase instead of the store
+password.
+.TP
 .B \-\-plain
-everything in the clear as JSON.
+Write readable JSON with every secret in the clear. Use it to leave
+vaultd or to look at what the store holds. With
+.BR \-\-plain ,
+a
+.I FILE
+of
+.B \-
+is standard output.
+.RE
 .TP
-.BI import " FILE"
-Add what a backup holds and the store does not.
+.BR import " [" \-\-passphrase "] [" \-\-no\-permissions "] \fIFILE\fR"
+Add the items that a backup holds and the store does not.
+.RS
+.TP
+.B \-\-passphrase
+Ask for the passphrase of the backup without trying the store password
+first.
+.TP
+.B \-\-no\-permissions
+Leave out the grants in the backup, so every program asks again.
+.RE
 .TP
 .BR "import \-\-from\-secret\-service" " [" \-\-bus " \fIADDRESS\fR] [" \-\-allow\-known ]
-Bring over everything another keyring holds: the one that has
+Bring over everything another keyring holds. The keyring is the service
+that owns
 .B org.freedesktop.secrets
-on the session bus, or on the bus at
-.IR ADDRESS .
+on the session bus, such as GNOME Keyring, KWallet or KeePassXC.
+.RS
+.TP
+.BI \-\-bus " ADDRESS"
+The message bus the keyring is on, when it is not the session bus.
+.TP
+.B \-\-allow\-known
+Let the browsers whose keys come over read them without asking. Without
+this option vaultctl asks about each browser on the terminal.
+.RE
 .TP
 .B check
-Read everything back and say what does not hold up.
+Read everything in the store back and report what fails.
 .SS The install
 .TP
 .BR doctor " [" \-\-bus " \fIADDRESS\fR]"
-Look over the install and say what is wrong with it: the kernel, whether
-the core answers and is closed to other programs, who has the Secret
-Service name and whom the bus would start for it, the units, the PAM
-module, the prompt and the portal. Changes nothing. Fails when it found
-a problem.
+Look over the install and report what is wrong with it.
+.B doctor
+checks the kernel, whether the core answers and is closed to other
+programs, which service owns the Secret Service name and which service
+the bus would start for it, the units, the PAM module, the prompt and
+the portal. It changes nothing and works when the core does not. It
+fails when it finds a problem.
+.RS
+.TP
+.BI \-\-bus " ADDRESS"
+Look at the bus at this address instead of the session bus.
+.RE
 .TP
 .BI completions " SHELL"
-Print the completion script for bash, zsh, fish, elvish or powershell.
+Print the completion script for
+.BR bash ,
+.BR zsh ,
+.BR fish ,
+.B elvish
+or
+.BR powershell .
+.TP
+.BR help " [\fICOMMAND\fR]"
+Show help for vaultctl or for a command.
+.SH FILES
+.TP
+.I /run/user/UID/vaultd/core.sock
+The core's socket in user mode.
+.TP
+.I /run/vaultd/UID.sock
+The core's socket in system mode. vaultctl uses it when
+.I /var/lib/vaultd/UID
+or this socket exists, and then looks nowhere else.
 .SH EXIT STATUS
-0 when the command did what it was asked, 1 otherwise, 2 for a command
-line that could not be understood.
+.TP
+.B 0
+The command succeeded.
+.TP
+.B 1
+The command failed. The reason is on standard error.
+.TP
+.B 2
+The command line was not understood.
+.PP
+.B run
+and
+.B ssh add
+exit with the status of the program they start.
+.SH EXAMPLES
+Create the store, then store and read a secret:
+.PP
+.EX
+vaultctl init
+vaultctl item add \-\-label "GitHub token" \-a service=github
+vaultctl item get \-a service=github
+.EE
+.PP
+Start a command with a secret in its environment:
+.PP
+.EX
+vaultctl run \-e GH_TOKEN=service=github \-\- gh repo list
+.EE
+.PP
+Use the core as the SSH agent:
+.PP
+.EX
+vaultctl ssh generate \-\-label laptop
+export SSH_AUTH_SOCK=$(vaultctl ssh socket)
+.EE
 .SH SEE ALSO
 .BR vaultd (1),
 .BR vault\-session (1),
+.BR vault\-prompt (1),
 .BR git\-credential\-vaultd (1),
-.BR pam_vaultd (8)
+.BR pam_vaultd (8),
+.BR vaultd\-system (8)
