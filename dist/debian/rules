@@ -4,7 +4,7 @@ export CARGO_TARGET_DIR = target
 
 # Nothing here is built with autotools.
 %:
-	dh $@ --without autoreconf
+	dh $@ --without autoreconf --with installsysusers
 
 override_dh_auto_build:
 	cargo build --locked --release
@@ -25,6 +25,11 @@ override_dh_auto_clean:
 # the keyring's name is each user's decision.
 override_dh_installsystemduser:
 	dh_installsystemduser --no-enable
+
+# Nor does the system keep anybody's store by it: that is root's to turn
+# on for a user, with vaultd-system.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
 
 # The guide and the others are read where they lie, and `vaultctl doctor`
 # names them by path.

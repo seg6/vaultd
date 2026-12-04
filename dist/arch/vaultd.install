@@ -1,7 +1,9 @@
 # The file capability is what makes the kernel start the core closed to
 # other programs of the same user. A package cannot carry it in its files.
+# Its second half gives no user anything: it lets the system's unit hand
+# the core the two capabilities it starts with (vaultd-system).
 _capability() {
-    setcap cap_ipc_lock+ep usr/bin/vaultd
+    setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' usr/bin/vaultd
 }
 
 post_install() {

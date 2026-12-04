@@ -115,6 +115,31 @@ fn nobody_but_the_owner_is_answered() {
     play("strangers");
 }
 
+/// What a package puts on the core's binary. With a file capability the
+/// kernel clears what the unit gave the process, unless the file names
+/// the same capabilities as ones it may inherit. A binary marked with the
+/// first half alone starts for a user and not for the system.
+const MARKS: &str = "cap_ipc_lock=ep cap_setuid,cap_setgid=ei";
+
+#[test]
+fn the_core_starts_for_the_system_as_a_package_marks_it() {
+    play("marked");
+}
+
+#[test]
+fn every_package_marks_the_core_the_way_that_was_tried() {
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+    for file in [
+        "install.sh",
+        "arch/vaultd.install",
+        "debian/vaultd.postinst",
+        "fedora/vaultd.spec",
+    ] {
+        let text = fs::read_to_string(dist.join(file)).unwrap();
+        assert!(text.contains(MARKS), "{file} does not set {MARKS}");
+    }
+}
+
 // --- inside: the same program, as root and as each user ------------------------
 
 const STAGE_ARGS: [&str; 5] = [
@@ -137,10 +162,12 @@ fn stage() {
         "root:boundary" => root_boundary(&dir),
         "root:works" => root_works(&dir),
         "root:strangers" => root_strangers(&dir),
+        "root:marked" => root_marked(&dir),
         "owner:boundary" => owner_boundary(&dir),
         "owner:contrast" => owner_contrast(&dir),
         "owner:works" => owner_works(&dir),
         "owner:whoami" => owner_whoami(&dir),
+        "owner:hello" => owner_hello(&dir),
         "stranger" => refused_at_the_door(&dir),
         other => panic!("no stage {other}"),
     }
@@ -382,6 +409,30 @@ fn root_boundary(dir: &Path) {
     passed(
         "what the owner can do in user mode",
         &as_user(OWNER, "owner:contrast", dir, &core),
+        &core,
+    );
+}
+
+fn root_marked(dir: &Path) {
+    let marked = Command::new("setcap")
+        .arg(MARKS)
+        .arg(dir.join("bin/vaultd"))
+        .status()
+        .is_ok_and(|status| status.success());
+    if !marked {
+        let why = "not run: setcap is not here, or does not work on this file system";
+        assert!(
+            std::env::var_os("VAULTD_REQUIRE_SYSTEM").is_none(),
+            "{why}, and VAULTD_REQUIRE_SYSTEM is set"
+        );
+        eprintln!("{why}");
+        return;
+    }
+    let core = system_core(dir);
+    powerless(&core);
+    passed(
+        "what the owner asked",
+        &as_user(OWNER, "owner:hello", dir, &core),
         &core,
     );
 }
@@ -767,6 +818,14 @@ fn owner_whoami(dir: &Path) {
     assert!(said.contains(own.to_str().unwrap()), "{said}");
     assert!(me.sha256.is_some(), "{said}");
     fs::write(dir.join("private/whoami"), said).unwrap();
+}
+
+/// The core sees who this is, which takes a thread that reads as the
+/// owner does.
+fn owner_hello(_dir: &Path) {
+    let me = whoami(&mut connect());
+    assert_eq!(me.pid, std::process::id());
+    assert!(me.sha256.is_some(), "{me:?}");
 }
 
 /// A user who is not the owner gets no word out of the core.

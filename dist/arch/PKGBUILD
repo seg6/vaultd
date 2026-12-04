@@ -7,7 +7,7 @@ pkgdesc="A secret store for the desktop that knows which program is asking"
 arch=('x86_64' 'aarch64')
 url="https://github.com/seg6/vaultd"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon')
+depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'procps-ng' 'util-linux')
 makedepends=('cargo' 'pkgconf')
 optdepends=(
     'wayland: the consent prompt on Wayland'

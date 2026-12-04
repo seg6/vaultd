@@ -3,8 +3,10 @@ set -e
 
 if [ "$1" = configure ]; then
     # What makes the kernel start the core closed to other programs of the
-    # same user. A package cannot carry it in its files.
-    if ! setcap cap_ipc_lock+ep /usr/bin/vaultd; then
+    # same user. A package cannot carry it in its files. Its second half
+    # gives no user anything: it lets the system's unit hand the core the
+    # two capabilities it starts with (vaultd-system).
+    if ! setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd; then
         echo "vaultd: could not set the file capability on /usr/bin/vaultd;" >&2
         echo "vaultd: the core will not start from its unit until it is set" >&2
     fi

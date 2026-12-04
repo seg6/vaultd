@@ -2,7 +2,14 @@
 # Installs what `cargo build --release` made, and the files that go with
 # it. The packages in dist/ call this; by hand it is, as root:
 #
-#     dist/install.sh && setcap cap_ipc_lock+ep /usr/bin/vaultd
+#     dist/install.sh &&
+#         setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd &&
+#         systemd-sysusers vaultd.conf
+#
+# The first half of what setcap is given makes the kernel start the core
+# closed to other programs of the same user. The second half gives no
+# user anything: it lets the system's unit hand the core the two
+# capabilities it starts with when the system keeps a user's store.
 #
 # DESTDIR  where the system's root is, when it is not /
 # PREFIX   /usr unless said otherwise
@@ -18,11 +25,16 @@ pamdir=${PAMDIR:-$prefix/lib/security}
 share=$dest$prefix/share
 
 install -Dm755 -t "$dest$prefix/bin" \
-    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt"
+    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" \
+    dist/vaultd-system
 install -Dm755 "$out/libpam_vaultd.so" "$dest$pamdir/pam_vaultd.so"
 
 install -Dm644 -t "$dest$prefix/lib/systemd/user" \
     dist/systemd/vaultd.socket dist/systemd/vaultd.service dist/systemd/vault-session.service
+# For root to enable for a user, with `vaultd-system on`.
+install -Dm644 -t "$dest$prefix/lib/systemd/system" \
+    dist/systemd/vaultd@.socket dist/systemd/vaultd@.service
+install -Dm644 -t "$dest$prefix/lib/sysusers.d" dist/sysusers/vaultd.conf
 install -Dm644 -t "$share/dbus-1/services" \
     dist/dbus/org.freedesktop.impl.portal.desktop.vaultd.service
 install -Dm644 -t "$share/xdg-desktop-portal/portals" dist/portal/vaultd.portal

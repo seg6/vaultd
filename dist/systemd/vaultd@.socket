@@ -1,0 +1,24 @@
+[Unit]
+Description=vaultd secret store socket for user %i
+Documentation=https://github.com/seg6/vaultd
+
+# System mode: the store of the user with this number is kept by a core
+# that runs as a user of its own. `vaultd-system on USER` enables this.
+[Socket]
+# In a directory that is root's, so that nothing the user runs can put a
+# socket of its own where their programs and the PAM module look.
+ListenStream=/run/vaultd/%i.sock
+DirectoryMode=0755
+# The core answers nobody but the store's owner, and nobody else gets as
+# far as asking.
+SocketUser=%i
+SocketMode=0600
+# The core goes by who wrote each request, which the kernel notes from
+# the first byte on only if the socket asks for it from the start.
+PassCredentials=yes
+# Gone when this is stopped: a socket here says the system keeps the
+# store, and clients then look nowhere else.
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -19,6 +19,10 @@ BuildRequires:  pam-devel
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 Requires:       dbus
+Requires(pre):  shadow-utils
+# For vaultd-system.
+Requires:       procps-ng
+Requires:       util-linux
 Requires:       pam
 Recommends:     xdg-desktop-portal
 
@@ -41,6 +45,14 @@ DESTDIR=%{buildroot} PAMDIR=%{_libdir}/security CARGO_TARGET_DIR=target dist/ins
 # %%doc and %%license put these where Fedora has them.
 rm -r %{buildroot}%{_datadir}/doc/vaultd
 
+# The user the core runs as when the system keeps a user's store, as
+# dist/sysusers/vaultd.conf has it. Made here so that it is there before
+# the files are.
+%pre
+getent group vaultd > /dev/null || groupadd -r vaultd
+getent passwd vaultd > /dev/null || useradd -r -g vaultd -d /var/lib/vaultd \
+    -s /sbin/nologin -c "vaultd secret store" vaultd
+
 %check
 export CARGO_TARGET_DIR=target
 # The tests of the core and the protocol. The others want a message bus,
@@ -51,8 +63,14 @@ cargo test --locked --release -p vaultd-proto -p vaultd --lib
 %license LICENSE
 %doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
 # The capability is what makes the kernel start the core closed to other
-# programs of the same user.
-%caps(cap_ipc_lock=ep) %{_bindir}/vaultd
+# programs of the same user. Its second half gives no user anything: it
+# lets the system's unit hand the core the two capabilities it starts
+# with (vaultd-system).
+%caps(cap_ipc_lock=ep cap_setuid,cap_setgid=ei) %{_bindir}/vaultd
+%{_bindir}/vaultd-system
+%{_unitdir}/vaultd@.socket
+%{_unitdir}/vaultd@.service
+%{_sysusersdir}/vaultd.conf
 %{_bindir}/vaultctl
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt

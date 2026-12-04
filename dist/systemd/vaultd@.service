@@ -1,0 +1,50 @@
+[Unit]
+Description=vaultd secret store for user %i
+Documentation=https://github.com/seg6/vaultd
+Requires=vaultd@%i.socket
+# Stopped, and the store with it locked, when the user's last session
+# ends. After the session's own services have stopped and not while they
+# do: the front end asks the core to lock on its way out, and a core that
+# had gone already would be started again for it.
+PartOf=user@%i.service
+Before=user@%i.service
+
+[Service]
+User=vaultd
+Group=vaultd
+ExecStart=/usr/bin/vaultd --owner %i --data-dir /var/lib/vaultd/%i
+StateDirectory=vaultd/%i
+StateDirectoryMode=0700
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+
+# To see what a caller is, a few threads of the core read as the store's
+# owner does. Taking that identity is what these two are for, and the
+# core gives up every capability before it reads its first request.
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+# The third is the one the binary's file capability asks for. The core
+# does not get it here, but the kernel refuses to start a file whose
+# capability is outside this set.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_IPC_LOCK
+# The core sets this itself as well, for good. With it set here the file
+# capability adds nothing to the two above: they get past the kernel's
+# rule that a file capability clears the ambient set because the file
+# names them as inheritable.
+NoNewPrivileges=yes
+
+# The core has no business on a network.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+# Nothing here gives the core a view of files or processes of its own
+# (ProtectSystem=, ProtectHome=, PrivateTmp=, ProtectProc=, PrivateUsers=
+# and the like). It has to see the owner's programs as the owner runs
+# them: which file a process was started from, where that file is, and
+# that both are in the same user namespace as itself.

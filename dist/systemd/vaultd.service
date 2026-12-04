@@ -2,6 +2,7 @@
 Description=vaultd secret store
 Documentation=https://github.com/seg6/vaultd
 Requires=vaultd.socket
+ConditionPathIsDirectory=!/var/lib/vaultd/%U
 
 [Service]
 ExecStart=/usr/bin/vaultd --require-secure-exec
