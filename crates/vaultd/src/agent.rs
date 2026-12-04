@@ -120,6 +120,12 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
     // As on the core's socket: the connection belongs to the process
     // that wrote its first request, and a request from another ends it.
     let mut owner: Option<OwnedFd> = None;
+    // And to the program that process ran when its first message was
+    // read. The agent protocol has nothing a client sends back, so this
+    // is weaker than on the core's socket: a process that writes its
+    // first message and becomes another program before the core reads
+    // it is taken for that program. After that it cannot change.
+    let mut program: Option<(u64, u64)> = None;
     loop {
         let Some(mut message) = frame::recv_agent(sock, MAX_MESSAGE)? else {
             return Ok(());
@@ -128,7 +134,10 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
             return Ok(());
         };
         match &owner {
-            None => owner = Some(sender),
+            None => {
+                program = subject::program(sender.as_fd());
+                owner = Some(sender);
+            }
             Some(owner) if subject::same_process(owner.as_fd(), sender.as_fd()) => {}
             Some(_) => return Ok(()),
         }
@@ -136,6 +145,10 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
             return Ok(());
         };
         let subject = core.inspector().inspect(peer);
+        // After the look at the process, as on the core's socket.
+        if subject::program(peer) != program {
+            return Ok(());
+        }
         let caller = Caller {
             subject: &subject,
             pidfd: peer,
