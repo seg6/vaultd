@@ -85,6 +85,7 @@ Non-goals:
 |---|---|---|---|---|
 | `vaultd` | user, or a system user of the store's own (section 12) | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
+| `git-credential-vaultd` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
@@ -320,7 +321,10 @@ searching for it first.
 | `CreateItem` | Store a secret; the creator receives a grant. | |
 | `UpdateItem`, `DeleteItem` | | grant with the operation |
 | `RequestAccess` | Turn a consent into a grant. | per policy |
-| `GetSecret` | Release a secret. | grant or per policy |
+| `GetSecret` | Release a secret. Never a key the core signs with (section 13). | grant or per policy |
+| `GetSecretFor` | `GetSecret`, with the name of the command the caller is about to start with the secret. The log repeats it as the caller's word. | grant or per policy |
+| `SshGenerate` | Have the core make an SSH key; returns its public half. | fresh password |
+| `SshList` | The SSH keys the core holds: label, public half, fingerprint. | |
 | `ListGrants`, `RevokeGrant` | | fresh password |
 | `AddGrant` | Let a program, named by the path of its executable, use an item or a collection without being asked. Direct channel only. | fresh password |
 | `GetPolicy`, `SetPolicy` | | fresh password |
@@ -906,6 +910,33 @@ itself, because such a program does not wait to be let in:
 For these the importer offers an `AddGrant` for the installed executable
 of the browser or of the desktop portal.
 
+### 10.3 KWallet's own interface
+
+KDE's programs, and Chromium and python-keyring on Plasma, do not speak
+the Secret Service: they call `org.kde.KWallet` on `org.kde.kwalletd6`
+(or `5`). From Frameworks 6.14 KDE's own daemon passes entries on to
+whoever provides the Secret Service; before that, and where it is not
+installed, nobody answers. Started with `--kwallet`, the front end takes
+both names (never from a daemon that has them) and serves the interface
+at `/modules/kwalletd6` and `/modules/kwalletd5`.
+
+An entry is an item laid out the way KDE's daemon lays it out when it
+stores through the Secret Service, so the two can follow each other:
+`server` is the folder, `user` the key, `type` one of `plaintext`, `map`
+(a JSON object of strings) and `base64`; the schema is
+`org.qt.keychain`. A wallet is a collection, and the one KDE calls the
+network wallet, `kdewallet`, is the default collection.
+
+The caller is known the way a Secret Service caller is, and the rules are
+the same: a program reads and changes its own entries without a question
+and is asked for anything else, while the call waits. Calls that return
+many entries at once never ask and return what the caller may already
+use. A handle belongs to the bus connection that opened the wallet and
+ends with it, and when the store locks.
+
+Not served: changing a wallet's password and deleting a wallet, which are
+the store's own business (`vaultctl`), and wallets in files (`openPath`).
+
 ## 11. Unlock, locking and enrolment
 
 `vaultctl init` creates the store, a password keyslot and a recovery
@@ -1106,18 +1137,106 @@ core has:
   enforcing, `/proc` mounted with `hidepid=`, a home directory on a
   network file system, and a real desktop session, which is the trial's.
 
-## 13. Roadmap
+## 13. Keys the core signs with, and helpers
+
+A secret that is released is a copy in another program's memory, and from
+there on the store has nothing to say about it. For two kinds of secret
+there is something better than releasing.
+
+### 13.1 SSH keys
+
+A private key in `~/.ssh` is read by every program the user runs. The same
+key kept as an ordinary item is safe until the first program is allowed to
+read it, which then has the key. So the core keeps SSH keys as items of a
+type of their own (`application/vnd.vaultd.ssh-key`, in a private collection
+with the alias `ssh`) and is an SSH agent itself:
+
+- **The key goes in and does not come out.** `SshGenerate` makes one in the
+  core; `ssh-add` hands one over through the agent. `GetSecret` on a key is
+  refused whoever asks, with a grant or with the password. `CreateItem` and
+  `UpdateItem` can neither make a key nor change one, so no program can
+  swap a key for one it knows. A backup holds the keys, encrypted like the
+  rest; the plain export holds them in the clear, which is what it is for.
+- **The agent is a second socket**, `ssh-agent.sock` beside the core's own
+  (`/run/vaultd/<uid>.ssh-agent.sock` in system mode), speaking the
+  OpenSSH agent protocol. It serves three requests: list the keys, sign,
+  and take a key in. Removing, locking, constraints and extensions are
+  answered with a failure. A message over 256 KiB ends the connection.
+- **Who is asking** is settled as on the core's socket: from the kernel,
+  for the process on the other end, inspected again for each request.
+  That is `ssh`, `git`'s `ssh-keygen`, or whatever else opened the socket.
+- **Signing is a read of the key's item.** The same grants, policy, prompt,
+  lifetimes and log. "Allow until the store locks" for `/usr/bin/ssh` is
+  the usual choice; "once" asks for every connection.
+- **What the signature is for** is read from what is to be signed, where it
+  has a known shape: a login names the user, and a signature made with
+  `ssh-keygen -Y sign` (git's commits) names its namespace. The prompt, the
+  list of waiting requests and the log say so. It is the requester's own
+  bytes, shown as such: cleaned of control characters and cut to a line.
+- **A locked store is not a failure** to an agent's client, which would go
+  on to the next key or give up. Listing asks for the store to be opened
+  and waits; signing asks once for both opening and allowing. A client
+  that hangs up withdraws its request.
+
+Ed25519 only. RSA and ECDSA keys are refused when offered: one algorithm
+with no parameters to get wrong, and the one current OpenSSH makes by
+default. Keys on hardware tokens (`sk-`) are not held either.
+
+What it is worth: a grant to `ssh` is a grant to whoever can run `ssh`, in
+the sense of 4.3. Any program of the user's can start `ssh` and be logged
+in somewhere, while the grant lasts. It cannot take the key away with it,
+it cannot use it once the store is locked, and each use is in the log
+with what it was for. A program that connects to the agent itself is its
+own subject and is asked.
+
+### 13.2 git's credential helper
+
+`git-credential-vaultd` speaks git's credential protocol to the core on
+the direct channel. It is a program of its own because of what it does
+not do: it answers only about items it stored, one for each protocol,
+host, optional path and user name (`service=git` and those as attributes,
+in the default collection). Those items are its own by the creator rule,
+so git is not asked about what git stored. `vaultctl`, which hands out
+anything to whoever runs it, could not be given that standing.
+
+It is worth what `git-credential-libsecret` through the front end is
+worth, without the message bus in between: any program can run git, or
+the helper, and be given a password git stored. The passwords are in no
+file, the store has to be open, and every read is in the log. Where the
+remote takes a key, 13.1 is the stronger thing.
+
+A helper with nothing to say prints nothing and git asks the user: when
+the store cannot be reached, holds nothing for the remote, or is locked
+and is not opened in the two minutes the helper waits. `store` and
+`erase` do nothing on a locked store. `erase` forgets a password only if
+it is the one git says was refused.
+
+### 13.3 A command started with secrets
+
+`vaultctl run -e NAME=ITEM -- command` reads the secrets with
+`GetSecretFor` and replaces itself with the command, the secrets in its
+environment: in no argument, where every program could read them, and in
+no file. It is `vaultctl`, so it holds no grant and the password is asked
+every time. The log has the command's name as vaultctl gave it. A job
+that runs unattended is given a grant for its own program instead.
+
+An environment is readable by the user's other programs through `/proc`
+unless the command is closed to them. This keeps a secret off the disk
+and out of the shell's history; it does not hide it from a program that
+goes looking while the command runs.
+
+## 14. Roadmap
 
 | Stage | Contents | State |
 |---|---|---|
 | Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
 | Desktop integration | `vault-prompt`, `vault-session`, PAM unlock, import from other keyrings | done |
 | Data safety | backup and restore, check, plain export, format upgrades, crash tests | done |
-| Brokers | SSH agent served by the core, git and cloud credential helpers | |
+| Brokers | SSH agent served by the core, git's credential helper, a command started with secrets (section 13); KWallet's own interface (10.3) | done |
 | Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
 | System mode | the core as a system user, per store owner; `vaultd-system` | done; the first run on a real desktop is the trial's |
 
-## 14. Decisions
+## 15. Decisions
 
 Questions that were open while designing, and how they were settled.
 

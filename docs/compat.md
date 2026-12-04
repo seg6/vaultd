@@ -55,6 +55,34 @@ before it asks to delete. Remove such an entry with `vaultctl item rm`.
 
 Test: `python_keyring_stores_and_reads`.
 
+### OpenSSH 10.6 against the core's agent
+
+`ssh-add -l`, `ssh-add` of an Ed25519 key with and without a passphrase,
+`ssh` into an `sshd` started for the test, and `ssh-keygen -Y sign` and
+`verify` all go through the core's agent socket (tests in
+`crates/vaultd/tests/agent.rs`). git 2.56.1 signed two commits with a key
+made in the store, the first after being allowed from a terminal and the
+second without a question, and `git log --show-signature` called both
+good. An RSA key offered with `ssh-add` is refused. A locked store asks
+to be opened and then answers.
+
+### git-credential-vaultd (git 2.56.1)
+
+git against a web server of the test's own that wants a password
+(`crates/git-credential-vaultd/tests/git.rs`): asked once, stored, read
+back with nobody asked, erased when the server refuses it, and the new
+one kept in its place. Another program that asks the core for the item is
+told it needs consent. Not run against a real forge.
+
+### Programs that speak to KWallet (`vault-session --kwallet`)
+
+python-keyring 25.7.0's KWallet backend sets, reads and deletes a
+password, is asked through a second process, and opens a locked store.
+Chromium 158, started with `--password-store=kwallet6`, stores its key in
+the folder `Chromium Keys` without a prompt and starts a second time with
+the same one. No program of KDE's own was run: none is installed here,
+and the machines that had Plasma are gone.
+
 ### git-credential-libsecret (git 2.56.1)
 
 Works with no prompt. `store`, `get` and storing again over an existing
@@ -626,6 +654,13 @@ packages made for the purpose (`crates/vaultd/tests/fixtures/pkgdb`),
 against the same file with its headers cut short, and against the
 database of an installed Fedora 45, which rpm 6.1 keeps (see above).
 
+The `ndb` database, which openSUSE's rpm keeps instead of SQLite, was
+read as rpm 6.0.1 on this machine writes it: five packages made for the
+purpose, one of them with more than a thousand files and one installed
+and removed again, and three packages of about 18,000 files each whose
+54,294 paths all came out as `rpm -ql` has them. A database from an
+installed openSUSE was not read.
+
 ### Snap
 
 Run on Ubuntu 26.04 with snapd 2.77.1 (see above): a strictly confined
@@ -651,7 +686,7 @@ shown in Plasma's X11 session on Debian 13 (see above).
 | Discord 1.0.172, 1Password 8.12.48 | Installed, but they only touch the keyring once signed in to a real account, and no real secret goes into the store before stage D. |
 | nm-applet 1.36.0 | It would register as the secret agent of the NetworkManager that is running this machine. |
 | VS Code, Element, a mail client | Not installed here. |
-| openSUSE; Hyprland, niri and other compositors than sway and labwc; Xfce and other X11 desktops than Plasma's | Not tried. The four distributions above are the ones that were. |
+| openSUSE (its package database is read, see "rpm"; nothing was installed there); Hyprland, niri and other compositors than sway and labwc; Xfce and other X11 desktops than Plasma's | Not tried. The four distributions above are the ones that were. |
 | A snap from the store, a classic snap | The one snap that was run was made for the purpose. |
 | Import from KeePassXC | Not installed in any of the machines. GNOME Keyring, oo7 and KWallet were each read for real. |
 | The lock screen after a real sleep | The one machine that really slept (Fedora) did not get its display back, which is the virtual graphics card's doing. The store was locked before the sleep and after the wake-up. |

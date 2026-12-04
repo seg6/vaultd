@@ -135,6 +135,80 @@ vaultctl audit tail -n 50
 vaultctl audit verify
 ```
 
+## SSH keys
+
+vaultd can hold your SSH keys and be the agent `ssh` and `git` talk to.
+A key in the store is used and never handed out: a program you allow
+gets signatures, not the key, and nothing gets either while the store is
+locked.
+
+```sh
+vaultctl ssh generate --label laptop     # a new key; prints the public half
+vaultctl ssh add ~/.ssh/id_ed25519       # or hand over one you have
+vaultctl ssh list --public               # lines for authorized_keys, GitHub, ...
+```
+
+Point SSH at the agent, in `~/.ssh/config`:
+
+```
+Host *
+    IdentityAgent /run/user/1000/vaultd/ssh-agent.sock
+```
+
+`vaultctl ssh socket` prints the path for your machine (it is under
+`/run/vaultd/` where the system keeps the store). Setting `SSH_AUTH_SOCK`
+to it in your shell's start-up file does the same for programs that do
+not read `ssh_config`.
+
+The first time `ssh` wants a signature you are asked, and the request
+says what for: "ssh wants to log in as git with an SSH key". Allowing it
+until the store locks is the usual answer. Once a key works from the
+store, delete its file: as long as the file is there, every program can
+still read it.
+
+For git to sign commits with a key in the store:
+
+```sh
+git config --global gpg.format ssh
+git config --global user.signingkey "key::$(vaultctl ssh list --public | head -n1 | cut -d' ' -f1,2)"
+git config --global commit.gpgsign true
+```
+
+git runs `ssh-keygen` for this, which finds the agent through
+`SSH_AUTH_SOCK`, so that has to be set where git runs. If `gpg.ssh.program`
+points at another agent's signing program, unset it.
+
+Only Ed25519 keys are taken. An agent you used before (1Password's,
+`ssh-agent`, GNOME Keyring's) keeps working for as long as `ssh` is
+pointed at it; pointing `ssh` at vaultd's is what switches over. A key
+that exists only inside another agent cannot be copied out of it, which
+is the point of such agents: make a new key here and add its public half
+where the old one is registered.
+
+## git over HTTPS
+
+```sh
+git config --global credential.helper vaultd
+```
+
+git then keeps the passwords and tokens of HTTPS remotes in the store,
+through `git-credential-vaultd`: asked once by git, stored, and read back
+without a question after that. Where a remote takes an SSH key, that is
+the stronger choice: a token that git can read, any program can ask git
+for.
+
+## A command that needs a secret
+
+```sh
+vaultctl run -e GITHUB_TOKEN=service=github,user=ada -- gh release list
+```
+
+starts the command with the secret in its environment, so it is in no
+argument, no file and no shell history. You are asked for the password
+every time. For something that runs with nobody there, give that program
+a permission of its own (`vaultctl grant add --exe ...`) and have it read
+the item itself.
+
 ## Secrets by hand
 
 ```sh
@@ -253,6 +327,14 @@ run. In short:
   app id. Those that go through the portal get a key of their own from
   vaultd once the portal is pointed at it. The prompt says of such a name
   that it is the sandbox's own word.
+- **Programs that speak to KWallet directly** (KDE's own, and Chromium
+  and python-keyring on Plasma) are answered once the front end runs with
+  `--kwallet`: copy `org.kde.kwalletd6.service` and
+  `org.kde.kwalletd5.service` from `/usr/share/vaultd/` to
+  `~/.local/share/dbus-1/services/`, and `vault-session-kwallet.conf` to
+  `~/.config/systemd/user/vault-session.service.d/`, then log in again.
+  Where KDE's own daemon runs it keeps its names; `vaultctl doctor` says
+  who has them.
 - **AppImages** are asked every time they start. An AppImage runs from a
   mount that its own launcher serves, so the file vaultd could look at
   proves nothing about what is running.

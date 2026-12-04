@@ -57,6 +57,55 @@ List, create and delete collections, and point aliases at them.
 .TP
 .BR item " ..."
 Store, list, search, show, read and delete items.
+.SS SSH keys
+The core holds SSH keys and signs with them, as an agent. A key is used
+and never read: no program is given one, with or without a permission.
+.TP
+.BR "ssh generate" " [" \-\-label " \fINAME\fR]"
+Have the core make an Ed25519 key, and print its public half.
+.TP
+.BI "ssh add " FILE ...
+Hand key files over, by running
+.BR ssh\-add (1)
+against the core's agent. The files stay where they are; delete them once
+the key works from the store.
+.TP
+.BR "ssh list" " [" \-\-public ]
+List the keys, or print their public halves as
+.I authorized_keys
+lines.
+.TP
+.BI "ssh rm " KEY
+Remove a key, named by label or id.
+.TP
+.B ssh socket
+Print the agent's socket, for
+.B SSH_AUTH_SOCK
+or
+.B IdentityAgent
+in
+.BR ssh_config (5).
+.PP
+A program that asks for a signature is asked about like one that asks for
+a secret, and the request says what the signature is for where that can
+be told: a login as a user, or a signature such as git's on a commit.
+Ed25519 keys only.
+.SS Handing a secret to a command
+.TP
+.BR run " " \-e " \fINAME\fR=\fIITEM\fR ... " \-\- " \fICOMMAND\fR [\fIARG\fR ...]"
+Start
+.I COMMAND
+with each
+.I NAME
+in its environment set to the secret of
+.IR ITEM ,
+which is an id or attributes as
+.IR key = value , key = value .
+The secret is in no argument and no file. The password is asked for
+every time, and the log names the command; the exit status is the
+command's. For a job that runs with nobody there this is the wrong tool:
+give that job's program a permission instead
+.RB ( "grant add" ).
 .SS Who may read what
 .TP
 .BR consent " ..."
@@ -110,4 +159,5 @@ line that could not be understood.
 .SH SEE ALSO
 .BR vaultd (1),
 .BR vault\-session (1),
+.BR git\-credential\-vaultd (1),
 .BR pam_vaultd (8)

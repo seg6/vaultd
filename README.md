@@ -29,8 +29,11 @@ and written out in the clear ([docs/backup.md](docs/backup.md)), and what
 another keyring holds can be brought over
 ([docs/switching.md](docs/switching.md)). The system can keep a user's
 store in the user's place (system mode, below); that is new and has run
-in tests and in a container, not yet on a desktop someone uses. There are
-no hardware keys yet. It has not had an external security audit and has
+in tests and in a container, not yet on a desktop someone uses. The core
+holds SSH keys and signs with them as an agent, without handing them out;
+git keeps HTTPS passwords in the store through a helper of its own; and
+programs that speak to KWallet directly can be answered too
+([docs/guide.md](docs/guide.md)). There are no hardware keys yet. It has not had an external security audit and has
 not been through a trial yet: keep a backup of what you put in.
 
 One limit is worth knowing before anything else: consent is given by typing
@@ -325,6 +328,7 @@ versions refuse each other with the first message instead of guessing.
 | `crates/vaultd-proto` | wire types, framing and a blocking client |
 | `crates/vaultd` | the core daemon |
 | `crates/vaultctl` | command line client |
+| `crates/git-credential-vaultd` | git's credential helper |
 | `crates/vault-prompt` | the prompt that asks for consent |
 | `crates/vault-session` | the Secret Service front end and the portal backend |
 | `crates/pam-vaultd` | the PAM module that opens the store at login |
@@ -333,7 +337,7 @@ versions refuse each other with the first message instead of guessing.
 | `dist/systemd` | user units for the core's socket and the front end, and the system's units for a core that keeps a user's store |
 | `dist/vaultd-system` | the command that turns system mode on and off for a user |
 | `dist/cargo.sh` | cargo for a build that gets installed, without the build machine's paths in it |
-| `dist/dbus` | bus activation for the front end |
+| `dist/dbus` | bus activation for the front end, and for KWallet's names |
 | `dist/portal` | the portal backend's description and the setting that selects it |
 | `dist/pam` | the lines for PAM service files |
 | `man` | manual pages |

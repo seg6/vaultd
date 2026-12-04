@@ -55,6 +55,18 @@ With
 the group that user's programs run as. The default is the one the user
 database has for them.
 .TP
+.BI \-\-ssh\-agent\-socket " PATH"
+Serve SSH keys as an agent here. The default is
+.I ssh\-agent.sock
+beside the core's socket, and
+.IR /run/vaultd/UID.ssh\-agent.sock
+with
+.BR \-\-owner .
+A second socket passed by the service manager is used instead.
+.TP
+.B \-\-no\-ssh\-agent
+Do not serve SSH keys.
+.TP
 .BI \-\-prompter " PROGRAM"
 Ask for consent with this program. The default is the
 .B vault\-prompt
