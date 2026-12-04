@@ -10,6 +10,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::secmem::{KEY_LEN, Key};
@@ -94,10 +95,7 @@ pub fn mac(key: &Key, parts: &[&[u8]]) -> [u8; 32] {
 
 /// Compares two MACs without leaking where they differ.
 pub fn mac_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.ct_eq(b).into()
 }
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
