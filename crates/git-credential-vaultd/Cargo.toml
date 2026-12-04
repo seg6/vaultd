@@ -1,0 +1,16 @@
+[package]
+name = "git-credential-vaultd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "git credential helper for the vaultd secret store"
+
+[dependencies]
+vaultd-proto = { path = "../vaultd-proto" }
+zeroize.workspace = true
+
+[dev-dependencies]
+vaultd = { path = "../vaultd" }

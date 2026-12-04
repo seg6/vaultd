@@ -1566,6 +1566,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "git-credential-vaultd"
+version = "0.1.0"
+dependencies = [
+ "vaultd",
+ "vaultd-proto",
+ "zeroize",
+]
+
+[[package]]
 name = "gl_generator"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
