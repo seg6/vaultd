@@ -177,7 +177,7 @@ off() {
     systemctl stop "$unit.service"
     # The unit removes its socket; one a core left that was started by
     # hand would still say the system keeps the store.
-    rm -f -- "$run/$uid.sock" "$run/$uid.ssh-agent.sock"
+    rm -f -- "$run/$uid.sock" "$run/$uid.ssh-agent.sock" "$run/$uid.admin.sock"
     if holds_store as_core "$kept"; then
         as_owner mkdir -p -m 0700 -- "$own"
         copy_store as_core as_owner "$kept" "$own"

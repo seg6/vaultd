@@ -263,6 +263,7 @@ impl State {
             ));
         }
         self.require_unlocked()?;
+        self.require_root(cx)?;
         cx.require_fresh()
     }
 

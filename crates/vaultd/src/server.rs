@@ -91,6 +91,17 @@ pub fn listen(path: impl AsRef<Path>) -> io::Result<UnixListener> {
 
 /// Accepts connections until the listener fails.
 pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
+    serve_for(listener, core, false)
+}
+
+/// Like [`serve`], on the socket that answers root and nobody else. A
+/// core that keeps the store for another user has one, for what takes
+/// more than the store's password there.
+pub fn serve_root(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
+    serve_for(listener, core, true)
+}
+
+fn serve_for(listener: UnixListener, core: Arc<Core>, admin: bool) -> io::Result<()> {
     // For a listener that was made elsewhere, such as one the service
     // manager passed in.
     frame::tell_senders(listener.as_fd())?;
@@ -120,7 +131,7 @@ pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
             .name("connection".into())
             .spawn(move || {
                 let _slot = slot;
-                match connection(&stream, &core) {
+                match connection(&stream, &core, admin) {
                     Ok(()) => {}
                     // A client that goes away mid-request is not news.
                     Err(err)
@@ -150,22 +161,29 @@ pub(crate) fn admit(subject: &Subject, owner: u32) -> Result<()> {
     }
     if subject.uid != owner {
         return Err(Error::Denied(
-            "the caller does not run as the store's owner".into(),
+            "the caller does not run as the user this socket answers".into(),
         ));
     }
     Ok(())
 }
 
-fn connection(stream: &UnixStream, core: &Core) -> io::Result<()> {
+fn connection(stream: &UnixStream, core: &Core, admin: bool) -> io::Result<()> {
     let sock = stream.as_fd();
-    if subject::peer_uid(sock)? != core.inspector().owner() {
+    // Who may speak here is settled by who they are and not by the mode
+    // of the socket's file.
+    let expected = if admin { 0 } else { core.inspector().owner() };
+    if subject::peer_uid(sock)? != expected {
         return Ok(());
     }
     // A connection made before its listener was told to takes after the
     // listener as it was then. What was written before it was accepted
     // has its sender noted all the same.
     frame::tell_senders(sock)?;
-    let mut session = Session::new(Sink::new()?);
+    let mut session = if admin {
+        Session::admin(Sink::new()?)
+    } else {
+        Session::new(Sink::new()?)
+    };
     let result = converse(sock, core, &mut session);
     core.disconnect(&session);
     result
@@ -313,7 +331,11 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             );
         }
 
-        let owner = core.inspector().owner();
+        let owner = if session.is_admin() {
+            0
+        } else {
+            core.inspector().owner()
+        };
         let result = admit(&peer_subject, owner)
             .and_then(|()| admit(caller.subject, owner))
             .and_then(|()| core.dispatch(session, &caller, call));

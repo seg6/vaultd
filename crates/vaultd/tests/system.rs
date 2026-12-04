@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use vaultd_proto::{
     AddGrant, AnswerConsent, Authenticate, ById, Call, Client, ClientError, CollectionRef,
     ConsentState, ConsentWhat, CreateItem, Credential, ErrorCode, Export, Id, Import, Init,
-    Lifetime, Mode, ObjectMatch, Ops, Reply, RequestAccess, Secret, StartConsent, SubjectMatch,
-    SubjectSummary, Unlock,
+    Lifetime, Mode, ObjectMatch, Ops, Policy, Reply, RequestAccess, Secret, SetPolicy,
+    StartConsent, SubjectMatch, SubjectSummary, Unlock,
 };
 
 /// Three users nobody has: the core's, the store's owner, and another.
@@ -168,6 +168,7 @@ fn stage() {
         "owner:works" => owner_works(&dir),
         "owner:whoami" => owner_whoami(&dir),
         "owner:hello" => owner_hello(&dir),
+        "owner:admin" => owner_admin(&dir),
         "stranger" => refused_at_the_door(&dir),
         other => panic!("no stage {other}"),
     }
@@ -449,6 +450,12 @@ fn root_works(dir: &Path) {
         &as_user(OWNER, "owner:works", dir, &core),
         &core,
     );
+    root_admin(dir, &core);
+    passed(
+        "the owner at root's socket",
+        &as_user(OWNER, "owner:admin", dir, &core),
+        &core,
+    );
     passed("whoami", &as_user(OWNER, "owner:whoami", dir, &core), &core);
     let system = fs::read_to_string(private.join("whoami")).unwrap();
     drop(core);
@@ -706,28 +713,37 @@ fn owner_works(dir: &Path) {
         .unwrap();
     assert_eq!(read(&mut client, item).unwrap(), SECRET);
 
-    // Permission for a program named by its file, in a directory the
-    // core's user cannot enter: it is found and read as the owner would.
+    // What leaves lasting access behind is root's to do here. The
+    // password, which is all a look-alike of the prompt would get, does
+    // not make a permission that stands, change the policy or take a
+    // copy of the store.
     let program = dir.join("private/program");
     fs::copy("/bin/true", &program).unwrap();
-    let exe = program.display().to_string();
+    let denied = |result: Result<Reply, ClientError>| match result {
+        Err(ClientError::Server(body)) => {
+            assert_eq!(body.code, ErrorCode::Denied, "{body:?}");
+            assert!(body.msg.contains("root"), "{}", body.msg);
+        }
+        other => panic!("not refused: {other:?}"),
+    };
+    denied(client.call(Call::AddGrant(AddGrant {
+        exe: program.display().to_string(),
+        object: ObjectMatch::Item(item),
+        ops: Ops::READ,
+    })));
+    denied(client.call(Call::SetPolicy(SetPolicy {
+        policy: Policy { rules: Vec::new() },
+    })));
+    let backup = File::create(dir.join("private/refused")).unwrap();
+    denied(client.call_with_fd(
+        Call::Export(Export { passphrase: None }),
+        Some(backup.as_fd()),
+    ));
     let grants = |client: &mut Client| match client.call(Call::ListGrants).unwrap() {
         Reply::Grants(grants) => grants,
         other => panic!("unexpected reply: {other:?}"),
     };
-    client
-        .call(Call::AddGrant(AddGrant {
-            exe: exe.clone(),
-            object: ObjectMatch::Item(item),
-            ops: Ops::READ,
-        }))
-        .unwrap();
-    let named = |subject: &SubjectMatch| matches!(subject, SubjectMatch::Digest { exe: named, .. } if *named == exe);
-    assert!(
-        grants(&mut client)
-            .iter()
-            .any(|grant| named(&grant.subject))
-    );
+    fs::write(dir.join("private/item"), item.to_string()).unwrap();
 
     // Asked for, and answered from a terminal with the password. The
     // program is looked at again when the answer comes.
@@ -769,14 +785,56 @@ fn owner_works(dir: &Path) {
         .expect("an answer");
     assert_eq!(done.state, ConsentState::Granted);
     assert_eq!(read(&mut asker, item).unwrap(), SECRET);
+}
 
-    // A backup, written by the core into a file that is the owner's, and
-    // read back from it.
+/// What root does for the owner, on the socket that answers root.
+fn root_admin(dir: &Path, core: &Core) {
+    let admin = vaultd_proto::admin_socket_beside(&core.socket);
+    let (mut client, hello) = Client::connect(&admin, "root").unwrap();
+    assert_eq!(hello.mode, Mode::System);
+    let item: Id = fs::read_to_string(dir.join("private/item"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Root is not let off the password.
+    let add = || {
+        Call::AddGrant(AddGrant {
+            exe: dir.join("private/program").display().to_string(),
+            object: ObjectMatch::Item(item),
+            ops: Ops::READ,
+        })
+    };
+    match client.call(add()) {
+        Err(ClientError::Server(body)) => assert_eq!(body.code, ErrorCode::NeedsConsent),
+        other => panic!("without the password: {other:?}"),
+    }
     client
         .call(Call::Authenticate(Authenticate {
             password: Secret::from(PASSWORD),
         }))
         .unwrap();
+
+    // Permission for a program named by its file, in a directory the
+    // core's user cannot enter: it is found and read as the owner would.
+    client.call(add()).unwrap();
+    let exe = dir.join("private/program").display().to_string();
+    let grants = match client.call(Call::ListGrants).unwrap() {
+        Reply::Grants(grants) => grants,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    assert!(grants.iter().any(|grant| matches!(
+        &grant.subject,
+        SubjectMatch::Digest { exe: named, .. } if *named == exe
+    )));
+    match client.call(Call::GetPolicy).unwrap() {
+        Reply::Policy(policy) => {
+            client.call(Call::SetPolicy(SetPolicy { policy })).unwrap();
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+
+    // A backup, written by the core into a file it was handed, and read
+    // back from it.
     let path = dir.join("private/backup");
     let backup = File::options()
         .read(true)
@@ -791,11 +849,8 @@ fn owner_works(dir: &Path) {
         Reply::Exported(exported) => assert_eq!(exported.items, 1),
         other => panic!("unexpected reply: {other:?}"),
     }
-    let meta = fs::metadata(&path).unwrap();
-    assert!(meta.len() > 0);
-    assert_eq!(meta.uid(), OWNER);
+    assert!(fs::metadata(&path).unwrap().len() > 0);
     client.call(Call::DeleteItem(ById { id: item })).unwrap();
-    assert!(read(&mut client, item).is_err());
     let import = Call::Import(Import {
         passphrase: Some(Secret::from("elsewhere")),
         grants: false,
@@ -803,6 +858,16 @@ fn owner_works(dir: &Path) {
     let backup = File::open(&path).unwrap();
     client.call_with_fd(import, Some(backup.as_fd())).unwrap();
     client.call(Call::GetItem(ById { id: item })).unwrap();
+}
+
+/// The socket that answers root does not answer the owner.
+fn owner_admin(_dir: &Path) {
+    let admin = vaultd_proto::admin_socket_beside(&socket());
+    match Client::connect(&admin, "owner") {
+        Err(ClientError::Server(body)) => panic!("answered: {body:?}"),
+        Err(_) => {}
+        Ok((_, hello)) => panic!("let in: {hello:?}"),
+    }
 }
 
 /// Writes down what the core takes this program for, less what differs

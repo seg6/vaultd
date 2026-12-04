@@ -162,6 +162,23 @@ systemctl stop "vaultd@$uid.socket" "vaultd@$uid.service"
 has "clients look nowhere else while the core is stopped" "$socket" as "$owner" vaultctl status
 systemctl start "vaultd@$uid.socket"
 
+say "what takes root as well as the password"
+as_root() {
+    echo pw | vaultctl --owner "$owner" --password-fd 0 "$@"
+}
+refused "$owner does not get a copy of the store with the password" \
+    with_password export --plain "$home/copy.json"
+printf 'pw\n' | as "$owner" sh -c "vaultctl --password-fd 0 policy show > '$home/policy.toml'"
+refused "or change the policy" with_password policy set "$home/policy.toml"
+refused "or get a word out of the socket for root" \
+    as "$owner" vaultctl --socket "/run/vaultd/$uid.admin.sock" status
+copy=$(mktemp -d)/copy.json
+check "root takes the copy" as_root export --plain "$copy"
+has "and it holds what the store does" "s3cret" cat "$copy"
+rm -rf "$(dirname "$copy")"
+check "root sets the policy" as_root policy set "$home/policy.toml"
+refused "root is not let off the password" sh -c "echo wrong | vaultctl --owner '$owner' --password-fd 0 policy set '$home/policy.toml'"
+
 say "the core signs with a key it made"
 made=$(with_password ssh generate --label system-mode) || made=
 has "a key is made in the store" "ssh-ed25519 " printf '%s\n' "$made"

@@ -33,6 +33,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
+    /// As root: act on the store the system keeps for USER (name or number)
+    #[arg(long, global = true, value_name = "USER")]
+    owner: Option<String>,
+
     /// Read the store password from this descriptor instead of the terminal
     #[arg(long, global = true, value_name = "FD")]
     password_fd: Option<i32>,
@@ -538,7 +542,17 @@ fn print_items(found: &[ItemRef]) {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let socket = cli.socket.unwrap_or_else(vaultd_proto::default_socket_path);
+    let socket = match &cli.owner {
+        // Where a core that keeps a store for someone else answers root.
+        Some(owner) => {
+            let uid = uid_of(owner).ok_or_else(|| Failure::new(format!("no user {owner}")))?;
+            let core = cli
+                .socket
+                .unwrap_or_else(|| vaultd_proto::system_socket_path(uid));
+            vaultd_proto::admin_socket_beside(&core)
+        }
+        None => cli.socket.unwrap_or_else(vaultd_proto::default_socket_path),
+    };
     // The commands that have to work when the core does not.
     match &cli.command {
         Command::Doctor { bus } => return doctor::run(&socket, bus.as_deref()),
@@ -1079,4 +1093,28 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The number of a user given by name or by number.
+fn uid_of(user: &str) -> Option<u32> {
+    if let Ok(uid) = user.parse() {
+        return Some(uid);
+    }
+    let name = std::ffi::CString::new(user).ok()?;
+    // SAFETY: passwd is plain data, filled in by getpwnam_r.
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found = std::ptr::null_mut();
+    let mut buf = vec![0u8; 16 * 1024];
+    // SAFETY: every pointer is to something that outlives the call, and
+    // the buffer's length is the one given.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut passwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    (rc == 0 && !found.is_null()).then_some(passwd.pw_uid)
 }

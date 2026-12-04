@@ -260,13 +260,20 @@ fn installed(name: &str) -> Option<PathBuf> {
         .filter(|program| program.is_file())
 }
 
-/// The sockets systemd passed in, if this process was socket-activated:
-/// the core's own, and the agent's if the unit has one. Which is which is
-/// read off their names and not off their order.
-fn inherited_listeners() -> Option<(UnixListener, Option<UnixListener>)> {
+/// The sockets systemd passed in, if this process was socket-activated.
+struct Inherited {
+    core: UnixListener,
+    agent: Option<UnixListener>,
+    admin: Option<UnixListener>,
+}
+
+/// The core's own socket, and the agent's and the one for root if the
+/// unit has them. Which is which is read off their names and not off
+/// their order.
+fn inherited_listeners() -> Option<Inherited> {
     let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
     let count: i32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
-    if pid != std::process::id() || !(1..=2).contains(&count) {
+    if pid != std::process::id() || !(1..=3).contains(&count) {
         return None;
     }
     // The environment says descriptors from 3 on were passed in. They are
@@ -282,32 +289,38 @@ fn inherited_listeners() -> Option<(UnixListener, Option<UnixListener>)> {
     if !(3..3 + count).all(is_socket) {
         return None;
     }
-    let mut passed = (3..3 + count).map(|fd| {
+    let named = |listener: &UnixListener, name: &str| {
+        listener.local_addr().is_ok_and(|addr| {
+            addr.as_pathname()
+                .is_some_and(|path| path.to_string_lossy().ends_with(name))
+        })
+    };
+    let (mut core, mut agent, mut admin) = (None, None, None);
+    for fd in 3..3 + count {
         // SAFETY: an open socket that, by the socket-activation protocol,
         // was passed for this process to own. This runs before anything
         // else is opened, so nothing else in the process has the number.
-        unsafe {
+        let listener = unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             UnixListener::from_raw_fd(fd)
+        };
+        let place = if named(&listener, vaultd_proto::AGENT_SOCKET_NAME) {
+            &mut agent
+        } else if named(&listener, vaultd_proto::ADMIN_SOCKET_NAME) {
+            &mut admin
+        } else {
+            &mut core
+        };
+        // Two of a kind is a unit this core does not understand.
+        if place.replace(listener).is_some() {
+            return None;
         }
-    });
-    let first = passed.next()?;
-    let Some(second) = passed.next() else {
-        return Some((first, None));
-    };
-    let agents = |listener: &UnixListener| {
-        listener.local_addr().is_ok_and(|addr| {
-            addr.as_pathname().is_some_and(|path| {
-                path.to_string_lossy()
-                    .ends_with(vaultd_proto::AGENT_SOCKET_NAME)
-            })
-        })
-    };
-    if agents(&first) {
-        Some((second, Some(first)))
-    } else {
-        Some((first, Some(second)))
     }
+    Some(Inherited {
+        core: core?,
+        agent,
+        admin,
+    })
 }
 
 /// `open` is for a socket whose users are not this process's user: who
@@ -420,10 +433,12 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     let agent_socket = options
         .agent_socket
         .unwrap_or_else(|| vaultd_proto::agent_socket_beside(&socket));
-    let (listener, agent, origin) = match inherited {
-        Some((listener, agent)) => (
-            listener,
-            agent.map(Ok),
+    let admin_socket = vaultd_proto::admin_socket_beside(&socket);
+    let (listener, agent, admin, origin) = match inherited {
+        Some(inherited) => (
+            inherited.core,
+            inherited.agent.map(Ok),
+            inherited.admin.map(Ok),
             "the socket passed by the service manager".to_owned(),
         ),
         None => (
@@ -432,8 +447,27 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             })
             .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?,
             None,
+            None,
             socket.display().to_string(),
         ),
+    };
+    // Only a core that keeps the store for another user answers root,
+    // and one whose unit passes no socket for that makes it itself.
+    let admin = match (options.owner, admin) {
+        (None, _) => None,
+        (Some(_), Some(passed)) => Some(passed),
+        (Some(_), None) => Some(bind(&admin_socket, true, |path| server::listen(path))),
+    };
+    let admin = match admin {
+        Some(Ok(listener)) => Some(listener),
+        Some(Err(err)) => {
+            eprintln!(
+                "vaultd: nothing that takes root can be done: cannot listen on {}: {err}",
+                admin_socket.display()
+            );
+            None
+        }
+        None => None,
     };
     // A unit from before there was an agent passes one socket; the core
     // then makes the other where it can. Without it everything else works.
@@ -495,6 +529,17 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
                 }
             })
             .map_err(|err| format!("cannot start the SSH agent: {err}"))?;
+    }
+    if let Some(admin) = admin {
+        let core = Arc::clone(&core);
+        std::thread::Builder::new()
+            .name("root".into())
+            .spawn(move || {
+                if let Err(err) = server::serve_root(admin, core) {
+                    eprintln!("vaultd: the socket for root stopped: {err}");
+                }
+            })
+            .map_err(|err| format!("cannot start the socket for root: {err}"))?;
     }
     server::serve(listener, core).map_err(|err| format!("accept failed: {err}"))
 }

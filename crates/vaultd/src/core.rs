@@ -60,6 +60,8 @@ pub struct Session {
     client: String,
     /// When the password was last presented here, and the lock epoch then.
     authenticated: Option<(Instant, u64)>,
+    /// The connection came in on the socket that answers root.
+    admin: bool,
     /// Where events for this connection go.
     pub(crate) sink: Sink,
 }
@@ -71,8 +73,21 @@ impl Session {
             channel: Channel::Direct,
             client: String::new(),
             authenticated: None,
+            admin: false,
             sink,
         }
+    }
+
+    /// A session for a connection on the socket that answers root.
+    pub fn admin(sink: Sink) -> Self {
+        Session {
+            admin: true,
+            ..Session::new(sink)
+        }
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.admin
     }
 
     /// A session for requests that reach the core by another way than
@@ -149,6 +164,8 @@ pub(crate) struct State {
     audit_keep: Option<Duration>,
     /// When old audit records were last looked for.
     pruned: Option<Instant>,
+    /// The core keeps the store for another user (system mode).
+    apart: bool,
 }
 
 /// One request as the handlers see it.
@@ -289,6 +306,7 @@ impl Core {
             subscribers: Vec::new(),
             audit_keep: config.audit_keep,
             pruned: None,
+            apart: inspector.apart(),
         };
         // Once now, and then about daily while requests come in.
         state.prune_audit();
@@ -955,6 +973,7 @@ impl State {
             }
             Call::SetPolicy(new) => {
                 self.require_unlocked()?;
+                self.require_root(&cx)?;
                 cx.require_fresh()?;
                 policy::validate(&new.policy)?;
                 let sealed = encode(&new.policy)?;
@@ -1010,7 +1029,25 @@ impl State {
             ));
         }
         self.require_unlocked()?;
+        self.require_root(cx)?;
         cx.require_fresh()
+    }
+
+    /// In system mode, what leaves lasting access behind takes root as
+    /// well as the password: a permission that stands, the policy, and a
+    /// copy of everything. The password alone is what a look-alike of
+    /// the prompt gets, and with this it gets what the store hands out
+    /// while it is watched and no more. In user mode there is nobody to
+    /// ask but the user, and the password is all there is.
+    pub(crate) fn require_root(&self, cx: &Cx<'_>) -> Result<()> {
+        if self.apart && !cx.session.admin {
+            return Err(Error::Denied(
+                "the system keeps this store, and this is done as root: \
+                 sudo vaultctl --owner USER ..."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn add_grant(
@@ -1080,10 +1117,7 @@ impl State {
         } else if decision.action == Action::AskAlways {
             // Only what a prompt just left counts, or the password given
             // on this very connection.
-            if let Some(grant) = self
-                .grants
-                .find_once(who.subject, item, collection, op)
-            {
+            if let Some(grant) = self.grants.find_once(who.subject, item, collection, op) {
                 verdict.outcome = Outcome::Allow;
                 verdict.grant = Some(grant.id);
             } else if who.fresh && decision.level == Level::Password {

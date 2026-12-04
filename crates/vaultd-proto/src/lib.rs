@@ -136,6 +136,24 @@ pub fn agent_socket_beside(core: &std::path::Path) -> std::path::PathBuf {
     core.with_file_name(format!("{stem}.{AGENT_SOCKET_NAME}"))
 }
 
+/// Name of the socket on which a core in system mode answers root.
+pub const ADMIN_SOCKET_NAME: &str = "admin.sock";
+
+/// Where the core that listens on `core` answers root: `admin.sock`
+/// beside `core.sock`, and otherwise the socket's name with
+/// `.admin.sock` in place of `.sock`.
+pub fn admin_socket_beside(core: &std::path::Path) -> std::path::PathBuf {
+    let name = core
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name == "core.sock" {
+        return core.with_file_name(ADMIN_SOCKET_NAME);
+    }
+    let stem = name.strip_suffix(".sock").unwrap_or(&name);
+    core.with_file_name(format!("{stem}.{ADMIN_SOCKET_NAME}"))
+}
+
 /// The agent socket of the core that [`default_socket_path`] names: what
 /// `SSH_AUTH_SOCK` is set to.
 pub fn default_agent_socket_path() -> std::path::PathBuf {
