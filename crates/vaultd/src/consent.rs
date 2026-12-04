@@ -162,6 +162,8 @@ pub(crate) struct Consents {
 /// What became of a password given for a request.
 pub(crate) enum Checked {
     Wrong,
+    /// Not tried: too many wrong ones came before it. Seconds to wait.
+    Throttled(u64),
     /// The request ended some other way in the meantime.
     Gone,
     Done(ConsentInfo),
@@ -963,6 +965,9 @@ impl Inner {
         let checked = self.settle(&answer.id, password, answer.lifetime, &how);
         self.wake.notify_all();
         match checked? {
+            Checked::Throttled(wait) => Err(Error::RateLimited(format!(
+                "too many failed attempts; try again in {wait} s"
+            ))),
             Checked::Wrong => Err(Error::Denied("wrong password".into())),
             Checked::Gone => Err(Error::NotFound("consent request")),
             Checked::Done(info) => Ok(Reply::Consent(info)),
@@ -978,8 +983,14 @@ impl Inner {
         lifetime: Option<Lifetime>,
         how: &str,
     ) -> Result<Checked> {
+        let _turn = self.turn_to_guess();
         let (material, pidfd) = {
-            let state = self.lock();
+            let mut state = self.lock();
+            // Asked here, with the turn: whoever asked before waiting for
+            // it did not see the tries that were made meanwhile.
+            if let Some(wait) = state.throttled() {
+                return Ok(Checked::Throttled(wait));
+            }
             let Some(pending) = state.consents.get(id) else {
                 return Ok(Checked::Gone);
             };
@@ -1301,6 +1312,9 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                 tell(PromptVerdict::Closed);
                 return End::Settled;
             }
+            Ok(Checked::Throttled(wait)) => tell(PromptVerdict::Throttled {
+                seconds: wait.min(u64::from(u32::MAX)) as u32,
+            }),
             Ok(Checked::Wrong) => {
                 wrong += 1;
                 if wrong >= MAX_WRONG {

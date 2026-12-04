@@ -441,6 +441,37 @@ fn repeated_wrong_passwords_are_throttled() {
     assert_eq!(read(&mut guesser, id).unwrap(), "hunter2");
 }
 
+/// The limit is on tries, however they arrive: many at the same moment
+/// are still tried one after the other, each counted before the next.
+#[test]
+fn wrong_passwords_sent_all_at_once_are_throttled_the_same() {
+    let (daemon, _client, _init) = Daemon::initialised("throttle-at-once");
+    let ready = Arc::new(std::sync::Barrier::new(24));
+    let guessers: Vec<_> = (0..24)
+        .map(|_| {
+            let mut guesser = daemon.connect();
+            let ready = Arc::clone(&ready);
+            thread::spawn(move || {
+                ready.wait();
+                code(authenticate(&mut guesser, "guess"))
+            })
+        })
+        .collect();
+    let outcomes: Vec<ErrorCode> = guessers
+        .into_iter()
+        .map(|guesser| guesser.join().unwrap())
+        .collect();
+    let tried = outcomes
+        .iter()
+        .filter(|code| **code == ErrorCode::Denied)
+        .count();
+    let turned_away = outcomes
+        .iter()
+        .filter(|code| **code == ErrorCode::RateLimited)
+        .count();
+    assert_eq!((tried, turned_away), (5, 19), "{outcomes:?}");
+}
+
 #[test]
 fn a_deny_rule_beats_a_grant_and_policy_survives_a_lock() {
     let (daemon, mut client, _init) = Daemon::initialised("policy");

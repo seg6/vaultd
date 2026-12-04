@@ -114,6 +114,10 @@ pub(crate) struct Inner {
     pub(crate) wake: Condvar,
     pub(crate) consent: Settings,
     relayers: Vec<PathBuf>,
+    /// Held while a password is tried. One at a time: each try takes the
+    /// memory the hashing was set to, and the limit on wrong ones has to
+    /// have seen every earlier try before it lets the next one start.
+    guessing: Mutex<()>,
 }
 
 pub(crate) struct State {
@@ -255,6 +259,7 @@ impl Core {
             wake: Condvar::new(),
             consent: config.consent,
             relayers: config.relayers,
+            guessing: Mutex::new(()),
         });
         consent::spawn(Arc::clone(&inner))?;
         Ok(Core { inner })
@@ -297,6 +302,12 @@ impl Inner {
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         // A panic aborts the process, so the lock is never left poisoned.
         self.state.lock().expect("core state lock")
+    }
+
+    /// The turn to try a password. Taken before the state is looked at
+    /// and kept until the outcome is counted.
+    pub(crate) fn turn_to_guess(&self) -> MutexGuard<'_, ()> {
+        self.guessing.lock().expect("password turn lock")
     }
 
     /// Measured outside the state lock: it runs the KDF a few times.
@@ -414,6 +425,7 @@ impl Inner {
         unlock: bool,
     ) -> Result<Reply> {
         let event = if unlock { "Unlock" } else { "Authenticate" };
+        let _turn = self.turn_to_guess();
         let material = {
             let mut state = self.lock();
             if !unlock {
