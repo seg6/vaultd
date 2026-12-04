@@ -299,7 +299,10 @@ fn capability(report: &mut Report) {
                  after it starts, a program of yours can attach to it",
                 vaultd.display()
             ),
-            &format!("setcap cap_ipc_lock+ep {} (as root)", vaultd.display()),
+            &format!(
+                "setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' {} (as root)",
+                vaultd.display()
+            ),
         );
     }
 }

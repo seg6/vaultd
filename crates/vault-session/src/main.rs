@@ -13,8 +13,9 @@ passes every request on to vaultd. Locks the store before the machine
 sleeps, when you log out and when this service is stopped.
 
 Options:
-      --socket PATH          the core's socket [default: /run/vaultd/<uid>.sock if
-                             there is one, else $XDG_RUNTIME_DIR/vaultd/core.sock]
+      --socket PATH          the core's socket [default: /run/vaultd/<uid>.sock where
+                             the system keeps your store, else
+                             $XDG_RUNTIME_DIR/vaultd/core.sock]
       --prompt PROGRAM       the prompt to start for a core that cannot start
                              one itself [default: the vault-prompt installed
                              beside this program]

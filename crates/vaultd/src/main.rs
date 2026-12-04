@@ -305,7 +305,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     if options.require_secure_exec && !secure_exec {
         return Err(
             "not started in secure-execution mode; the binary needs a file capability \
-             (setcap cap_ipc_lock+ep)"
+             (setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei')"
                 .into(),
         );
     }
