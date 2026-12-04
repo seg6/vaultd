@@ -250,7 +250,11 @@ login without a password (`agetty --autologin`) goes through and the
 store is not touched. With the lines in `/etc/pam.d/ly` and the `auth`
 line in `/etc/pam.d/swaylock`, as the guide says: logging in through ly
 into sway opens the store the same way, and typing the password into
-swaylock opens it again after it was locked.
+swaylock opens it again after it was locked. On this system both files
+include `login`, so the lines in `/etc/pam.d/login` alone did the same for
+ly and for swaylock. With the lines in `login` and in `ly` at once the
+module runs twice for one login: the login went through and the log has
+one unlock.
 
 **Sleep.** `systemctl suspend` made logind announce the sleep, the front
 end locked the store, and only then did systemd go on to suspend (11 ms
