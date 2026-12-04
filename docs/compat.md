@@ -139,10 +139,18 @@ one the portal holds (test
 `a_sandboxed_programs_key_is_kept_for_the_portal`).
 
 The client inside the sandbox was the `secret` example from this repository,
-making the call libsecret makes. libsecret itself could not be used for this:
-the build in `org.freedesktop.Platform` 25.08 has no file backend, so on that
-runtime libsecret never uses the portal and an app needs the permission
-above. Apps on the GNOME runtime have not been tried.
+making the call libsecret makes. libsecret itself could not be used for
+this. The builds in `org.freedesktop.Platform` 25.08 and in
+`org.gnome.Platform` 49 (libsecret 0.21.8) do not go to the portal: a
+program on either runtime that may not talk to `org.freedesktop.secrets`
+gets `org.freedesktop.DBus.Error.ServiceUnknown` from
+`secret_password_store_sync` and `secret_password_lookup_sync`, no request
+reaches the portal, and `SECRET_BACKEND=file` is answered with `Backend
+extension "file" ... not found`. On these runtimes an app that uses
+libsecret needs the permission of the section above, whichever keyring is
+installed. A program on the GNOME runtime that asks the portal itself got
+its 64 bytes, the same on a second run (see "An install from the package"
+below).
 
 ## Moving over from another keyring
 
@@ -195,9 +203,98 @@ same order according to its source; it was not run for this.
 
 ## Other distributions, kernels and desktops
 
-What could be run without another machine. The machines themselves, one
-per distribution and desktop, have not been run; they are listed under
+What could be run without another distribution's files. One virtual
+machine was run, a copy of the system this is built on; the machines for
+the other distributions and desktops have not been, and are listed under
 "Not run".
+
+### An install from the package (Arch family, in a virtual machine)
+
+Everything that needs root was run in a virtual machine made from the
+development machine itself: its kernel and its filesystem, shared
+read-only, with a disk image laid over it for whatever is written, no
+network, and the real home directories covered. That makes it CachyOS as
+installed here (pacman 7.1.0, systemd 262.2, pam 1.7.3, ly 1.4.1, swayfx
+0.6.1, swaylock 1.8.6, xdg-desktop-portal 1.22.1, Flatpak 1.18.6, QEMU
+11.1.4), with a user made for the test. It was run on Linux 7.3.7 and
+again on 6.18.66. Keys were pressed through the machine's keyboard and the
+screen was read from screenshots.
+
+**The package.** `pacman -U` puts in the files, sets `cap_ipc_lock` on
+`/usr/bin/vaultd` and enables nothing, and `pacman -Qkk` finds none of
+the 55 entries altered. `pacman -R` takes the files away and leaves
+`~/.local/share/vaultd` as it was; after installing again the store opens
+with everything in it. PAM lines that name the module while it is not
+installed change nothing about a login.
+
+**The README, followed as written.** `vaultctl doctor` named four problems
+on the fresh install. After the three commands of "Installing" it named
+none, and after the lines for PAM and the portal were added it had only
+"ok" to say.
+
+**Closed to other programs.** With the core started by its socket unit,
+from another process of the same user: `gdb -p` is refused
+(`ptrace: Operation not permitted`), `/proc/<pid>/mem`, `maps`, `environ`
+and `fd` cannot be opened, and `process_vm_readv` fails with `EPERM`. The
+same with `kernel.yama.ptrace_scope` set to 0, where a `sleep` of the same
+user could be opened and attached to. With the capability taken off the
+file the core does not start (`not started in secure-execution mode`), and
+`doctor` reports both that and the missing capability.
+
+**Logging in.** With the three lines in `/etc/pam.d/login`: a login on the
+console opens the store about a second after the session is opened, with
+nothing asked, and logging out locks it two seconds after the session
+closes. With a login password that is not the store's, the login goes
+through, the store stays locked and the failed attempt is in the log. A
+login without a password (`agetty --autologin`) goes through and the
+store is not touched. With the lines in `/etc/pam.d/ly` and the `auth`
+line in `/etc/pam.d/swaylock`, as the guide says: logging in through ly
+into sway opens the store the same way, and typing the password into
+swaylock opens it again after it was locked.
+
+**Sleep.** `systemctl suspend` made logind announce the sleep, the front
+end locked the store, and only then did systemd go on to suspend (11 ms
+between the two lines in the log). The virtual machine's kernel then
+refused to sleep, so a real sleep and wake-up has still not been seen.
+
+**`passwd` and the recovery code.** With the `password` line in
+`/etc/pam.d/passwd`, `passwd` run by the user changed the store's password
+with the login's: the old one is refused and the new one opens it. A
+password set by root leaves the store's as it was. `vaultctl unlock
+--recovery` opened the store with the code `init` had printed, and
+`vaultctl passwd --recovery` set a new password that then opened it.
+
+**The prompt in a real session.** In the sway session that ly started, on
+the machine's own display: the prompt comes up floating in the middle with
+the keyboard in its password field, takes the password as typed and the
+waiting program gets its secret. Escape dismisses it and the program is
+told at once. The choice of how long is reached with Shift+Tab and set
+with the space bar. With `WAYLAND_DISPLAY` taken out of the service
+manager's environment the prompt came up through Xwayland instead, was
+placed and focused the same and took the password.
+
+**A standing permission and a package update.** A program made for the
+test, installed from a package of its own, read an item that `secret-tool`
+had stored: one prompt, naming it by its package. Allowed with "Always",
+it was not asked again in the same session, after the core and the front
+end were restarted, or after `pacman -U` replaced it with a second version
+whose file differs.
+
+**The portal.** A program in a Flatpak sandbox on `org.gnome.Platform` 49
+that calls `org.freedesktop.portal.Secret.RetrieveSecret` got 64 bytes
+through the installed xdg-desktop-portal and vault-session, the same on a
+second run.
+
+**A canary.** A secret stored and read in that session, a wrong password
+and the right one: the journal of the machine has six lines from the core
+about them and neither the secret nor either password anywhere, and the
+files of the store hold neither in the clear. `SIGABRT` to the core left
+no core file where a `sleep` of the same user left one.
+
+What this found: `doctor` had been trying the service manager's process
+and not the core's, because the socket names whoever made it; it now goes
+by who answers. What it did not cover: any other distribution or login
+manager, SELinux and AppArmor, and a sleep that happens.
 
 ### Debian 13 (its userland, on this machine's kernel)
 
@@ -239,8 +336,10 @@ through names that only look like them.
 
 The prompt was shown on a bare X server (Xvfb 21.1.26, no window manager, no
 Wayland): it comes up in the middle of the screen at its own size and looks
-as it does on Wayland. Typing into it and how window managers place and
-focus it were not tried.
+as it does on Wayland. Through Xwayland under sway it is placed and
+focused like the Wayland one and takes the password as typed (see "An
+install from the package" above). A session whose window manager is an
+X11 one has not been tried.
 
 ## Not run
 
@@ -250,10 +349,11 @@ focus it were not tried.
 | nm-applet 1.36.0 | It would register as the secret agent of the NetworkManager that is running this machine. |
 | VS Code, Element, a mail client | Not installed here. |
 | A Snap app | snapd is not installed here. |
-| Debian 13, Fedora, Ubuntu and openSUSE as installed systems; GNOME, KDE Plasma, a second wlroots compositor, an X11 desktop | They need virtual machines, whose images have to be downloaded, and root inside them. |
+| Debian 13, Fedora, Ubuntu and openSUSE as installed systems; GNOME, KDE Plasma, a second wlroots compositor, an X11 desktop; GDM, SDDM and greetd | They need virtual machines, whose images and packages have to be downloaded, and root inside them. The one machine that was run is a copy of this system. |
 | SELinux and AppArmor | Neither is active on this machine. |
 | Import from GNOME Keyring, oo7, KWallet, KeePassXC | None of them is installed here. The importer was run against a second vaultd and against a stand-in keyring in the tests. |
-| Apps on `org.gnome.Platform` using libsecret's portal backend | The runtime is not installed here. |
+| A real suspend and wake-up | The virtual machine's kernel refuses to sleep, and this machine has no vaultd installed. |
+| Orca | Not installed here. |
 
 ## Known rough edges
 
