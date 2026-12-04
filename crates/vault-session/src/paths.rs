@@ -4,10 +4,15 @@
 //! same collection also answers at `aliases/<alias>` and, for clients that
 //! hard-code it, the default collection answers at `collection/login`.
 //! Paths the service hands out are always the ones made from ids.
+//!
+//! Next to the Secret Service sits the object the desktop portal calls for
+//! sandboxed programs, and below it the requests the portal names.
 
 use vaultd_proto::{CollectionRef, Id};
 
 pub const ROOT: &str = "/org/freedesktop/secrets";
+/// Where a portal backend answers.
+pub const PORTAL: &str = "/org/freedesktop/portal/desktop";
 /// The path that stands for "none" in replies.
 pub const NONE: &str = "/";
 
@@ -21,12 +26,18 @@ pub enum Target {
     Item(Named, Id),
     Session(String),
     Prompt(String),
+    /// The portal backend.
+    Portal,
+    /// A request the portal named, by its whole path.
+    PortalRequest(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Folder {
     /// Everything above the service: `/`, `/org`, `/org/freedesktop`.
     Above,
+    /// `/org/freedesktop/portal`.
+    Portal,
     Collections,
     Aliases,
     Sessions,
@@ -69,6 +80,18 @@ fn id(s: &str) -> Option<Id> {
 pub fn parse(path: &str) -> Option<Target> {
     if matches!(path, "/" | "/org" | "/org/freedesktop") {
         return Some(Target::Folder(Folder::Above));
+    }
+    if path == "/org/freedesktop/portal" {
+        return Some(Target::Folder(Folder::Portal));
+    }
+    if let Some(rest) = path.strip_prefix(PORTAL) {
+        return match rest.strip_prefix('/') {
+            None if rest.is_empty() => Some(Target::Portal),
+            Some(below) if below.len() <= 255 && below.split('/').all(element) => {
+                Some(Target::PortalRequest(path.to_owned()))
+            }
+            _ => None,
+        };
     }
     let rest = path.strip_prefix(ROOT)?;
     if rest.is_empty() {
@@ -143,6 +166,28 @@ mod tests {
         assert_eq!(parse(&item(&a, &b)), Some(Target::Item(Named::Id(a), b)));
         assert_eq!(parse(&session("s7")), Some(Target::Session("s7".into())));
         assert_eq!(parse(&prompt("p12")), Some(Target::Prompt("p12".into())));
+    }
+
+    #[test]
+    fn the_portal_and_its_requests_have_their_own_place() {
+        assert_eq!(parse(PORTAL), Some(Target::Portal));
+        let request = "/org/freedesktop/portal/desktop/request/1_42/t7";
+        assert_eq!(
+            parse(request),
+            Some(Target::PortalRequest(request.to_owned()))
+        );
+        assert_eq!(
+            parse("/org/freedesktop/portal"),
+            Some(Target::Folder(Folder::Portal))
+        );
+        for path in [
+            "/org/freedesktop/portal/desktopx",
+            "/org/freedesktop/portal/desktop/",
+            "/org/freedesktop/portal/desktop/a-b",
+            "/org/freedesktop/portal/other",
+        ] {
+            assert_eq!(parse(path), None, "{path:?}");
+        }
     }
 
     #[test]

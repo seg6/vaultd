@@ -85,6 +85,9 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
         .map_err(|err| err.to_string())?;
 
     bus::own_name(&bus, options.replace)?;
+    if let Err(err) = bus::own_portal_name(&bus, options.replace) {
+        eprintln!("vault-session: {err}; sandboxed programs will not get their keys from here");
+    }
     ready();
     let service = Service::new(bus, link, display());
     Ok(service.run(rx, || backlog.handled()))

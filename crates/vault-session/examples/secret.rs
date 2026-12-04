@@ -3,16 +3,23 @@
 //!
 //!     secret store LABEL KEY=VALUE...     (the secret is read from stdin)
 //!     secret lookup KEY=VALUE...
+//!     secret portal APP                   (prints the key in hex)
+//!     secret own-key                      (the same, from inside a sandbox)
+//!
 //! It talks to whatever owns `org.freedesktop.secrets` on the session bus,
-//! over an encrypted session, the way libsecret does.
+//! over an encrypted session, the way libsecret does. `portal` asks
+//! vault-session for a sandboxed program's key the way the desktop portal
+//! does, and `own-key` asks the desktop portal itself, the way libsecret
+//! does inside Flatpak.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::process::ExitCode;
 
 use vault_session::dh;
 use zbus::blocking::{Connection, MessageIterator};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{Fd, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, message};
 
 const NAME: &str = "org.freedesktop.secrets";
@@ -151,6 +158,77 @@ fn lookup(attrs: &[String]) -> Result<ExitCode, Failure> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn portal(app: &str) -> Result<ExitCode, Failure> {
+    let bus = Connection::session()?;
+    let (mut reader, writer) = std::io::pipe()?;
+    let handle = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/example/r1")?;
+    let reply = bus.call_method(
+        Some("org.freedesktop.impl.portal.desktop.vaultd"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.impl.portal.Secret"),
+        "RetrieveSecret",
+        &(
+            handle,
+            app,
+            Fd::from(writer.as_fd()),
+            HashMap::<&str, Value<'_>>::new(),
+        ),
+    )?;
+    drop(writer);
+    let (response, _): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize()?;
+    if response != 0 {
+        eprintln!("secret: the portal request ended with {response}");
+        return Ok(ExitCode::from(2));
+    }
+    let mut key = Vec::new();
+    reader.read_to_end(&mut key)?;
+    println!("{}", hex(&key));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn hex(key: &[u8]) -> String {
+    key.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn own_key() -> Result<ExitCode, Failure> {
+    let bus = Connection::session()?;
+    let (mut reader, writer) = std::io::pipe()?;
+    let token = format!("t{}", std::process::id());
+    let unique = bus
+        .unique_name()
+        .ok_or("the bus gave this client no name")?;
+    let sender = unique.trim_start_matches(':').replace('.', "_");
+    let handle = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+    let rule = MatchRule::builder()
+        .msg_type(message::Type::Signal)
+        .interface("org.freedesktop.portal.Request")?
+        .member("Response")?
+        .path(handle.as_str())?
+        .build();
+    let mut signals = MessageIterator::for_match_rule(rule, &bus, None)?;
+    bus.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.portal.Secret"),
+        "RetrieveSecret",
+        &(
+            Fd::from(writer.as_fd()),
+            HashMap::from([("handle_token", Value::from(token.as_str()))]),
+        ),
+    )?;
+    drop(writer);
+    let response = signals.next().ok_or("the bus went away")??;
+    let (response, _): (u32, HashMap<String, OwnedValue>) = response.body().deserialize()?;
+    if response != 0 {
+        eprintln!("secret: the portal request ended with {response}");
+        return Ok(ExitCode::from(2));
+    }
+    let mut key = Vec::new();
+    reader.read_to_end(&mut key)?;
+    println!("{}", hex(&key));
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
@@ -158,8 +236,13 @@ fn main() -> ExitCode {
             store(&rest[0], &rest[1..])
         }
         Some((command, rest)) if command == "lookup" => lookup(rest),
+        Some((command, [app])) if command == "portal" => portal(app),
+        Some((command, [])) if command == "own-key" => own_key(),
         _ => {
-            eprintln!("usage: secret store LABEL KEY=VALUE... | secret lookup KEY=VALUE...");
+            eprintln!(
+                "usage: secret store LABEL KEY=VALUE... | secret lookup KEY=VALUE... | \
+                 secret portal APP | secret own-key"
+            );
             return ExitCode::from(64);
         }
     };

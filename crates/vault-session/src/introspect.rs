@@ -140,6 +140,24 @@ pub const PROMPT: &str = r#" <interface name="org.freedesktop.Secret.Prompt">
  </interface>
 "#;
 
+pub const PORTAL_SECRET: &str = r#" <interface name="org.freedesktop.impl.portal.Secret">
+  <method name="RetrieveSecret">
+   <arg name="handle" type="o" direction="in"/>
+   <arg name="app_id" type="s" direction="in"/>
+   <arg name="fd" type="h" direction="in"/>
+   <arg name="options" type="a{sv}" direction="in"/>
+   <arg name="response" type="u" direction="out"/>
+   <arg name="results" type="a{sv}" direction="out"/>
+  </method>
+  <property name="version" type="u" access="read"/>
+ </interface>
+"#;
+
+pub const PORTAL_REQUEST: &str = r#" <interface name="org.freedesktop.impl.portal.Request">
+  <method name="Close"/>
+ </interface>
+"#;
+
 /// The document for one object: its own interface, if it has one, whether
 /// it has properties, and the names of the nodes below it.
 pub fn document(interface: Option<&str>, properties: bool, children: &[String]) -> String {

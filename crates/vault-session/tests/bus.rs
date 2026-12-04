@@ -4,7 +4,7 @@
 //! the `secret` example copied under other names.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use vaultd_proto::{
 };
 use zbus::blocking::{Connection, MessageIterator, connection};
 use zbus::message::Message;
-use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{DynamicType, Fd, ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, message};
 
 const NAME: &str = "org.freedesktop.secrets";
@@ -36,6 +36,10 @@ const COLLECTION: &str = "org.freedesktop.Secret.Collection";
 const ITEM: &str = "org.freedesktop.Secret.Item";
 const PROMPT: &str = "org.freedesktop.Secret.Prompt";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.vaultd";
+const PORTAL: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_SECRET: &str = "org.freedesktop.impl.portal.Secret";
+const PORTAL_REQUEST: &str = "org.freedesktop.impl.portal.Request";
 
 const IS_LOCKED: &str = "org.freedesktop.Secret.Error.IsLocked";
 const NO_SESSION: &str = "org.freedesktop.Secret.Error.NoSession";
@@ -494,6 +498,67 @@ impl App {
 fn relay() -> String {
     let exe = std::env::current_exe().unwrap();
     exe.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// Where the portal would put request number `n`.
+fn request(n: u32) -> String {
+    format!("{PORTAL}/request/1_7/r{n}")
+}
+
+/// Asks for a sandboxed program's key the way the desktop portal does:
+/// the outcome and whatever was written to the pipe.
+fn retrieve(bus: &Connection, app: &str, handle: &str) -> Result<(u32, Vec<u8>), String> {
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let reply = bus
+        .call_method(
+            Some(PORTAL_NAME),
+            PORTAL,
+            Some(PORTAL_SECRET),
+            "RetrieveSecret",
+            &(
+                ObjectPath::try_from(handle).unwrap(),
+                app,
+                Fd::from(writer.as_fd()),
+                HashMap::<&str, Value<'_>>::new(),
+            ),
+        )
+        .map_err(error_name)?;
+    drop(writer);
+    let (response, results): (u32, HashMap<String, OwnedValue>) =
+        reply.body().deserialize().unwrap();
+    assert!(results.is_empty());
+    let mut key = Vec::new();
+    reader.read_to_end(&mut key).unwrap();
+    Ok((response, key))
+}
+
+/// The same from a thread, for a call that has to wait for the user.
+/// Returns once the service has the request waiting.
+fn retrieving(
+    bus: &Connection,
+    app: &'static str,
+    handle: String,
+) -> thread::JoinHandle<(u32, Vec<u8>)> {
+    let call = {
+        let (bus, handle) = (bus.clone(), handle.clone());
+        thread::spawn(move || retrieve(&bus, app, &handle).unwrap())
+    };
+    // A request is an object for as long as it waits.
+    let deadline = Instant::now() + SOON;
+    while bus
+        .call_method(
+            Some(PORTAL_NAME),
+            handle.as_str(),
+            Some("org.freedesktop.DBus.Introspectable"),
+            "Introspect",
+            &(),
+        )
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "{handle} never started waiting");
+        thread::sleep(Duration::from_millis(5));
+    }
+    call
 }
 
 fn unlocked_paths(result: OwnedValue) -> Vec<String> {
@@ -1356,6 +1421,148 @@ fn one_program_is_told_apart_from_another() {
         })
         .collect();
     assert_eq!(readers, ["alpha", "beta", "beta"]);
+}
+
+#[test]
+fn a_sandboxed_programs_key_is_kept_for_the_portal() {
+    let rig = Rig::start("portal");
+    // This client stands in for the desktop portal.
+    let app = rig.app();
+
+    let (response, key) = retrieve(&app.bus, "org.example.Mail", &request(1)).unwrap();
+    assert_eq!(response, 0);
+    assert_eq!(key.len(), 64);
+    // The same key every time, and another for another program.
+    assert_eq!(
+        retrieve(&app.bus, "org.example.Mail", &request(2)).unwrap(),
+        (0, key.clone())
+    );
+    let (_, chat) = retrieve(&app.bus, "org.example.Chat", &request(3)).unwrap();
+    assert_eq!(chat.len(), 64);
+    assert_ne!(chat, key);
+
+    // The key is an item like any other, marked the way GNOME's keyring
+    // marks these.
+    let marks = [
+        ("xdg:schema", "org.freedesktop.portal.Secret"),
+        ("app_id", "org.example.Mail"),
+    ];
+    let (unlocked, locked) = app.search(&marks);
+    assert_eq!((unlocked.len(), locked.len()), (1, 0));
+
+    // A program that is not the portal and asks all the same gets a key of
+    // its own, never the one the portal holds, and nobody is bothered.
+    let rogue = rig.program("rogue");
+    let asked = rig.run(
+        Command::new(&rogue).args(["portal", "org.example.Mail"]),
+        "",
+    );
+    assert!(asked.status.success(), "{asked:?}");
+    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let got = String::from_utf8(asked.stdout).unwrap();
+    assert_eq!(got.trim().len(), 128);
+    assert_ne!(got.trim(), hex);
+    assert!(rig.stub.seen().is_empty());
+    // Neither does an item planted under the same marks become the key.
+    assert_eq!(app.search(&marks).1.len(), 1);
+    assert_eq!(
+        retrieve(&app.bus, "org.example.Mail", &request(4)).unwrap(),
+        (0, key)
+    );
+
+    // Programs outside a sandbox have no name here.
+    assert_eq!(
+        retrieve(&app.bus, "", &request(5)),
+        Err("org.freedesktop.DBus.Error.InvalidArgs".into())
+    );
+    assert_eq!(
+        retrieve(&app.bus, "../etc", &request(6)),
+        Err("org.freedesktop.DBus.Error.InvalidArgs".into())
+    );
+    let version = app
+        .bus
+        .call_method(
+            Some(PORTAL_NAME),
+            PORTAL,
+            Some(PROPERTIES),
+            "Get",
+            &(PORTAL_SECRET, "version"),
+        )
+        .unwrap();
+    let version: OwnedValue = version.body().deserialize().unwrap();
+    assert_eq!(u32::try_from(version).unwrap(), 1);
+}
+
+#[test]
+fn the_portal_waits_while_the_store_is_locked() {
+    let mut rig = Rig::start("portal-locked");
+    let app = rig.app();
+    let (_, mail) = retrieve(&app.bus, "org.example.Mail", &request(1)).unwrap();
+    let password = || {
+        Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        })
+    };
+
+    // Two sandboxed programs start while the store is locked. The user is
+    // asked once, and both get their keys when the store opens.
+    rig.admin.call(Call::Lock).unwrap();
+    let first = retrieving(&app.bus, "org.example.Mail", request(2));
+    let second = retrieving(&app.bus, "org.example.Chat", request(3));
+    rig.stub.await_prompts(1);
+    assert_eq!(rig.stub.seen()[0].what, PromptWhat::Unlock);
+    rig.admin.call(password()).unwrap();
+    assert_eq!(first.join().unwrap(), (0, mail.clone()));
+    let (response, chat) = second.join().unwrap();
+    assert_eq!((response, chat.len()), (0, 64));
+    assert_eq!(rig.stub.seen().len(), 1);
+
+    // Turned down, the program is told the request was cancelled and gets
+    // nothing.
+    rig.admin.call(Call::Lock).unwrap();
+    rig.stub.will(&[Answer::Deny]);
+    assert_eq!(
+        retrieve(&app.bus, "org.example.Mail", &request(4)).unwrap(),
+        (1, Vec::new())
+    );
+
+    // The portal gives up on a request: it ends, and so does the question.
+    let closing = retrieving(&app.bus, "org.example.Mail", request(5));
+    rig.stub.await_prompts(3);
+    let close = |handle: &str| {
+        app.bus
+            .call_method(
+                Some(PORTAL_NAME),
+                handle,
+                Some(PORTAL_REQUEST),
+                "Close",
+                &(),
+            )
+            .map(|_| ())
+            .map_err(error_name)
+    };
+    // Only by the request's own path.
+    assert_eq!(
+        close(&request(6)),
+        Err("org.freedesktop.Secret.Error.NoSuchObject".into())
+    );
+    close(&request(5)).unwrap();
+    assert_eq!(closing.join().unwrap(), (1, Vec::new()));
+    assert_eq!(
+        close(&request(5)),
+        Err("org.freedesktop.Secret.Error.NoSuchObject".into())
+    );
+    let Reply::Consents(waiting) = rig.admin.call(Call::ListConsents).unwrap() else {
+        panic!("not consents");
+    };
+    assert!(waiting.is_empty(), "{waiting:?}");
+
+    // Opened again, the key is the one from before.
+    rig.admin.call(password()).unwrap();
+    assert_eq!(
+        retrieve(&app.bus, "org.example.Mail", &request(7)).unwrap(),
+        (0, mail)
+    );
 }
 
 // --- programs people actually have -------------------------------------------

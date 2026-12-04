@@ -14,6 +14,8 @@ use crate::fault::Fault;
 use crate::service::Input;
 
 pub const NAME: &str = "org.freedesktop.secrets";
+/// The name the desktop portal finds this service's backend under.
+pub const PORTAL_NAME: &str = "org.freedesktop.impl.portal.desktop.vaultd";
 
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
@@ -44,6 +46,20 @@ pub fn own_name(bus: &Connection, replace: bool) -> Result<(), String> {
             owner(bus).map_or(String::new(), |who| format!(" ({who})")),
         )),
         Err(err) => Err(format!("cannot take the name {NAME}: {err}")),
+    }
+}
+
+/// Takes the name the desktop portal calls. Not having it only costs
+/// sandboxed programs their keys, so the caller may carry on without.
+pub fn own_portal_name(bus: &Connection, replace: bool) -> Result<(), String> {
+    let mut flags = RequestNameFlags::DoNotQueue.into();
+    if replace {
+        flags |= RequestNameFlags::ReplaceExisting;
+    }
+    match bus.request_name_with_flags(PORTAL_NAME, flags) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
+        Ok(_) | Err(zbus::Error::NameTaken) => Err(format!("another service owns {PORTAL_NAME}")),
+        Err(err) => Err(format!("cannot take the name {PORTAL_NAME}: {err}")),
     }
 }
 
