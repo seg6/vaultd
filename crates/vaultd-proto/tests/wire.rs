@@ -92,6 +92,7 @@ fn responses_round_trip() {
             code: ErrorCode::NeedsConsent,
             msg: "password required".into(),
             level: Some(Level::Password),
+            item: None,
         }),
     })
     .unwrap();

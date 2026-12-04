@@ -193,6 +193,11 @@ pub struct ErrorBody {
     /// For `needs_consent`: the consent level that would satisfy the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
+    /// For `needs_consent` on a request about one item: that item. A
+    /// request that replaces an item by its attributes learns here which
+    /// item to ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Id>,
 }
 
 impl ErrorBody {
@@ -201,6 +206,7 @@ impl ErrorBody {
             code,
             msg: msg.into(),
             level: None,
+            item: None,
         }
     }
 }
@@ -343,6 +349,11 @@ pub struct CollectionInfo {
     pub locked: bool,
     pub aliases: Vec<String>,
     pub items: u64,
+    /// Seconds since the epoch; zero while the store is locked.
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub modified: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,7 +406,7 @@ pub struct ItemMeta {
     pub modified: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateItem {
     pub collection: CollectionRef,
     pub label: String,
@@ -406,7 +417,7 @@ pub struct CreateItem {
     pub replace: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateItem {
     pub id: Id,
     #[serde(default, skip_serializing_if = "Option::is_none")]

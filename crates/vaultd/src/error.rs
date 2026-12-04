@@ -1,6 +1,6 @@
 //! The core's error type and its mapping onto protocol errors.
 
-use vaultd_proto::{ErrorBody, ErrorCode, Level};
+use vaultd_proto::{ErrorBody, ErrorCode, Id, Level};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -10,6 +10,9 @@ pub enum Error {
     Locked,
     #[error("consent is required")]
     NeedsConsent(Level),
+    /// Like [`Error::NeedsConsent`], naming the one item it is about.
+    #[error("consent is required")]
+    NeedsConsentFor(Level, Id),
     #[error("{0}")]
     Denied(String),
     #[error("{0} not found")]
@@ -42,10 +45,16 @@ impl Error {
     /// What the client is told. Storage and i/o details stay in the core's
     /// own log.
     pub fn body(&self) -> ErrorBody {
+        let item = match self {
+            Error::NeedsConsentFor(_, item) => Some(*item),
+            _ => None,
+        };
         let (code, level) = match self {
             Error::Uninitialised | Error::Invalid(_) => (ErrorCode::Invalid, None),
             Error::Locked => (ErrorCode::Locked, None),
-            Error::NeedsConsent(level) => (ErrorCode::NeedsConsent, Some(*level)),
+            Error::NeedsConsent(level) | Error::NeedsConsentFor(level, _) => {
+                (ErrorCode::NeedsConsent, Some(*level))
+            }
             Error::Denied(_) => (ErrorCode::Denied, None),
             Error::NotFound(_) => (ErrorCode::NotFound, None),
             Error::Exists(_) => (ErrorCode::Exists, None),
@@ -59,7 +68,12 @@ impl Error {
             Error::Db(_) | Error::Io(_) | Error::Internal(_) => "internal error".to_owned(),
             other => other.to_string(),
         };
-        ErrorBody { code, msg, level }
+        ErrorBody {
+            code,
+            msg,
+            level,
+            item,
+        }
     }
 
     pub fn is_internal(&self) -> bool {

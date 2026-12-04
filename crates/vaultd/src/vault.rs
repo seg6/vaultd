@@ -584,13 +584,19 @@ impl Vault {
     }
 
     fn info_for(&self, row: &CollectionRow) -> Result<CollectionInfo> {
-        let (label, aliases, locked) = match &self.open {
+        let (label, aliases, locked, created, modified) = match &self.open {
             Some(keys) => {
                 let meta = self.collection_meta(row)?;
                 let locked = !keys.collections.contains_key(&row.id);
-                (Some(meta.label), meta.aliases, locked)
+                (
+                    Some(meta.label),
+                    meta.aliases,
+                    locked,
+                    meta.created,
+                    meta.modified,
+                )
             }
-            None => (None, self.db.aliases_of(&row.id)?, true),
+            None => (None, self.db.aliases_of(&row.id)?, true, 0, 0),
         };
         Ok(CollectionInfo {
             id: row.id,
@@ -600,6 +606,8 @@ impl Vault {
             locked,
             aliases,
             items: self.db.item_count(Some(&row.id))?,
+            created,
+            modified,
         })
     }
 

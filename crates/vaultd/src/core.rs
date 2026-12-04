@@ -791,7 +791,10 @@ impl State {
         let verdict = self.verdict(&cx.who(), Some(item), collection, op)?;
         let (outcome, err) = match verdict.outcome {
             Outcome::Allow => return Ok(verdict),
-            Outcome::Ask => ("needs-consent", Error::NeedsConsent(verdict.decision.level)),
+            Outcome::Ask => (
+                "needs-consent",
+                Error::NeedsConsentFor(verdict.decision.level, *item),
+            ),
             Outcome::Deny => ("denied", Error::Denied("policy denies this request".into())),
         };
         self.log(self.allowed(cx, event, outcome, item, collection, op, &verdict));
