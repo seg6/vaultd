@@ -377,9 +377,18 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     around.sort();
+    // (The second socket is where the core answers as an SSH agent.)
     assert_eq!(
         around,
-        ["data", "elsewhere", "journal", "s", "stderr", "stdout"]
+        [
+            "data",
+            "elsewhere",
+            "journal",
+            "s",
+            "s.ssh-agent.sock",
+            "stderr",
+            "stdout"
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

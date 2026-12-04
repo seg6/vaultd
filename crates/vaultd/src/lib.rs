@@ -1,5 +1,6 @@
 //! The vaultd core.
 
+pub mod agent;
 pub mod audit;
 pub mod backup;
 pub mod consent;
@@ -14,5 +15,6 @@ pub mod pkgdb;
 pub mod policy;
 pub mod secmem;
 pub mod server;
+pub mod ssh;
 pub mod subject;
 pub mod vault;

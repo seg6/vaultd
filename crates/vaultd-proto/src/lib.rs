@@ -116,6 +116,32 @@ pub fn default_socket_path() -> std::path::PathBuf {
     }
 }
 
+/// Name of the socket on which a core serves SSH keys as an agent, where
+/// it has a directory to itself.
+pub const AGENT_SOCKET_NAME: &str = "ssh-agent.sock";
+
+/// Where the core that listens on `core` serves SSH keys as an agent:
+/// `ssh-agent.sock` beside `core.sock`, and for a socket of another name,
+/// which shares its directory with others, that name with
+/// `.ssh-agent.sock` in place of `.sock`.
+pub fn agent_socket_beside(core: &std::path::Path) -> std::path::PathBuf {
+    let name = core
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name == "core.sock" {
+        return core.with_file_name(AGENT_SOCKET_NAME);
+    }
+    let stem = name.strip_suffix(".sock").unwrap_or(&name);
+    core.with_file_name(format!("{stem}.{AGENT_SOCKET_NAME}"))
+}
+
+/// The agent socket of the core that [`default_socket_path`] names: what
+/// `SSH_AUTH_SOCK` is set to.
+pub fn default_agent_socket_path() -> std::path::PathBuf {
+    agent_socket_beside(&default_socket_path())
+}
+
 /// Fills `buf` from the kernel's random pool.
 pub fn random_bytes(buf: &mut [u8]) {
     let mut filled = 0;

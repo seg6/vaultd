@@ -27,13 +27,13 @@ const MAX_PER_PROCESS: usize = 32;
 
 /// How many connections are open, and whose they are.
 #[derive(Default)]
-struct Places {
+pub(crate) struct Places {
     taken: usize,
     by_process: HashMap<u32, usize>,
 }
 
-/// One of the [`MAX_CONNECTIONS`] places, given back when dropped.
-struct Slot {
+/// One of a number of places for connections, given back when dropped.
+pub(crate) struct Slot {
     places: Arc<Mutex<Places>>,
     pid: u32,
 }
@@ -41,11 +41,21 @@ struct Slot {
 impl Slot {
     /// A place for a connection from process `pid`, or why there is none.
     fn take(places: &Arc<Mutex<Places>>, pid: u32) -> std::result::Result<Slot, &'static str> {
+        Slot::take_of(places, pid, MAX_CONNECTIONS, MAX_PER_PROCESS)
+    }
+
+    /// The same, of `most` places in all and `own` for one process.
+    pub(crate) fn take_of(
+        places: &Arc<Mutex<Places>>,
+        pid: u32,
+        most: usize,
+        own: usize,
+    ) -> std::result::Result<Slot, &'static str> {
         let mut all = places.lock().unwrap_or_else(PoisonError::into_inner);
-        if all.by_process.get(&pid).copied().unwrap_or(0) >= MAX_PER_PROCESS {
+        if all.by_process.get(&pid).copied().unwrap_or(0) >= own {
             return Err("this process has too many connections open");
         }
-        if all.taken >= MAX_CONNECTIONS {
+        if all.taken >= most {
             return Err("too many connections are open");
         }
         all.taken += 1;
@@ -129,7 +139,7 @@ pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
 }
 
 /// A caller has to be a live process of the store's owner.
-fn admit(subject: &Subject, owner: u32) -> Result<()> {
+pub(crate) fn admit(subject: &Subject, owner: u32) -> Result<()> {
     if subject
         .flags
         .iter()

@@ -33,7 +33,7 @@ use vaultd_proto::prompt::{
 };
 use vaultd_proto::{
     AnswerConsent, AuditRecord, Channel, Class, ConsentInfo, ConsentState, ConsentWhat, Credential,
-    Event, Id, Level, Lifetime, ObjectMatch, Ops, Origin, Reply, RequestAccess, Secret,
+    Event, Id, KeyUse, Level, Lifetime, ObjectMatch, Ops, Origin, Reply, RequestAccess, Secret,
     StartConsent, StoreState,
 };
 
@@ -152,6 +152,8 @@ pub(crate) struct Pending {
     /// The items the prompt on screen is about, once there is one. A yes
     /// at the prompt is a yes to these.
     asked: Option<Vec<Id>>,
+    /// The request is to sign with a key, and this is what for.
+    key_use: Option<KeyUse>,
 }
 
 struct Cooldown {
@@ -242,6 +244,7 @@ impl Pending {
             granted,
             lifetime,
             age: self.created.elapsed().as_secs().min(u64::from(u32::MAX)) as u32,
+            key_use: self.key_use.clone(),
         }
     }
 
@@ -489,6 +492,17 @@ struct Job {
 impl State {
     /// Queues a request for the user, unless it can be settled right away.
     pub(crate) fn start_consent(&mut self, cx: &Cx<'_>, start: StartConsent) -> Result<Reply> {
+        self.start_consent_for(cx, start, None)
+    }
+
+    /// Like [`State::start_consent`], for the core's own agent: the items
+    /// are keys, and `key_use` says what the program wants signed.
+    pub(crate) fn start_consent_for(
+        &mut self,
+        cx: &Cx<'_>,
+        start: StartConsent,
+        key_use: Option<KeyUse>,
+    ) -> Result<Reply> {
         let now = Instant::now();
         self.consents.prune(now);
         let subject = cx.caller.subject;
@@ -581,7 +595,8 @@ impl State {
                 None,
             )));
         }
-        let pending = self.ticket(cx, what, lifetimes, clean_display(start.display))?;
+        let mut pending = self.ticket(cx, what, lifetimes, clean_display(start.display))?;
+        pending.key_use = key_use;
         if let Some(wait) = self.consents.cooling(&pending.cooldown_key(), now) {
             return Err(Error::RateLimited(format!(
                 "the last request was turned down; ask again in {wait} s"
@@ -640,6 +655,7 @@ impl State {
             shown: false,
             unshowable: false,
             asked: None,
+            key_use: None,
         })
     }
 
@@ -936,6 +952,7 @@ impl State {
                     count,
                     ops: request.ops,
                     locked,
+                    key_use: pending.key_use.clone(),
                 })
             }
         };

@@ -11,7 +11,7 @@
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 use unic_langid::LanguageIdentifier;
 use vaultd_proto::prompt::{PromptAccess, PromptRequest, PromptSubject, PromptWhat};
-use vaultd_proto::{Class, Lifetime, Ops};
+use vaultd_proto::{Class, KeyUse, Lifetime, Ops};
 
 const ENGLISH: &str = include_str!("../locales/en.ftl");
 
@@ -157,6 +157,23 @@ pub fn window_title(request: &PromptRequest) -> String {
 pub fn title(request: &PromptRequest, name: &str) -> String {
     match &request.what {
         PromptWhat::Unlock => plain("title-unlock"),
+        PromptWhat::Access(PromptAccess {
+            key_use: Some(key_use),
+            ..
+        }) => match key_use {
+            KeyUse::Login { user } => with(
+                "title-key-login",
+                [("name", name.into()), ("user", user.as_str().into())],
+            ),
+            KeyUse::Signature { namespace } => with(
+                "title-key-signature",
+                [
+                    ("name", name.into()),
+                    ("namespace", namespace.as_str().into()),
+                ],
+            ),
+            KeyUse::Other => with("title-key-other", [("name", name.into())]),
+        },
         PromptWhat::Access(access) => with(
             "title-access",
             [
@@ -300,7 +317,31 @@ mod tests {
             count,
             ops,
             locked: false,
+            key_use: None,
         }
+    }
+
+    #[test]
+    fn a_request_to_sign_says_what_for() {
+        let title_for = |key_use| {
+            let mut access = access(&["work laptop"], 1, Ops::READ);
+            access.key_use = Some(key_use);
+            title(&request(PromptWhat::Access(access), Class::Package), "ssh")
+        };
+        assert_eq!(
+            title_for(KeyUse::Login { user: "git".into() }),
+            "ssh wants to log in as git with an SSH key"
+        );
+        assert_eq!(
+            title_for(KeyUse::Signature {
+                namespace: "git".into()
+            }),
+            "ssh wants to sign for git with an SSH key"
+        );
+        assert_eq!(
+            title_for(KeyUse::Other),
+            "ssh wants to sign something with an SSH key"
+        );
     }
 
     #[test]

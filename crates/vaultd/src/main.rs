@@ -15,7 +15,7 @@ use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
 use vaultd::owner::{self, Readers};
 use vaultd::subject::Inspector;
-use vaultd::{secmem, server};
+use vaultd::{agent, secmem, server};
 
 /// Threads that look at callers, in a core that is not the store's owner.
 const READERS: usize = 4;
@@ -27,6 +27,10 @@ usage: vaultd [options]
 
   --socket PATH            listen here (default: /run/user/<uid>/vaultd/core.sock,
                            or /run/vaultd/<uid>.sock with --owner)
+  --ssh-agent-socket PATH  serve SSH keys as an agent here (default:
+                           ssh-agent.sock beside core.sock, or
+                           /run/vaultd/<uid>.ssh-agent.sock with --owner)
+  --no-ssh-agent           do not serve SSH keys
   --data-dir DIR           keep the store here (default: ~/.local/share/vaultd)
   --owner UID              keep the store of this user while running as
                            another (system mode): only that user's programs
@@ -57,6 +61,9 @@ usage: vaultd [options]
 struct Options {
     /// `None` is the place that goes with the mode.
     socket: Option<PathBuf>,
+    /// `None` is the place beside the socket.
+    agent_socket: Option<PathBuf>,
+    agent: bool,
     owner: Option<u32>,
     owner_group: Option<u32>,
     front_end_prompts: bool,
@@ -73,6 +80,8 @@ struct Options {
 fn parse_args() -> Result<Option<Options>, String> {
     let mut options = Options {
         socket: None,
+        agent_socket: None,
+        agent: true,
         owner: None,
         owner_group: None,
         front_end_prompts: false,
@@ -97,6 +106,10 @@ fn parse_args() -> Result<Option<Options>, String> {
         };
         match arg.to_str() {
             Some("--socket") => options.socket = Some(value("--socket")?),
+            Some("--ssh-agent-socket") => {
+                options.agent_socket = Some(value("--ssh-agent-socket")?);
+            }
+            Some("--no-ssh-agent") => options.agent = false,
             Some("--owner") => options.owner = Some(id("--owner", value("--owner")?)?),
             Some("--owner-group") => {
                 options.owner_group = Some(id("--owner-group", value("--owner-group")?)?);
@@ -247,37 +260,64 @@ fn installed(name: &str) -> Option<PathBuf> {
         .filter(|program| program.is_file())
 }
 
-/// The socket systemd passed in, if this process was socket-activated.
-fn inherited_listener() -> Option<UnixListener> {
+/// The sockets systemd passed in, if this process was socket-activated:
+/// the core's own, and the agent's if the unit has one. Which is which is
+/// read off their names and not off their order.
+fn inherited_listeners() -> Option<(UnixListener, Option<UnixListener>)> {
     let pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
-    let count: u32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
-    if pid != std::process::id() || count != 1 {
+    let count: i32 = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    if pid != std::process::id() || !(1..=2).contains(&count) {
         return None;
     }
-    // The environment says descriptor 3 was passed in. It is taken only
-    // if it is a socket: whoever set the variables may not have passed
-    // one, and 3 would then be whatever this process opens next.
-    // SAFETY: a zeroed stat is a valid one to have filled in.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat on a number; it fails if nothing is open there.
-    let is_socket =
-        unsafe { libc::fstat(3, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK;
-    if !is_socket {
+    // The environment says descriptors from 3 on were passed in. They are
+    // taken only if each is a socket: whoever set the variables may not
+    // have passed any, and 3 would then be whatever this process opens
+    // next.
+    let is_socket = |fd: i32| {
+        // SAFETY: a zeroed stat is a valid one to have filled in.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat on a number; it fails if nothing is open there.
+        unsafe { libc::fstat(fd, &mut stat) == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK }
+    };
+    if !(3..3 + count).all(is_socket) {
         return None;
     }
-    // SAFETY: an open socket that, by the socket-activation protocol, was
-    // passed for this process to own. This runs before anything else is
-    // opened, so nothing else in the process has the number.
-    unsafe {
-        libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
-        Some(UnixListener::from_raw_fd(3))
+    let mut passed = (3..3 + count).map(|fd| {
+        // SAFETY: an open socket that, by the socket-activation protocol,
+        // was passed for this process to own. This runs before anything
+        // else is opened, so nothing else in the process has the number.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            UnixListener::from_raw_fd(fd)
+        }
+    });
+    let first = passed.next()?;
+    let Some(second) = passed.next() else {
+        return Some((first, None));
+    };
+    let agents = |listener: &UnixListener| {
+        listener.local_addr().is_ok_and(|addr| {
+            addr.as_pathname().is_some_and(|path| {
+                path.to_string_lossy()
+                    .ends_with(vaultd_proto::AGENT_SOCKET_NAME)
+            })
+        })
+    };
+    if agents(&first) {
+        Some((second, Some(first)))
+    } else {
+        Some((first, Some(second)))
     }
 }
 
 /// `open` is for a socket whose users are not this process's user: who
 /// may speak on it is then decided for each connection and not by the
 /// file's mode.
-fn bind(path: &Path, open: bool) -> io::Result<UnixListener> {
+fn bind(
+    path: &Path,
+    open: bool,
+    listen: fn(&Path) -> io::Result<UnixListener>,
+) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent() {
         fs::DirBuilder::new()
             .recursive(true)
@@ -293,7 +333,7 @@ fn bind(path: &Path, open: bool) -> io::Result<UnixListener> {
         }
         fs::remove_file(path)?;
     }
-    let listener = server::listen(path)?;
+    let listener = listen(path)?;
     let mode = if open { 0o666 } else { 0o600 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(listener)
@@ -301,7 +341,7 @@ fn bind(path: &Path, open: bool) -> io::Result<UnixListener> {
 
 fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     // First of all, while descriptor 3 can only be what was passed in.
-    let inherited = inherited_listener();
+    let inherited = inherited_listeners();
     if options.require_secure_exec && !secure_exec {
         return Err(
             "not started in secure-execution mode; the binary needs a file capability \
@@ -377,16 +417,43 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     )
     .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;
 
-    let (listener, origin) = match inherited {
-        Some(listener) => (
+    let agent_socket = options
+        .agent_socket
+        .unwrap_or_else(|| vaultd_proto::agent_socket_beside(&socket));
+    let (listener, agent, origin) = match inherited {
+        Some((listener, agent)) => (
             listener,
+            agent.map(Ok),
             "the socket passed by the service manager".to_owned(),
         ),
         None => (
-            bind(&socket, options.owner.is_some())
-                .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?,
+            bind(&socket, options.owner.is_some(), |path| {
+                server::listen(path)
+            })
+            .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?,
+            None,
             socket.display().to_string(),
         ),
+    };
+    // A unit from before there was an agent passes one socket; the core
+    // then makes the other where it can. Without it everything else works.
+    let agent = match (options.agent, agent) {
+        (false, _) => None,
+        (true, Some(passed)) => Some(passed),
+        (true, None) => Some(bind(&agent_socket, options.owner.is_some(), |path| {
+            agent::listen(path)
+        })),
+    };
+    let agent = match agent {
+        Some(Ok(listener)) => Some(listener),
+        Some(Err(err)) => {
+            eprintln!(
+                "vaultd: no SSH agent: cannot listen on {}: {err}",
+                agent_socket.display()
+            );
+            None
+        }
+        None => None,
     };
 
     eprintln!(
@@ -412,7 +479,24 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         ),
     }
 
-    server::serve(listener, Arc::new(core)).map_err(|err| format!("accept failed: {err}"))
+    let core = Arc::new(core);
+    if let Some(agent) = agent {
+        if let Ok(addr) = agent.local_addr()
+            && let Some(path) = addr.as_pathname()
+        {
+            eprintln!("vaultd: serving SSH keys on {}", path.display());
+        }
+        let core = Arc::clone(&core);
+        std::thread::Builder::new()
+            .name("agent".into())
+            .spawn(move || {
+                if let Err(err) = agent::serve(agent, core) {
+                    eprintln!("vaultd: the SSH agent stopped: {err}");
+                }
+            })
+            .map_err(|err| format!("cannot start the SSH agent: {err}"))?;
+    }
+    server::serve(listener, core).map_err(|err| format!("accept failed: {err}"))
 }
 
 fn main() -> ExitCode {

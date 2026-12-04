@@ -74,6 +74,8 @@ pub enum Call {
     Check,
     Export(Export),
     Import(Import),
+    SshGenerate(SshGenerate),
+    SshList,
 }
 
 impl Call {
@@ -83,6 +85,8 @@ impl Call {
             Call::Check => "Check",
             Call::Export(_) => "Export",
             Call::Import(_) => "Import",
+            Call::SshGenerate(_) => "SshGenerate",
+            Call::SshList => "SshList",
             Call::Hello(_) => "Hello",
             Call::Status => "Status",
             Call::Whoami => "Whoami",
@@ -144,6 +148,8 @@ pub enum Reply {
     Check(CheckReply),
     Exported(Exported),
     Imported(Imported),
+    SshKey(SshKeyInfo),
+    SshKeys(Vec<SshKeyInfo>),
 }
 
 /// Something the core tells a connection without being asked.
@@ -591,6 +597,53 @@ pub struct SecretReply {
     pub content_type: String,
 }
 
+// --- keys the core signs with ----------------------------------------------
+
+/// Content type of an item that is an SSH key. The core signs with such a
+/// key for a program that may read the item, and gives its secret to
+/// nobody: reading it is using it.
+pub const SSH_KEY_TYPE: &str = "application/vnd.vaultd.ssh-key";
+/// The attribute every such item has, to be found by.
+pub const SSH_KEY_ATTR: (&str, &str) = ("vaultd:type", "ssh-key");
+/// The attribute that holds the public key, in base64 as `ssh-keygen`
+/// prints it.
+pub const SSH_PUBLIC_ATTR: &str = "public";
+/// Alias of the collection keys are put in.
+pub const SSH_COLLECTION: &str = "ssh";
+
+/// Makes a new key in the core. Its private half never leaves.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshGenerate {
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKeyInfo {
+    pub id: Id,
+    pub label: String,
+    /// The kind of key, as SSH names it: `ssh-ed25519`.
+    pub algorithm: String,
+    /// The public key as a line of `authorized_keys` without a comment.
+    pub public: String,
+    /// `SHA256:` and the digest of the public key, as `ssh-add -l` shows it.
+    pub fingerprint: String,
+    /// Whether the caller may use it without being asked.
+    pub access: Access,
+}
+
+/// What a signature a program asks for is for, as far as the request for
+/// it says. The program wrote the request, so this is its word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyUse {
+    /// Logging in over SSH as this user of the other machine.
+    Login { user: String },
+    /// A signature over a file or a message, in a namespace such as `git`.
+    Signature { namespace: String },
+    /// Something the core does not recognise.
+    Other,
+}
+
 // --- consent ---------------------------------------------------------------
 
 /// Asks the user. The reply comes at once; the outcome follows as an
@@ -653,6 +706,9 @@ pub struct ConsentInfo {
     pub lifetime: Option<Lifetime>,
     /// Seconds since the request was made.
     pub age: u32,
+    /// The request is to sign with a key, and this is what for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_use: Option<KeyUse>,
 }
 
 /// Answers a pending request from a terminal.

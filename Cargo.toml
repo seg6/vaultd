@@ -41,6 +41,7 @@ cbc = { version = "0.2", features = ["alloc"] }
 ciborium = "0.2"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 egui_system_font_provider = "0.38"
 fluent-bundle = "0.16"
 fontique = "0.13"

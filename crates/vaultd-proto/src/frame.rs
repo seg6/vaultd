@@ -207,7 +207,22 @@ pub fn recv_reply(sock: BorrowedFd<'_>) -> io::Result<Option<Frame>> {
     recv_within(sock, MAX_REPLY)
 }
 
+/// Receives one message of the SSH agent protocol: a length as SSH writes
+/// numbers, most significant byte first, and that many bytes. The sender
+/// is noted and held to as for [`recv`].
+pub fn recv_agent(sock: BorrowedFd<'_>, limit: usize) -> io::Result<Option<Frame>> {
+    recv_ordered(sock, limit, u32::from_be_bytes)
+}
+
 fn recv_within(sock: BorrowedFd<'_>, limit: usize) -> io::Result<Option<Frame>> {
+    recv_ordered(sock, limit, u32::from_le_bytes)
+}
+
+fn recv_ordered(
+    sock: BorrowedFd<'_>,
+    limit: usize,
+    length: fn([u8; 4]) -> u32,
+) -> io::Result<Option<Frame>> {
     let mut header = [0u8; 4];
     let mut got = 0;
     let mut fd = None;
@@ -239,7 +254,7 @@ fn recv_within(sock: BorrowedFd<'_>, limit: usize) -> io::Result<Option<Frame>> 
         got += n;
     }
 
-    let len = u32::from_le_bytes(header) as usize;
+    let len = length(header) as usize;
     if len > limit {
         return Err(invalid("frame exceeds the limit"));
     }

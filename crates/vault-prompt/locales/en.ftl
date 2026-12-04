@@ -26,6 +26,12 @@ title-access =
         [one] { $name } wants to { $what } a secret
        *[other] { $name } wants to { $what } { $count } secrets
     }
+# The program wants a signature made with an SSH key. $user is the name
+# it logs in with on the other machine; $namespace says what kind of
+# thing is signed, such as "git".
+title-key-login = { $name } wants to log in as { $user } with an SSH key
+title-key-signature = { $name } wants to sign for { $namespace } with an SSH key
+title-key-other = { $name } wants to sign something with an SSH key
 ops-none = use
 ops-read = read
 ops-write = change

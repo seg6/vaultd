@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 
 use vaultd_proto::{
-    AuditEntry, ConsentInfo, GrantInfo, Lifetime, ObjectMatch, SubjectMatch, SubjectSummary,
+    AuditEntry, ConsentInfo, GrantInfo, KeyUse, Lifetime, ObjectMatch, SubjectMatch, SubjectSummary,
 };
 
 /// Number of id digits shown in tables. Commands accept any unique prefix.
@@ -184,6 +184,14 @@ fn requester(info: &ConsentInfo) -> String {
 fn wanted(info: &ConsentInfo) -> String {
     if info.unlock {
         return "unlock the store".to_owned();
+    }
+    match &info.key_use {
+        Some(KeyUse::Login { user }) => return format!("log in as {user} with an SSH key"),
+        Some(KeyUse::Signature { namespace }) => {
+            return format!("sign for {namespace} with an SSH key");
+        }
+        Some(KeyUse::Other) => return "sign something with an SSH key".to_owned(),
+        None => {}
     }
     let ops: Vec<String> = info.ops.list().iter().map(ToString::to_string).collect();
     format!("{} {}", ops.join(", "), count(info.items as usize, "item"))

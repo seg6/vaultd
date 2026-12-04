@@ -11,7 +11,8 @@ use vaultd_proto::{
     Access, AccessReply, Action, AddGrant, AuditRecord, ById, Call, Channel, Class, CreateItem,
     Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime,
     MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply,
-    RequestAccess, Secret, SecretReply, StatusReply, StoreState, SubjectMatch, UpdateItem,
+    RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply, StoreState, SubjectMatch,
+    UpdateItem,
 };
 
 use crate::audit::Audit;
@@ -32,6 +33,8 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(300);
 /// Time one password check should take on this machine.
 const KDF_TARGET_MS: u64 = 500;
 const MAX_BATCH: usize = 256;
+const NOT_HOW_KEYS_ARE_MADE: &str =
+    "an SSH key is made or added with `vaultctl ssh`, and only its label can be changed";
 /// How often old audit records are looked for.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -69,6 +72,16 @@ impl Session {
             client: String::new(),
             authenticated: None,
             sink,
+        }
+    }
+
+    /// A session for requests that reach the core by another way than
+    /// its own protocol, which has nothing to say hello with.
+    pub(crate) fn internal(sink: Sink, client: &str) -> Self {
+        Session {
+            hello: true,
+            client: client.to_owned(),
+            ..Session::new(sink)
         }
     }
 
@@ -160,10 +173,10 @@ enum Outcome {
     Deny,
 }
 
-struct Verdict {
+pub(crate) struct Verdict {
     outcome: Outcome,
     /// The grant that allows it, if one does.
-    grant: Option<Id>,
+    pub(crate) grant: Option<Id>,
     /// Allowed because the password was just presented on this connection.
     inline: bool,
     decision: Decision,
@@ -283,6 +296,15 @@ impl Core {
 
     pub fn store_state(&self) -> StoreState {
         self.inner.lock().vault.state()
+    }
+
+    /// Does something with the store for a thread of the core's own that
+    /// is not answering one of its protocol's requests, and wakes whoever
+    /// waits for the queue of consent requests to change.
+    pub(crate) fn with_state<T>(&self, work: impl FnOnce(&mut State) -> T) -> T {
+        let done = work(&mut self.inner.lock());
+        self.inner.wake.notify_all();
+        done
     }
 
     pub fn dispatch(
@@ -879,6 +901,19 @@ impl State {
             Call::GetSecret(by) => {
                 self.require_unlocked()?;
                 let collection = self.vault.item_collection(&by.id)?;
+                // Not for a grant either: whoever may read a key gets
+                // signatures made with it, and the key stays.
+                if self.is_ssh_key(&by.id)? {
+                    let mut record = cx.record("GetSecret", "denied");
+                    record.items.push(by.id);
+                    record.collection = Some(collection);
+                    record.op = Some(Op::Read);
+                    note(&mut record, "a key the core signs with");
+                    self.log(record);
+                    return Err(Error::Denied(
+                        "this is a key the core signs with; it is given to nobody".into(),
+                    ));
+                }
                 let verdict = self.authorize(&cx, "GetSecret", &by.id, &collection, Op::Read)?;
                 let (secret, content_type) = self.vault.read_secret(&by.id)?;
                 // No record, no secret.
@@ -949,6 +984,9 @@ impl State {
             Call::AuditTail(tail) => Ok(Reply::Audit(self.audit.tail(&self.vault, tail.count)?)),
             Call::AuditVerify => Ok(Reply::AuditVerify(self.audit.verify(&self.vault)?)),
             Call::Check => self.check(&cx).map(Reply::Check),
+
+            Call::SshGenerate(new) => self.ssh_generate(&cx, &new.label).map(Reply::SshKey),
+            Call::SshList => self.ssh_list(&cx).map(Reply::SshKeys),
 
             Call::Subscribe => {
                 let sink = &cx.session.sink;
@@ -1065,7 +1103,7 @@ impl State {
 
     /// Like [`State::verdict`], turning anything but an allowance into the
     /// error the client gets, and logging the refusal.
-    fn authorize(
+    pub(crate) fn authorize(
         &self,
         cx: &Cx<'_>,
         event: &str,
@@ -1088,7 +1126,7 @@ impl State {
 
     /// The audit record for a decision about one item.
     #[allow(clippy::too_many_arguments)]
-    fn allowed(
+    pub(crate) fn allowed(
         &self,
         cx: &Cx<'_>,
         event: &str,
@@ -1125,7 +1163,7 @@ impl State {
             .map(Reply::Items)
     }
 
-    fn item_ref(&self, cx: &Cx<'_>, id: Id, collection: Id) -> Result<ItemRef> {
+    pub(crate) fn item_ref(&self, cx: &Cx<'_>, id: Id, collection: Id) -> Result<ItemRef> {
         if self.vault.state() != StoreState::Unlocked {
             return Ok(ItemRef {
                 id,
@@ -1162,10 +1200,18 @@ impl State {
     fn create_item(&mut self, cx: &Cx<'_>, new: CreateItem) -> Result<Reply> {
         self.require_unlocked()?;
         let collection = self.vault.resolve(&new.collection)?;
+        // An item of that type is one the core signs with. What goes
+        // into one is checked where keys come in, which is not here.
+        if new.content_type == SSH_KEY_TYPE {
+            return Err(Error::invalid(NOT_HOW_KEYS_ARE_MADE));
+        }
 
         if new.replace
             && let Some(existing) = self.vault.find_exact(&collection, &new.attrs)?
         {
+            if self.is_ssh_key(&existing)? {
+                return Err(Error::invalid(NOT_HOW_KEYS_ARE_MADE));
+            }
             let verdict = self.authorize(cx, "CreateItem", &existing, &collection, Op::Write)?;
             let record = self.allowed(
                 cx,
@@ -1247,6 +1293,14 @@ impl State {
     fn update_item(&mut self, cx: &Cx<'_>, update: UpdateItem) -> Result<Reply> {
         self.require_unlocked()?;
         let collection = self.vault.item_collection(&update.id)?;
+        // A key keeps what makes it one; its label is free to change.
+        let is_key = self.is_ssh_key(&update.id)?;
+        let becomes_key = update.content_type.as_deref() == Some(SSH_KEY_TYPE);
+        let remade =
+            update.secret.is_some() || update.attrs.is_some() || update.content_type.is_some();
+        if (is_key && remade) || (!is_key && becomes_key) {
+            return Err(Error::invalid(NOT_HOW_KEYS_ARE_MADE));
+        }
         let verdict = self.authorize(cx, "UpdateItem", &update.id, &collection, Op::Write)?;
         let record = self.allowed(
             cx,

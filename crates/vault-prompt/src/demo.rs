@@ -14,7 +14,7 @@ use vaultd_proto::frame;
 use vaultd_proto::prompt::{
     PromptAccess, PromptAnswer, PromptRequest, PromptSubject, PromptVerdict, PromptWhat,
 };
-use vaultd_proto::{Class, Lifetime, Ops};
+use vaultd_proto::{Class, KeyUse, Lifetime, Ops};
 
 const PASSWORD: &[u8] = b"demo";
 
@@ -65,8 +65,20 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
                 labels: labels.into_iter().take(3).collect(),
                 ops: Ops::READ,
                 locked: false,
+                key_use: None,
             })
         }
+        // A program that wants a signature made with a key.
+        "key" => PromptWhat::Access(PromptAccess {
+            collection: Some("SSH keys".to_owned()),
+            count: 1,
+            labels: vec![labels.into_iter().next().unwrap_or("github".to_owned())],
+            ops: Ops::READ,
+            locked: false,
+            key_use: Some(KeyUse::Login {
+                user: "git".to_owned(),
+            }),
+        }),
         // A request made while the store is locked: nothing has a name yet.
         "locked" => PromptWhat::Access(PromptAccess {
             collection: None,
@@ -74,6 +86,7 @@ pub fn request(spec: &str, labels: Vec<String>) -> Result<PromptRequest, String>
             labels: Vec::new(),
             ops: Ops::READ,
             locked: true,
+            key_use: None,
         }),
         other => return Err(format!("unknown kind {other:?}")),
     };
