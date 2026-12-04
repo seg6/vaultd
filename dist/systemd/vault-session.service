@@ -3,7 +3,8 @@ Description=vaultd Secret Service front end
 Documentation=https://github.com/seg6/vaultd
 # The core is reached through its socket, which starts it when needed.
 Requires=vaultd.socket
-After=vaultd.socket
+# Stopped before the core at logout, so it can still ask the core to lock.
+After=vaultd.socket vaultd.service
 PartOf=graphical-session.target
 
 [Service]
@@ -14,5 +15,8 @@ Restart=on-failure
 UMask=0077
 LimitCORE=0
 
+# Started with the user's services and not on first use: it is what locks
+# the store before the machine sleeps, whether or not a program has asked
+# for a secret yet. Where it shows a prompt is looked up when one is needed.
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target graphical-session.target

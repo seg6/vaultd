@@ -1,0 +1,32 @@
+# Lines for PAM service files, to open the vaultd store with the password
+# you log in with. Nothing here is read by PAM as it stands: copy the lines
+# into the files named below.
+#
+# Each line starts with "-" so a missing module is skipped without a word,
+# and is "optional" so nothing it does can fail a login. The module itself
+# answers PAM_IGNORE whatever happens.
+#
+# A login manager (/etc/pam.d/ly, gdm-password, sddm, login, ...): all
+# three, each after the lines of its kind that are already there. The
+# password line has to come after the module that changes the password
+# (pam_unix.so, often through "include"), so both passwords are known.
+
+-auth      optional  pam_vaultd.so
+-session   optional  pam_vaultd.so
+-password  optional  pam_vaultd.so
+
+# A screen locker (/etc/pam.d/swaylock, hyprlock, ...): the auth line only,
+# after what is there. Unlocking the screen then opens the store again
+# after a suspend locked it.
+#
+# -auth      optional  pam_vaultd.so
+#
+# /etc/pam.d/passwd needs nothing where it includes the same password
+# stack as the login manager's file. Where it does not, give it the
+# password line.
+#
+# Arguments, all optional:
+#   helper=/usr/bin/vaultctl   the program that talks to the core
+#   socket=PATH                the core's socket, if not the usual one
+#   timeout=5                  seconds the helper gets, 1 to 30
+#   debug                      say what happened in the system log
