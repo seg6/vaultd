@@ -19,7 +19,9 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git gcc libc6-dev libpam0g-dev \
-            dbus-daemon libsecret-tools python3-keyring
+            libxkbcommon-dev pkgconf \
+            dbus-daemon libsecret-tools python3-keyring \
+            sway wtype wl-clipboard libegl1 libgl1-mesa-dri
       - uses: actions/checkout@v4
       # The tests tell programs apart by who owns their files, and expect
       # not to be root.
@@ -35,8 +37,11 @@ jobs:
         run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo fmt --all --check'
       - name: Lint
         run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo clippy --workspace --all-targets --locked -- -D warnings'
+      # The prompt is shown in a sway of the tests' own, without a screen
+      # and drawn by the processor. Without sway those tests would pass
+      # unrun, so here they are told not to.
       - name: Test
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo test --workspace --locked'
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 cargo test --workspace --locked'
 
   dependencies:
     runs-on: ubuntu-24.04
