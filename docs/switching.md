@@ -14,9 +14,11 @@ says which keyring is running now.
 
 ## 1. Bring everything over
 
-Do this while the old keyring is still the one that runs.
+Do this while the old keyring is still the one that runs. The first line
+starts vaultd's core and nothing else: the old keyring keeps the name.
 
 ```sh
+systemctl --user enable --now vaultd.socket
 vaultctl init                           # once: a store, its password, its recovery code
 vaultctl import --from-secret-service
 ```
@@ -87,10 +89,10 @@ below go through them for each keyring.
 
 What follows was taken from each project's source and packaging as they
 stood in December 2026 (gnome-keyring 51.1, oo7 0.7.3, KDE Frameworks 6
-with `ksecretd`). The steps for the message bus were run on a bus of their
-own; the rest were not run for this guide, because none of these keyrings
-is installed where vaultd is developed. The check at the end of section 3
-is what says whether it worked. Everything here is done as your own user
+with `ksecretd`). The steps for the message bus, for oo7 and for
+gnome-keyring beside it were run on Fedora 45, there and back
+([compat.md](compat.md)). The check at the end of section 3 is what says
+whether it worked. Everything here is done as your own user
 and is undone by deleting the file or running the opposite command; only
 the PAM lines need root, and they can stay.
 
