@@ -103,7 +103,18 @@ impl Client {
         self.next_id += 1;
 
         let payload = frame::encode(&Request { id, call })?;
-        frame::send(self.sock.as_fd(), &payload, fd)?;
+        if let Err(err) = frame::send(self.sock.as_fd(), &payload, fd) {
+            // A core that turns a connection away says why and hangs up.
+            // The request then fails to go out, and the reason is still
+            // there to be read.
+            if let Ok(incoming) = self.recv()
+                && incoming.id == Some(0)
+                && let Some(body) = incoming.err
+            {
+                return Err(ClientError::Server(body));
+            }
+            return Err(err.into());
+        }
 
         loop {
             let incoming = self.recv()?;

@@ -375,8 +375,10 @@ fn a_process_that_opens_connections_without_end_runs_out_of_its_own() {
         assert!(answered(client) < AT_ONCE);
     }
     // This process has its share now, and is told so in words.
-    let Err(ClientError::Server(told)) = Client::connect(&daemon.socket, "test") else {
-        panic!("one connection too many was taken");
+    let told = match Client::connect(&daemon.socket, "test") {
+        Err(ClientError::Server(told)) => told,
+        Err(other) => panic!("turned away without a word: {other}"),
+        Ok(_) => panic!("one connection too many was taken"),
     };
     assert_eq!(told.code, ErrorCode::RateLimited);
     assert!(told.msg.contains("too many connections"), "{told:?}");
