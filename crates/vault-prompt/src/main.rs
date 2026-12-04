@@ -197,6 +197,27 @@ fn run() -> Result<ExitCode, String> {
 
 /// Connects to the core at `socket` as the prompt for the request that is
 /// waiting for one. `None` if none is.
+/// What the toolkit's error says, less where in the toolkit's source it
+/// was raised (`os error at <file>:<line>: <what>`). A path on the machine
+/// that built this program says nothing on the one that runs it.
+fn without_source(message: &str) -> String {
+    const MARK: &str = "os error at ";
+    let Some(start) = message.find(MARK) else {
+        return message.to_owned();
+    };
+    let rest = &message[start + MARK.len()..];
+    let located = rest.find(": ").filter(|end| {
+        rest[..*end]
+            .rsplit(':')
+            .next()
+            .is_some_and(|line| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+    });
+    match located {
+        Some(end) => format!("{}{}", &message[..start], &rest[end + 2..]),
+        None => message.to_owned(),
+    }
+}
+
 fn attach(socket: &Path) -> Result<Option<OwnedFd>, String> {
     let (mut client, _) = Client::connect(socket, "vault-prompt")
         .map_err(|err| format!("cannot reach the core at {}: {err}", socket.display()))?;
@@ -262,7 +283,8 @@ fn show_window(
     let ending = *ending.lock().expect("ending lock");
     match (shown, ending) {
         (Err(err), Ending::None) => {
-            eprintln!("vault-prompt: cannot show a window: {err}");
+            let why = without_source(&err.to_string());
+            eprintln!("vault-prompt: cannot show a window: {why}");
             ExitCode::from(EXIT_NO_DISPLAY)
         }
         _ => ExitCode::SUCCESS,
@@ -292,5 +314,30 @@ fn harden() {
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_source;
+
+    #[test]
+    fn an_error_is_shown_without_the_source_file_it_came_from() {
+        assert_eq!(
+            without_source(
+                "winit EventLoopError: os error at /home/builder/.cargo/registry/src/\
+                 index.crates.io-1949cf8c6b5b557f/winit-0.30.13/src/platform_impl/linux/\
+                 mod.rs:765: neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set."
+            ),
+            "winit EventLoopError: neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set."
+        );
+        // Anything else is left as it is.
+        for plain in [
+            "no EGL display",
+            "os error at a place that is no file: nothing",
+            "os error at ",
+        ] {
+            assert_eq!(without_source(plain), plain);
+        }
     }
 }

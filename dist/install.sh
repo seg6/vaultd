@@ -1,10 +1,9 @@
 #!/bin/sh
-# Installs what `cargo build --release` made, and the files that go with
-# it. The packages in dist/ call this; by hand it is, as root:
+# Installs what `dist/cargo.sh build --release` made, and the files that
+# go with it. The packages in dist/ call this; by hand it is, as root:
 #
 #     dist/install.sh &&
-#         setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd &&
-#         systemd-sysusers vaultd.conf
+#         setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
 #
 # The first half of what setcap is given makes the kernel start the core
 # closed to other programs of the same user. The second half gives no

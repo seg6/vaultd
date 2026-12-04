@@ -36,9 +36,11 @@ user is asked.
 %prep
 %autosetup
 
+# dist/cargo.sh keeps the directories of the machine this is built on out
+# of the binaries.
 %build
 export CARGO_TARGET_DIR=target
-cargo build --locked --release
+dist/cargo.sh build --locked --release
 
 %install
 DESTDIR=%{buildroot} PAMDIR=%{_libdir}/security CARGO_TARGET_DIR=target dist/install.sh
@@ -49,7 +51,7 @@ rm -r %{buildroot}%{_datadir}/doc/vaultd
 export CARGO_TARGET_DIR=target
 # The tests of the core and the protocol. The others want a message bus,
 # a PAM stack and a display of their own.
-cargo test --locked --release -p vaultd-proto -p vaultd --lib
+dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
 
 %files
 %license LICENSE

@@ -24,12 +24,12 @@ options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
-# The same for every step, so the tests reuse what the build made. The
-# last line keeps the directory this was built in out of the binaries.
+# The same for every step, so the tests reuse what the build made.
+# dist/cargo.sh keeps the directories of the machine this is built on out
+# of the binaries.
 _env() {
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir/$pkgname-$pkgver=."
 }
 
 prepare() {
@@ -41,7 +41,7 @@ prepare() {
 build() {
     cd "$pkgname-$pkgver"
     _env
-    cargo build --frozen --release
+    dist/cargo.sh build --frozen --release
 }
 
 check() {
@@ -49,7 +49,7 @@ check() {
     _env
     # The tests of the core and the protocol. The others want a message
     # bus, a PAM stack and a display of their own.
-    cargo test --frozen --release -p vaultd-proto -p vaultd --lib
+    dist/cargo.sh test --frozen --release -p vaultd-proto -p vaultd --lib
 }
 
 package() {

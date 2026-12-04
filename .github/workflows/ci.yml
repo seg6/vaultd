@@ -59,8 +59,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
+      # As the packages build it, and with what that is for looked at:
+      # no path of the machine it was built on in what gets installed.
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          dist/cargo.sh build --release --locked
+          for built in vaultd vaultctl vault-session vault-prompt libpam_vaultd.so; do
+            ! grep -a -q -e "$HOME" -e "$PWD" "target/release/$built"
+          done
       # Three users and a core that is none of the other two: the test
       # is told how it gets to be root here, and not to pass unrun.
       - name: The core as a user of its own

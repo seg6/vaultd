@@ -6,13 +6,15 @@ export CARGO_TARGET_DIR = target
 %:
 	dh $@ --without autoreconf
 
+# dist/cargo.sh keeps the directories of the machine this is built on
+# out of the binaries.
 override_dh_auto_build:
-	cargo build --locked --release
+	dist/cargo.sh build --locked --release
 
 # The tests of the core and the protocol. The others want a message bus, a
 # PAM stack and a display of their own.
 override_dh_auto_test:
-	cargo test --locked --release -p vaultd-proto -p vaultd --lib
+	dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
 
 override_dh_auto_install:
 	DESTDIR=$(CURDIR)/debian/vaultd PAMDIR=/usr/lib/$(DEB_HOST_MULTIARCH)/security \

@@ -203,10 +203,9 @@ By hand, with Rust 1.97 or newer and the headers of PAM and libxkbcommon
 installed (Ubuntu 26.04 has Rust as `cargo-1.97`; Debian 13 needs rustup):
 
 ```sh
-cargo build --release
+dist/cargo.sh build --release                     # cargo, with this machine's paths kept out of the result
 sudo dist/install.sh                              # see the top of the script for other prefixes
 sudo setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
-sudo systemd-sysusers vaultd.conf                 # the user the core runs as in system mode
 ```
 
 Either way nothing is turned on yet for anybody. As your own user:
@@ -332,7 +331,8 @@ versions refuse each other with the first message instead of guessing.
 | `dist/install.sh` | installs a release build and the files below |
 | `dist/arch`, `dist/fedora`, `dist/debian` | packaging |
 | `dist/systemd` | user units for the core's socket and the front end, and the system's units for a core that keeps a user's store |
-| `dist/vaultd-system`, `dist/sysusers` | the command that turns system mode on and off for a user, and the user the core then runs as |
+| `dist/vaultd-system` | the command that turns system mode on and off for a user |
+| `dist/cargo.sh` | cargo for a build that gets installed, without the build machine's paths in it |
 | `dist/dbus` | bus activation for the front end |
 | `dist/portal` | the portal backend's description and the setting that selects it |
 | `dist/pam` | the lines for PAM service files |
