@@ -8,9 +8,11 @@ a decision the first time, and is logged.
 The store is split in two. The core (`vaultd`) owns storage, keys, policy,
 grants and the audit log, and speaks a private protocol on a unix socket. A
 session front end (`vault-session`) translates the Secret Service D-Bus API
-to that protocol and tells the core which process sent each call. Today both
-run as the logged-in user; the core is written so it can move under its own
-system user later without a format or protocol change.
+to that protocol and tells the core which process sent each call. By
+default both run as the logged-in user. Root can have the core for a user
+run as a system user of its own instead (`vaultd-system`), which puts the
+store and the core out of reach of that user's programs; nothing else
+changes, the store's format and password included.
 
 See [docs/design.md](docs/design.md) for the design, the threat model and
 what is and is not claimed.
@@ -25,9 +27,11 @@ opens the store with the login password, and the store locks before the
 machine sleeps and at logout. A store can be backed up, restored, checked
 and written out in the clear ([docs/backup.md](docs/backup.md)), and what
 another keyring holds can be brought over
-([docs/switching.md](docs/switching.md)). There are no hardware keys yet.
-It has not had an external security audit and has not been through a trial
-yet: keep a backup of what you put in.
+([docs/switching.md](docs/switching.md)). The system can keep a user's
+store in the user's place (system mode, below); that is new and has run
+in tests and in a container, not yet on a desktop someone uses. There are
+no hardware keys yet. It has not had an external security audit and has
+not been through a trial yet: keep a backup of what you put in.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
@@ -46,8 +50,9 @@ Three things hold today, and each has a test named after it in
 - Permissions and policy cannot be made up, altered or moved from another
   store without the store's master key.
 
-The core runs as you, and so does everything it is meant to keep out. That
-puts these out of reach for now. A program running as you can still:
+By default the core runs as you, and so does everything it is meant to
+keep out. That puts these out of reach. A program running as you can
+still:
 
 - **Show a window that looks like the prompt** and take the password you
   type into it. On X11 it can also read the keys you type into the real
@@ -94,8 +99,31 @@ apart two programs inside one sandbox or one interpreter; a hardware key
 (there is none yet); a notice on the desktop when a secret is released
 (the record is marked, nothing pops up yet).
 
-[docs/design.md](docs/design.md) says which of these go away when the core
-runs under a user of its own.
+Some of these go away when root has the system keep your store
+(`sudo vaultd-system on "$USER"`, under Installing). The core for your
+store then runs as a system user, and its files and its socket are not
+yours to touch:
+
+| A program running as you can | Core as you | Core as a system user |
+|---|---|---|
+| show a window that looks like the prompt | yes | yes |
+| start a look-alike in the core's place, or listen where clients look | yes | no |
+| take `vault-session`'s name on the bus | yes | yes |
+| pass for another program over the bus or with a sandbox | yes | yes |
+| act through a program that has permission | yes | yes |
+| use a secret once it is out | yes | yes |
+| put an older copy of the database back, or delete it | yes | no |
+| copy the database and guess at the password elsewhere | yes | no |
+| rewrite the log in the database | yes | no |
+| keep you out with wrong guesses, dismiss questions | yes | yes |
+| stop the core | yes | no |
+| read the core's memory | if it was started without its file capability | no |
+
+What that leaves is the first rows: the password typed into the wrong
+window still opens everything, and a program is still told apart only as
+well as the bus and the sandboxes tell it apart. Section 12 of
+[docs/design.md](docs/design.md) has the reasoning, and what a core that
+was itself broken into could reach.
 
 ## Trying it
 
@@ -177,7 +205,8 @@ installed (Ubuntu 26.04 has Rust as `cargo-1.97`; Debian 13 needs rustup):
 ```sh
 cargo build --release
 sudo dist/install.sh                              # see the top of the script for other prefixes
-sudo setcap cap_ipc_lock+ep /usr/bin/vaultd
+sudo setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
+sudo systemd-sysusers vaultd.conf                 # the user the core runs as in system mode
 ```
 
 Either way nothing is turned on yet for anybody. As your own user:
@@ -201,6 +230,15 @@ in vaultd. [docs/guide.md](docs/guide.md) goes on from here: unlocking at
 login, what the prompt asks and when, backups, policy and what particular
 programs do.
 
+To have the system keep your store, at any time afterwards:
+
+```sh
+sudo vaultd-system on "$USER"      # and `off` to take it back
+```
+
+The store moves to `/var/lib/vaultd/<uid>` as it is and comes back locked;
+unlock it as before. `vaultd-system(8)` and the guide say more.
+
 What the pieces are for:
 
 - `vault-session` takes `org.freedesktop.secrets`, so no other keyring may
@@ -214,7 +252,9 @@ What the pieces are for:
   so other programs of the same user cannot attach to it or read its
   memory. The unit passes `--require-secure-exec`, and the core refuses to
   start without it. The core starts the `vault-prompt` that sits next to it
-  and no other.
+  and no other. The capability's second half gives nothing to a user who
+  starts the core; it is what lets the system's unit start it for system
+  mode.
 - For Flatpak apps that get their key through the portal, the line in
   `/usr/share/vaultd/vaultd-portals.conf` goes into your portal
   configuration; the file says where.
@@ -291,11 +331,13 @@ versions refuse each other with the first message instead of guessing.
 | `crates/pam-vaultd` | the PAM module that opens the store at login |
 | `dist/install.sh` | installs a release build and the files below |
 | `dist/arch`, `dist/fedora`, `dist/debian` | packaging |
-| `dist/systemd` | user units for the core's socket and the front end |
+| `dist/systemd` | user units for the core's socket and the front end, and the system's units for a core that keeps a user's store |
+| `dist/vaultd-system`, `dist/sysusers` | the command that turns system mode on and off for a user, and the user the core then runs as |
 | `dist/dbus` | bus activation for the front end |
 | `dist/portal` | the portal backend's description and the setting that selects it |
 | `dist/pam` | the lines for PAM service files |
 | `man` | manual pages |
+| `tests/system-mode.sh` | system mode on an installed machine, as root: on, tried, off |
 | `fuzz` | fuzz targets, a workspace of their own |
 | `docs/design.md` | design, threat model and decisions |
 | `docs/compat.md` | what real programs do with vaultd |
@@ -323,6 +365,13 @@ The PAM module is loaded by the real libpam (one that has
 module from this repository standing in for the one that asks for the
 password, so it needs no root and no file in `/etc`. logind is played by the
 test. No test opens a window or touches the session or system bus.
+
+System mode needs three users, so its tests
+(`crates/vaultd/tests/system.rs`) run in a user namespace where the machine
+gives out spare ids (`/etc/subuid`), or with `VAULTD_SYSTEM_TESTS=sudo`.
+Elsewhere they say that they were not run. What the units and
+`vaultd-system` do is tried by `tests/system-mode.sh`, which wants root and
+a machine to change: CI runs it.
 
 Reading another keyring is tested against a second vaultd on a bus of its
 own and against a stand-in keyring in the tests that can be locked, refuse

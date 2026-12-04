@@ -19,4 +19,7 @@ Nothing has been released yet. What will be the first release has:
   (`import --from-secret-service`) and a look over the install (`doctor`).
 - `pam_vaultd.so`: opening the store with the password someone logs in
   with.
+- System mode: `vaultd-system on USER`, as root, has a core that runs as a
+  system user keep that user's store, out of reach of the user's own
+  programs. `off` brings it back.
 - Store format 1 and backup format 1.

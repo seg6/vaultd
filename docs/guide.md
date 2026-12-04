@@ -257,6 +257,42 @@ run. In short:
   mount that its own launcher serves, so the file vaultd could look at
   proves nothing about what is running.
 
+## Having the system keep the store
+
+The core is one of your own programs unless root says otherwise. The
+kernel closes it to your other programs, but its files are yours and so is
+the unit that starts it: a program running as you can copy the encrypted
+store to guess at its password elsewhere, put an older copy back, or put
+something of its own where the core should be.
+
+```sh
+sudo vaultd-system on "$USER"
+```
+
+moves the store to `/var/lib/vaultd/<uid>` and has a core that runs as the
+system user `vaultd` keep it from then on, for you alone. Nothing you run
+can then read or change the files, stop or trace the core, or listen where
+your programs and the login look for it. You notice nothing else: the
+same password, items, permissions and log, the same commands. The store
+comes over locked; log in again or run `vaultctl unlock`. A session that
+is running carries on.
+
+```sh
+vaultctl status                    # says `mode: system`
+vaultctl doctor                    # looks at this arrangement instead of the other
+sudo vaultd-system status          # whose stores the system keeps
+sudo vaultd-system off "$USER"     # the store comes back into your home
+```
+
+What it does not change: the password typed into a window that only looks
+like the prompt still opens everything, and a program that already has a
+permission can still be used by another program of yours. The README has
+the two lists side by side.
+
+Backups work as before and are yours to make: `vaultctl export` asks the
+core, wherever it runs. A copy of the files themselves is root's to make
+once the system keeps them.
+
 ## When something is off
 
 ```sh
@@ -264,4 +300,5 @@ vaultctl doctor          # the install: who has the keyring's name, units, the c
 vaultctl check           # the store: every item reads back, the index and the log are whole
 vaultctl audit tail      # what was asked and how it was answered
 journalctl --user -u vaultd -u vault-session
+journalctl -u "vaultd@$(id -u)"    # the core, where the system keeps the store
 ```
