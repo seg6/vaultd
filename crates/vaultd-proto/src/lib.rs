@@ -67,10 +67,33 @@ pub fn item_misfit(
 }
 
 /// Socket the core listens on when it runs as the calling user.
-pub fn default_socket_path() -> std::path::PathBuf {
+pub fn user_socket_path() -> std::path::PathBuf {
     // SAFETY: getuid cannot fail and has no preconditions.
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from(format!("/run/user/{uid}/vaultd/core.sock"))
+}
+
+/// Socket of the core that keeps the store of user `uid` while running as
+/// a user of its own (system mode). The directory is root's, so what
+/// listens there was put there by root.
+pub fn system_socket_path(uid: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/run/vaultd/{uid}.sock"))
+}
+
+/// Where the calling user's core is: the system's socket for them if
+/// there is one, and the one in their own runtime directory otherwise.
+///
+/// In that order, and by looking only at the first: once root has turned
+/// system mode on for a user, nothing that user runs can answer in the
+/// core's place by listening where a client would look.
+pub fn default_socket_path() -> std::path::PathBuf {
+    use std::os::unix::fs::FileTypeExt;
+    // SAFETY: getuid cannot fail and has no preconditions.
+    let system = system_socket_path(unsafe { libc::getuid() });
+    match std::fs::symlink_metadata(&system) {
+        Ok(meta) if meta.file_type().is_socket() => system,
+        _ => user_socket_path(),
+    }
 }
 
 /// Fills `buf` from the kernel's random pool.
