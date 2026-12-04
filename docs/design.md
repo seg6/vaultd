@@ -130,6 +130,14 @@ Policy can match on channel. In user mode `direct` and `relayed` are
 self-declared and equally weak. The field exists so rules keep their meaning
 in system mode.
 
+On a relayed connection a request made for another process carries that
+process's pidfd; a request without one is made by the relay itself. The relay
+is named in the audit record. A relaying connection cannot `Authenticate` or
+`Init`, so one password never stands in for every program behind it.
+
+Every caller has to be a live process of the store's owner. A connection
+whose opener has exited is refused, whoever holds the socket now.
+
 ### 4.2 Subject record
 
 For every request that touches a secret the core builds a subject record from
@@ -197,12 +205,13 @@ returns at once and completes through an event.
 |---|---|---|
 | `Hello` | Version and channel negotiation. | |
 | `Status` | Store and collection lock state. | |
+| `Whoami` | The subject record the core built for the caller. | |
 | `Init` | Create the store; returns the recovery code once. | |
-| `Unlock` | Load the master key from a password or recovery code. | |
+| `Unlock` | Load the master key from a password or recovery code. Counts as `Authenticate` on a direct connection. | |
 | `Lock` | Drop all keys. | |
 | `Authenticate` | Prove knowledge of the store password on this connection. | |
 | `SetPassword` | Replace the password keyslot. | fresh password |
-| `ListCollections`, `CreateCollection` | | |
+| `ListCollections`, `CreateCollection` | | fresh password to take an alias that is in use |
 | `DeleteCollection`, `SetAlias` | | fresh password |
 | `Search` | Find items by attributes. | |
 | `ListItems`, `GetItem` | Item references and metadata. | |
@@ -214,8 +223,12 @@ returns at once and completes through an event.
 | `GetPolicy`, `SetPolicy` | | fresh password |
 | `AuditTail`, `AuditVerify` | Read the log; check its chain. | |
 
-"Fresh password" means a successful `Authenticate` on the same connection
-within the last 60 seconds.
+"Fresh password" means a successful `Authenticate` or `Unlock` on the same
+connection within the last 60 seconds. A lock ends it on every connection.
+
+Five wrong passwords or recovery codes within five minutes block further
+attempts until the oldest one ages out. Password checks run outside the
+core's lock, so a slow KDF never stalls other connections.
 
 Planned for the front end and prompter: `Subscribe`, `StartConsent`,
 `CancelConsent`, and events (`RequestCompleted`, `ItemChanged`, `Alarm`, ...).
@@ -334,6 +347,14 @@ Match keys: `subject.class`, `subject.package`, `subject.exe` (glob),
 `subject.app_id`, `object.collection`, `op`, `channel`. Actions: `allow`,
 `ask`, `deny`.
 
+- The keys that name an identity (`subject.package`, `subject.exe`,
+  `subject.app_id`) never match an `opaque` subject. Its executable path is
+  whatever its own mount namespace says, and an `allow` rule keyed on a path
+  must not be satisfiable that way.
+- `level = "touch"` is rejected until FIDO2 keyslots exist.
+- Storing a new item needs no consent, because it discloses nothing. A `deny`
+  rule on `write` still applies.
+
 Policy is stored inside the database as an authenticated blob and edited only
 through the core.
 
@@ -413,21 +434,35 @@ audit(seq, ts, record, mac)            -- mac = HMAC(AK, previous mac â€– seq â€
   with an older copy, undoing a revocation. System mode fixes this by file
   ownership.
 - **Deletion.** A same-user process can delete rows or the file. This is
-  denial of service, not disclosure.
+  denial of service, not disclosure. Deleting the stored policy brings back
+  the default rules, which allow nothing without the password; grants are
+  separate rows and are not affected.
+- **Lockout.** A same-user process can keep the password throttle tripped by
+  guessing wrong on purpose. Denial of service again; restarting the core
+  clears it.
 - **Blind index.** Someone holding the database and `service.key` can test
   guesses of attribute values offline. They learn nothing about labels or
   secrets.
 
 ## 9. Audit
 
-Every decision produces a record: time, event, subject (class, package,
+Every release or refusal of a secret, every change to an item, collection,
+alias, grant, policy or password, and every unlock or authentication attempt,
+successful or not, produces a record: time, event, subject (class, package,
 executable, digest, instance, parent chain), object ids, operation, outcome,
 consent level, grant id and channel. Records never contain labels or secrets.
+Searches and metadata reads are not logged.
+
+A secret is released only after its record has been written.
 
 - Records form an HMAC chain under AK, so edits and gaps are detectable.
   Because AK comes from SK, the log can be written while the store is locked.
 - Each record is also sent to the journal. Journal files are not writable by
   the user, so truncating the database log does not erase the copy.
+- In user mode SK is a file the user can read, so the chain catches accidents
+  and careless edits, not a same-user program that sets out to forge it. The
+  journal copy is the stronger record there.
+- The log is not pruned yet.
 
 Planned: alarms for decoy items and for sweeps (many distinct secrets read by
 one subject in a short time), and desktop notifications.
@@ -491,13 +526,13 @@ misuse through programs that hold grants.
 
 ## 13. Roadmap
 
-| Stage | Contents |
-|---|---|
-| Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` |
-| Desktop integration | `vault-session`, `vault-prompt`, import, PAM unlock |
-| Brokers | SSH agent served by the core, git and cloud credential helpers |
-| Hardware | FIDO2 keyslots, gesture collections, alarms, notifications |
-| System mode | dedicated UID, setgid helper |
+| Stage | Contents | State |
+|---|---|---|
+| Core and CLI | storage, password and recovery keyslots, protocol, caller inspection, grants, policy, audit, `vaultctl` | done |
+| Desktop integration | `vault-session`, `vault-prompt`, import, PAM unlock | next |
+| Brokers | SSH agent served by the core, git and cloud credential helpers | |
+| Hardware | FIDO2 keyslots, gesture collections, alarms, notifications | |
+| System mode | dedicated UID, setgid helper | |
 
 ## 14. Decisions
 
