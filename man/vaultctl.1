@@ -5,6 +5,8 @@ vaultctl \- command line of the vaultd secret store
 .B vaultctl
 .RB [ \-\-socket
 .IR PATH ]
+.RB [ \-\-owner
+.IR USER ]
 .RB [ \-\-password\-fd
 .IR FD ]
 .I command
@@ -35,6 +37,21 @@ The core's socket. The default is
 in system mode and
 .I /run/user/UID/vaultd/core.sock
 in user mode.
+.TP
+.BI \-\-owner " USER"
+As root, act on the store the system keeps for
+.IR USER ,
+given as a user name or number. vaultctl then talks to the socket on
+which a system mode core answers root,
+.IR /run/vaultd/UID.admin.sock .
+In system mode
+.BR export ,
+.BR import ,
+.B grant add
+and
+.B policy set
+work only this way (see
+.BR "SYSTEM MODE" ).
 .TP
 .BI \-\-password\-fd " FD"
 Read the store password from this file descriptor, one line for each
@@ -306,6 +323,25 @@ Replace the policy with the rules in a TOML file.
 Accept a file without rules. Only the built-in fallback is then left.
 The core asks for the password every time and remembers nothing.
 .RE
+.IP
+A rule has one of four actions:
+.RS
+.TP 12
+.B allow
+Let the program in without asking.
+.TQ
+.B ask
+Ask the user, unless a grant covers the request.
+.TQ
+.B ask\-always
+Ask the user every time. No standing grant counts, including the grant
+of the program that stored the item. An answer holds for one use. Such a
+rule applies wherever it stands in the list.
+.TQ
+.B deny
+Refuse. Such a rule applies wherever it stands in the list, and before
+any grant.
+.RE
 .SS The audit log
 .TP
 .BR "audit tail" " [" \-n " \fICOUNT\fR]"
@@ -400,6 +436,25 @@ or
 .TP
 .BR help " [\fICOMMAND\fR]"
 Show help for vaultctl or for a command.
+.SH SYSTEM MODE
+When the system keeps the store (see
+.BR vaultd\-system (8)),
+the core refuses four commands unless root runs them:
+.BR export ,
+.BR import ,
+.B grant add
+and
+.BR "policy set" .
+Root runs them with
+.BR \-\-owner :
+.PP
+.EX
+sudo vaultctl \-\-owner alice export /root/alice.vaultd
+sudo vaultctl \-\-owner alice policy set policy.toml
+.EE
+.PP
+vaultctl still asks for the store password. Root and the password are
+both needed. Every other command works as in user mode, without root.
 .SH FILES
 .TP
 .I /run/user/UID/vaultd/core.sock
@@ -409,6 +464,11 @@ The core's socket in user mode.
 The core's socket in system mode. vaultctl uses it when
 .I /var/lib/vaultd/UID
 or this socket exists, and then looks nowhere else.
+.TP
+.I /run/vaultd/UID.admin.sock
+The socket on which a system mode core answers root. vaultctl uses it
+with
+.BR \-\-owner .
 .SH EXIT STATUS
 .TP
 .B 0

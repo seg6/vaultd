@@ -92,6 +92,10 @@ the store stays locked and vaultd asks for the password on first use.
 After this, changing your login password with `passwd` changes the store
 password with it.
 
+In system mode a store password that differs from your login password
+is the recommended setup, and the store then stays locked at login. See
+[Use a separate store password](#use-a-separate-store-password).
+
 Some distributions need an extra step:
 
 | Where | What to do |
@@ -165,6 +169,12 @@ these.
 
 For anything else the program has to ask, and you see a prompt.
 
+A permission records which program vaultd took a request to come from.
+It does not wall your programs off from each other. A request that
+arrives over the message bus carries the name the bus gives it, and a
+program can borrow that name. For secrets that matter, have vaultd
+[ask every time](#ask-every-time).
+
 ### Answer a prompt
 
 The prompt names the program, by the name and path the system has for
@@ -223,6 +233,13 @@ vaultctl consent deny
 shortest lifetime on offer. While more than one request is waiting,
 `allow` and `deny` need the request id that `consent list` prints.
 
+In system mode an answer from a terminal lasts until the store locks at
+most. For a longer one, answer as root.
+
+```sh
+sudo vaultctl --owner "$USER" consent allow --for persistent
+```
+
 ### See and revoke permissions
 
 ```sh
@@ -244,6 +261,9 @@ vaultctl grant add --exe /usr/bin/gh --collection default --ops read
 `--exe` takes the program's executable. A launcher script does not work.
 Give `--item` an item id, or `--collection` an alias or id. Without
 `--ops` the program may read, write and delete.
+
+In system mode `grant add` is done as root. See
+[What takes root](#what-takes-root).
 
 ### Read the audit log
 
@@ -411,6 +431,9 @@ changed since, it undoes nothing.
 
 Make a backup before an upgrade, and keep one off this machine.
 
+In system mode `export` and `import` are done as root. See
+[Backups in system mode](#backups-in-system-mode).
+
 To write every secret in the clear, for leaving vaultd or for looking at
 what the store holds:
 
@@ -447,6 +470,9 @@ refused unless you pass `--allow-empty`. With no rules, only the
 built-in fallback is left: vaultd asks for the password every time and
 remembers nothing.
 
+In system mode `policy set` is done as root. See
+[What takes root](#what-takes-root).
+
 ### How vaultd applies the rules
 
 Policy is an ordered list of rules. For each request the core decides in
@@ -454,9 +480,12 @@ this order:
 
 1. If any matching rule has `action = "deny"`, the core refuses. This
    comes before any permission.
-2. If a permission covers the request, the core allows it.
-3. Otherwise the first matching rule decides.
-4. If no rule matches, the core asks for the password and lets the
+2. If any matching rule has `action = "ask-always"`, the core asks. This
+   also comes before any permission, wherever the rule stands in the
+   list.
+3. If a permission covers the request, the core allows it.
+4. Otherwise the first matching rule decides.
+5. If no rule matches, the core asks for the password and lets the
    answer hold for one read.
 
 ### Rule fields
@@ -476,9 +505,9 @@ left out matches everything. An empty list is an error.
 
 | Other field | Value | Meaning |
 |---|---|---|
-| `action` | `allow`, `ask` or `deny` | what the core does. Required. |
+| `action` | `allow`, `ask`, `ask-always` or `deny` | what the core does. Required. |
 | `level` | `password` | how you confirm an `ask`. `password` is the default and the only level this version accepts. |
-| `max_lifetime` | `once`, `process`, `session` or `persistent` | the longest an answer to an `ask` may hold. The default is `once`. |
+| `max_lifetime` | `once`, `process`, `session` or `persistent` | the longest an answer to an `ask` may hold. The default is `once`. Under `ask-always` an answer always holds for one use. |
 | `notify` | `true` or `false` | marks the record in the audit log. Nothing is shown on the desktop. |
 
 [design.md](design.md) section 7 describes each field in full.
@@ -536,6 +565,54 @@ to
 max_lifetime = "session"
 ```
 
+### Ask every time
+
+Put secrets that matter in a collection with an `ask-always` rule.
+vaultd then asks for every read of an item in it.
+
+A permission that stands can be borrowed. A request that arrives over
+the message bus is attributed to the program the bus names, and another
+program can take that name. Under `ask-always` no standing permission
+counts, including the permission of the program that stored the item. A
+borrowed permission releases nothing until you answer a prompt.
+
+Make the collection:
+
+```sh
+vaultctl collection create Bank --alias bank
+```
+
+Everything in it asks every time:
+
+```toml
+[[rule]]
+object.collection = ["bank"]
+action = "ask-always"
+```
+
+Or only requests that come through the front end ask every time. A
+program that talks to the core itself keeps its permissions:
+
+```toml
+[[rule]]
+object.collection = ["bank"]
+channel = ["relayed"]
+action = "ask-always"
+```
+
+An `ask-always` rule holds wherever it stands in the list. An `allow`
+rule above it does not get around it.
+
+What to expect:
+
+- The prompt offers "Once" and nothing longer.
+- Every read costs a prompt. A program that reads its secret at every
+  start, such as a browser or a mail client, prompts at every start.
+- `vaultctl` reads such an item as it reads any other, with the store
+  password.
+- Anyone who has the store password can answer the prompt. See
+  [Type the password only into the prompt](#type-the-password-only-into-the-prompt).
+
 ### Before you write a rule that names a program
 
 - Refuse by class or by collection, never by name. A rule on a package,
@@ -567,6 +644,7 @@ that were tested. In short:
 | Flatpak apps that go through the portal | They get their own key from vaultd once the portal is pointed at it. |
 | Programs that speak to KWallet directly (KDE's own, and Chromium and python-keyring on Plasma) | vaultd answers them once the front end runs with `--kwallet`. See below. |
 | AppImages | vaultd asks every time they start. |
+| A packaged program started with `LD_PRELOAD` or `LD_LIBRARY_PATH` at a library in your home directory | vaultd asks every time. `vaultctl whoami`, run the same way, shows the flag `injected-file`. Start the program without the library, or install the library where only root can write. |
 
 For a Flatpak app, the prompt says that the name is the sandbox's own
 claim.
@@ -629,8 +707,9 @@ it, for you alone. Nothing you run can then:
 - stop or trace the core,
 - listen where your programs and the login look for the core.
 
-Nothing else changes for you. The password, the items, the permissions,
-the audit log and the commands are the same.
+The password, the items, the permissions and the audit log are the
+same. Four commands now take root as well as the store password. See
+[What takes root](#what-takes-root).
 
 The store comes over locked. Log in again or run `vaultctl unlock`. A
 session that is running carries on.
@@ -651,20 +730,89 @@ sudo vaultd-system off "$USER"
 | `sudo vaultd-system status` | the users whose stores the system keeps |
 | `sudo vaultd-system off "$USER"` | the store moves back into your home |
 
+### What takes root
+
+In system mode the core refuses these commands unless root runs them:
+
+| Command | What it leaves behind |
+|---|---|
+| `vaultctl export`, with or without `--plain` or `--passphrase` | a copy of the store, SSH keys included |
+| `vaultctl import`, from a backup or from another keyring | items and permissions |
+| `vaultctl grant add` | a standing permission for a program |
+| `vaultctl policy set` | a changed policy |
+
+Run them with `sudo` and `--owner`, which takes your user name or
+number:
+
+```sh
+sudo vaultctl --owner "$USER" policy set policy.toml
+sudo vaultctl --owner "$USER" grant add --exe /usr/bin/gh --collection default --ops read
+```
+
+`vaultctl` still asks for the store password. Root and the password are
+both needed.
+
+Without `sudo` the core answers:
+
+```
+the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+```
+
+The store password is what a look-alike of the prompt collects. With
+this rule the password alone gives no copy of the store, no permission
+by path and no changed policy.
+
+To bring over another keyring with `vaultctl import
+--from-secret-service`, do it before you turn system mode on.
+
+### Use a separate store password
+
+In system mode, the recommended setup is a store password that differs
+from your login password. Programs that steal passwords ask for the
+login password. With a separate store password that gets them nothing
+from the store.
+
+```sh
+vaultctl passwd
+```
+
+The PAM module unlocks with the login password, so the store is no
+longer unlocked at login. The first use after login asks for the store
+password.
+
+Leave the `pam_vaultd.so` lines out of your PAM files, or take them out
+again. With them, every login tries the login password on a locked
+store, and the core counts that as a wrong password.
+
+You can also keep one password for both and have the store unlock at
+login. In user mode nothing changes.
+
 ### What system mode does not change
 
-- The password still opens everything. If you type it into a window that
-  only looks like the prompt, that program has the store.
+- The password alone still does two things. It unlocks the store and
+  reads the secrets it holds through a direct connection, as `vaultctl`
+  does. It answers a prompt in your place. An answer given that way
+  lasts until the store locks at most. If you type the password into a
+  window that only looks like the prompt, that program can do both.
 - A program that already has a permission can still be used by another
   program of yours.
+- A request that arrives over the message bus still carries a name that
+  a program can borrow.
 
 The [README](../README.md#security-model) lists what each mode gives.
 
 ### Backups in system mode
 
-Backups work as before, and you make them yourself. `vaultctl export`
-asks the core, wherever it runs. Once the system keeps the store, only
-root can copy the files themselves.
+In system mode root takes the backup. The store password is still
+asked.
+
+```sh
+sudo vaultctl --owner "$USER" export /root/backup.vaultd
+sudo vaultctl --owner "$USER" import /root/backup.vaultd
+```
+
+The file belongs to root. Only root can copy the store's files
+themselves.
 
 ## Troubleshoot
 

@@ -7,9 +7,16 @@ end, unlock, system mode, SSH keys and the helpers.
 
 `vaultd` is a secret store for the Linux desktop. It aims to replace
 gnome-keyring, oo7 and KWallet as the Secret Service provider. It adds
-three things those leave out. Every release of a secret is attributed to
-the program that asked. The first release to a program needs a decision.
-Every release is logged.
+what those leave out:
+
+- Attribution. Every release of a secret names the program that asked,
+  and the first release to a program needs a decision.
+- An audit log of every release.
+- In system mode, a store that is out of reach of the user's programs.
+- Keys that the core signs with and hands to no program.
+
+Grants and policy rest on that attribution. They do not separate the
+programs of one user from each other (section 4.3).
 
 The names `vaultd`, `vault-session`, `vault-prompt` and `vaultctl` are
 working names.
@@ -74,6 +81,16 @@ Malware that runs as the same user can still do the following.
   source of a program's identity (section 4.3).
 
 Section 12 lists which of these system mode removes.
+
+### What holds in both modes
+
+Anything that arrives over the message bus is attribution only, in both
+modes. A program can borrow the name the bus gives another program, and
+with the name that program's standing grants (section 4.3).
+
+Items that matter belong in a collection with an `ask-always` rule
+(section 7). A borrowed grant then releases nothing until the user
+answers a prompt.
 
 ## 2. Goals and non-goals
 
@@ -227,11 +244,47 @@ A process can name another process as the writer only with
 only inside a user namespace it created, and a process in such a
 namespace is `opaque`.
 
+**One connection, one program**
+
+A connection also belongs to the program that its process ran when the
+core greeted it.
+
+The kernel names the process that wrote a request. The core looks at
+that process when it handles the request, which can be later. Without a
+further check a process could write its requests and then exec a program
+that holds a grant, and the core would find that program. A child that
+kept the socket would read the answer.
+
+The core prevents this in three steps:
+
+- The reply to `Hello` carries a random value, `token`. The client's
+  next request must be `Confirm` with that value. The core handles
+  nothing else before it.
+- When it greets, the core notes the executable the process runs, by
+  device and inode.
+- The core ends the connection when a later request finds the process
+  running another executable.
+
+A request written ahead cannot contain the value. A program that was
+exec'd into does not send it.
+
+Where the core cannot read the executable of a process, it notes that.
+The connection ends when a later request finds an executable the core
+can read.
+
+One case remains. A program that holds a grant and copies its input to a
+descriptor it was handed can be made to write requests. An example is a
+program started with the connection as its standard output. This is
+acting through a program that holds a grant, which section 1 lists.
+
 **Who is answered**
 
 Every caller has to be a live process of the store's owner. This holds
-in system mode as well, where the core itself runs as another user. The
-core does not answer root either.
+in system mode as well, where the core itself runs as another user. On
+this socket the core does not answer root either.
+
+In system mode the core has one more socket, where it answers root and
+nobody else (12.3).
 
 ### 4.2 Subject record
 
@@ -260,7 +313,40 @@ from a pidfd. It never accepts a PID.
 | `sandboxed` | Runs inside a Flatpak instance, or in the unit snapd starts an installed snap's programs in. | engine + app id |
 | `user-binary` | Executable under a path the user can write. | digest + path |
 | `interpreter` | Interpreter, shell or generic secret/bus tool. | process instance |
-| `opaque` | Could not be inspected, is being traced, runs a deleted executable, lives in a foreign mount or user namespace, or runs a file from a file system that a program serves (FUSE). | process instance |
+| `opaque` | Could not be inspected, is being traced, runs a deleted executable, lives in a foreign mount or user namespace, runs a file from a file system that a program serves (FUSE), or has code loaded that is not the system's (see below). | process instance |
+
+**Loaded code**
+
+A `package` or `system` program is the file it was started from and the
+libraries of the system. The core reads `/proc/<pid>/maps` and looks at
+every file the process has mapped as executable.
+
+| Finding | Flag | Result |
+|---|---|---|
+| A file that is neither the program nor under a root-owned chain | `injected-file` | `opaque` |
+| A deleted file that was not in a root-owned directory | `library-deleted` | `opaque` |
+| The list cannot be read, is longer than 4 MiB, or does not show the program | `maps-unreadable` | `opaque` |
+| A deleted file that was in a root-owned directory | none | unchanged |
+
+The last row is a system library that an upgrade replaced. Every
+long-running program has those after an update.
+
+This catches `LD_PRELOAD`, `LD_LIBRARY_PATH` and `LD_AUDIT` that point
+at the user's files. `whoami` shows the flags.
+
+It is not applied to `sandboxed` subjects, whose paths belong to another
+mount namespace. It is not applied to `user-binary` subjects either.
+Their identity is the digest of a file the user chose to run, and they
+load libraries from beside themselves as a rule.
+
+It does not catch:
+
+- code put in with `ptrace` between two requests and removed again,
+- code in anonymous or memfd memory. Every program that compiles as it
+  runs has such memory, and so does everything that draws with OpenGL,
+- code a program loads from the user's files by its own design, such as
+  plugins,
+- a library reached through a root-owned path.
 
 **Packages**
 
@@ -276,7 +362,8 @@ find out who a caller is.
 | pacman | yes |
 | dpkg | yes |
 | rpm with a SQLite database (Fedora, RHEL 9 and later) | yes |
-| rpm with another database format (openSUSE) | no |
+| rpm with an `ndb` database (openSUSE) | yes |
+| rpm with a Berkeley DB database | no |
 
 Where the core understands no database, an installed program is `system`
 and its grants are tied to its digest.
@@ -326,6 +413,12 @@ On the core's socket a program cannot be taken for another (4.1).
 Everywhere else the core relies on what another party says. Three of
 those sources can be made to say what a program wants.
 
+Anything that arrives over the message bus is therefore attribution
+only, in both modes. The record says which program the bus named. A
+standing grant for that program is something another program can borrow.
+An `ask-always` rule keeps a borrowed grant from releasing anything
+without a prompt (section 7).
+
 What applies to all three:
 
 - None of them helps a program that only asks for secrets.
@@ -368,9 +461,11 @@ limits what a sandbox identity can do:
 
 **The front end is a program of the user's**
 
-Someone else can start the installed `vault-session` with a library
-preloaded into it, or point it at a message bus that someone else runs.
-It then tells the core whatever it is made to.
+Someone else can point the installed `vault-session` at a message bus
+that someone else runs. It then tells the core whatever it is made to.
+A copy started with a library of the user's preloaded into it is
+`opaque` (4.2) and is not accepted as a front end. Code put into it by
+other means is not seen.
 
 **Control groups and units**
 
@@ -409,9 +504,12 @@ The core never delays a response for user interaction. Anything
 interactive returns at once and completes through an event.
 
 Request ids start at 1. A response with id 0 means the core is ending
-the connection, and it carries the reason. The reason is either too many
-connections or a request from a process the connection does not belong
-to.
+the connection, and it carries the reason:
+
+- too many connections,
+- a request from a process the connection does not belong to,
+- a greeting that was not confirmed,
+- a process that runs another program than the one the core greeted.
 
 ### 5.2 Errors
 
@@ -424,9 +522,28 @@ without searching for it first.
 
 ### 5.3 Methods
 
+**Handshake**
+
+A connection starts with two requests.
+
+| Step | Request | Reply |
+|---|---|---|
+| 1 | `Hello { version, channel, client }` | `Hello { version, mode, state, token }` |
+| 2 | `Confirm { token }` | `Done` |
+
+- The protocol version is 2. The core refuses a `Hello` with another
+  version.
+- `token` is a random value. `Confirm` has to carry it back, and the
+  core handles no other request before it (4.1).
+- The client in `vaultd-proto` does both steps when it connects. A
+  program that uses it needs no code for the handshake.
+
+**Requests**
+
 | Method | Purpose | Consent |
 |---|---|---|
-| `Hello` | Version and channel negotiation. | |
+| `Hello` | Version and channel negotiation. The reply carries `token`. | |
+| `Confirm` | Returns the `token` of the greeting. Must be the second request. | |
 | `Status` | Store and collection lock state. | |
 | `Whoami` | The subject record the core built for the caller. | |
 | `Init` | Create the store. Returns the recovery code once. | |
@@ -446,12 +563,13 @@ without searching for it first.
 | `SshGenerate` | Have the core make an SSH key. Returns its public half. | fresh password |
 | `SshList` | The SSH keys the core holds: label, public half, fingerprint. | |
 | `ListGrants`, `RevokeGrant` | | fresh password |
-| `AddGrant` | Let a program, named by the path of its executable, use an item or a collection without being asked. Direct channel only. | fresh password |
-| `GetPolicy`, `SetPolicy` | | fresh password |
+| `AddGrant` | Let a program, named by the path of its executable, use an item or a collection without being asked. Direct channel only. | fresh password, and root in system mode (12.3) |
+| `GetPolicy` | | fresh password |
+| `SetPolicy` | | fresh password, and root in system mode (12.3) |
 | `AuditTail`, `AuditVerify` | Read the audit log. Check its chain. | |
 | `Check` | Read every row back and list what does not hold up. Changes nothing. | fresh password |
-| `Export` | Write a backup, or everything in the clear, into the file whose descriptor comes with the request. Direct channel only. | fresh password |
-| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request. The file is an encrypted backup with its passphrase, or the same contents in the clear. Direct channel only. | fresh password |
+| `Export` | Write a backup, or everything in the clear, into the file whose descriptor comes with the request. Direct channel only. | fresh password, and root in system mode (12.3) |
+| `Import` | Add what a backup holds and the store does not, from the file whose descriptor comes with the request. The file is an encrypted backup with its passphrase, or the same contents in the clear. Direct channel only. | fresh password, and root in system mode (12.3) |
 | `Subscribe` | Receive store events on this connection. | |
 | `StartConsent` | Ask the user to unlock the store, or for access to items. Returns a ticket at once. | |
 | `GetConsent` | A ticket's state, while it waits and for a minute after. | |
@@ -523,7 +641,8 @@ A consent reaches the core in one of two ways.
 Inline (implemented): a client with a terminal calls `Authenticate` with
 the password. For the next 60 seconds that connection satisfies
 password-level consent. This is sound in user mode because a program
-that knows the password can already decrypt the database.
+that knows the password can already decrypt the database. In system mode
+the password alone does less (12.3, 12.4).
 
 Prompted: a client calls `StartConsent` and gets a ticket back at once.
 The core queues the request and starts `vault-prompt` with one end of a
@@ -552,6 +671,9 @@ The prompt offers every lifetime up to the shortest of these three:
 
 For a packaged, system or sandboxed program the prompt preselects "until
 the store locks". For anything else it preselects the shortest choice.
+
+For an item under an `ask-always` rule the prompt offers `once` and
+nothing longer (section 7).
 
 **Requests on a locked store**
 
@@ -708,11 +830,12 @@ A grant says that a subject may perform certain operations on an object.
      keep a grant (section 15).
    - A second `AddGrant` for the same program and object widens the
      grant the first one made.
+   - In system mode the core accepts `AddGrant` from root only (12.3).
 
 ## 7. Policy
 
 Policy decides what happens when no grant matches. It is an ordered list
-of rules.
+of rules. Two actions, `deny` and `ask-always`, come before grants.
 
 ### Evaluation
 
@@ -720,9 +843,13 @@ For an operation on an item, the core takes the first step that applies:
 
 1. A matching rule with `action = "deny"` gives `denied`. Any matching
    deny rule counts, wherever it stands in the list.
-2. A matching grant gives `granted`.
-3. The first matching rule gives its action.
-4. The built-in default is `ask` at `password` level, longest lifetime
+2. A matching rule with `action = "ask-always"` gives `ask`. Any
+   matching `ask-always` rule counts, wherever it stands in the list. A
+   rule above it that allows does not get around it. No standing grant
+   counts (see [Asking every time](#asking-every-time)).
+3. A matching grant gives `granted`.
+4. The first matching rule gives its action.
+5. The built-in default is `ask` at `password` level, longest lifetime
    `once`.
 
 ### Default policy
@@ -763,7 +890,7 @@ notify = true
 | `op` | |
 | `channel` | |
 
-Actions are `allow`, `ask` and `deny`.
+Actions are `allow`, `ask`, `ask-always` and `deny`.
 
 Identity keys and `opaque` subjects:
 
@@ -790,7 +917,54 @@ Other notes:
   `deny` rule on `write` still applies.
 
 The policy is stored inside the database as an authenticated blob. It is
-edited only through the core.
+edited only through the core. In system mode the core accepts a new
+policy from root only (12.3).
+
+### Asking every time
+
+Anything that arrives over the message bus is attributed to the program
+the bus names, and a program can borrow that name (section 4.3). A
+standing grant is therefore something a program can borrow. Every item
+has one, for the program that stored it.
+
+Under a rule with `action = "ask-always"` no standing grant counts,
+including the grant of the program that stored the item. The core allows
+an operation in two cases only:
+
+- A prompt was answered for it. The answer leaves a `once` grant for
+  that process, and the next use consumes it.
+- The caller gave the store password on the same direct connection, as
+  `vaultctl` does.
+
+The prompt offers `once` and nothing longer. The rule's `max_lifetime`
+has no effect.
+
+Everything in the collection with the alias `bank` asks every time:
+
+```toml
+[[rule]]
+object.collection = ["bank"]
+action = "ask-always"
+```
+
+The same for requests that arrive through the front end only. A program
+that talks to the core itself keeps its grants:
+
+```toml
+[[rule]]
+object.collection = ["bank"]
+channel = ["relayed"]
+action = "ask-always"
+```
+
+Limits:
+
+- Every read costs a prompt. A program that reads its secret at every
+  start, such as a browser or a mail client, prompts at every start.
+- The prompt names the program the bus names. A borrowed name shows in
+  the prompt as the program it was borrowed from.
+- Whoever has the store password can answer the prompt, or read the item
+  over a direct connection (12.4).
 
 ### Metadata
 
@@ -1226,8 +1400,9 @@ caller share a single unlock prompt. The portal can withdraw a request
 by closing its handle.
 
 The attacker can reach the session bus, so everything that arrives on
-this path is attribution-grade in both modes. Secrets that need more
-belong in a gesture-protected collection or behind a broker endpoint.
+this path is attribution only, in both modes. Secrets that need more
+belong in a collection with an `ask-always` rule (section 7).
+Collections that need a hardware gesture are planned (8.1).
 
 ### 10.2 Reading another keyring
 
@@ -1462,8 +1637,9 @@ two modes as plain files.
 |---|---|---|
 | Core runs as | the user | a system user that belongs to this store alone (`vaultd-<uid>`), one core for each store owner (`vaultd@<uid>.service`), started by its socket |
 | Socket | `/run/user/<uid>/vaultd/core.sock`, in a directory owned by the user | `/run/vaultd/<uid>.sock`, in a directory owned by root. The socket itself is owned by the store's owner, mode 0600 |
+| Socket for root | none | `/run/vaultd/<uid>.admin.sock` (12.3) |
 | Data | `~/.local/share/vaultd/` | `/var/lib/vaultd/<uid>/`, mode 0700, owned by that system user |
-| Who is answered | the user | the store's owner and nobody else, root included |
+| Who is answered | the user | the store's owner and nobody else, root included. On the socket for root, root and nobody else |
 | Native clients | `direct` channel | the same |
 | Front end | the user's, `relayed` channel | the same |
 | Prompt program | started by the core | started by the front end, connects to the core (5.5) |
@@ -1523,6 +1699,7 @@ do in user mode (section 1).
 | What the program could do | Why it no longer can |
 |---|---|
 | Copy the encrypted store, or the service key | The files belong to another user, in a directory the program cannot enter. An offline guess at the password needs them. |
+| With the store password, take a copy of the store, give a program a standing grant, or change the policy | The core accepts these requests from root only (12.3). |
 | Roll the store back, put back an old row, delete the store | The same. |
 | Stop, pause or trace the core, or read its memory | The core is a process of another user. The program can send it no signals, cannot trace it and sees nothing of it in `/proc`. |
 | Stand in for the core | See below. |
@@ -1538,18 +1715,62 @@ A program cannot stand in for the core for these reasons:
 - The units in the user's service manager carry a condition and do not
   start.
 
-### 12.3 What it leaves
+### 12.3 What takes root
 
-- The password is still everything. A program that draws a window like
-  the prompt and gets the password typed into it can then ask the core
-  for whatever it likes. The prompt runs as the user, where the display
-  is, and a program of the user's can watch or replace it. This ends
-  when consent can be a touch on a hardware key that the core talks to
-  itself.
+The store password is what a look-alike of the prompt collects. In
+system mode four requests take root as well as the password. The core
+refuses them unless they come from root, on a socket made for that.
+
+| Request | Command | What it leaves behind |
+|---|---|---|
+| `AddGrant` | `vaultctl grant add` | a standing grant for a program named by path |
+| `SetPolicy` | `vaultctl policy set` | a changed policy |
+| `Export` | `vaultctl export`, encrypted or with `--plain` | a copy of the store, SSH keys included |
+| `Import` | `vaultctl import`, from a backup or from another keyring | items, and grants from a backup |
+
+The socket is `/run/vaultd/<uid>.admin.sock`. The socket unit lists it,
+and a core started without the unit makes it. The core checks who
+connects and answers only uid 0 there. Root still has to give the store
+password. Both are needed.
+
+```sh
+sudo vaultctl --owner alice export /root/alice.vaultd
+sudo vaultctl --owner alice policy set policy.toml
+```
+
+Anywhere else the core answers these requests with `denied` and this
+message:
+
+```
+the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+```
+
+User mode has no such socket, and the password is enough there.
+
+### 12.4 What it leaves
+
+- The password. A program that draws a window like the prompt and gets
+  the password typed into it can still do the following.
+  - Read the secrets the store holds, through a direct connection that
+    authenticates with the password, while the store is unlocked. The
+    password also unlocks the store.
+  - Answer a prompt in the user's place with `AnswerConsent`. That
+    includes a request the program made for itself. What such an answer
+    gives ends when the store locks: `AnswerConsent` gives no lifetime
+    longer than `session` unless it comes in on root's socket. The
+    prompt itself can still give `persistent`, and it runs where a
+    program of the user's can reach it.
+
+  It cannot take a copy of the store, give a program a standing grant by
+  path, or change the policy (12.3). The prompt runs as the user, where
+  the display is, and a program of the user's can watch or replace it.
+  This ends when consent can be a touch on a hardware key that the core
+  talks to itself.
 - Identity is as good as its source (4.3). The message bus still names
   whoever opened a connection. A sandbox's identity is still
-  self-declared. The front end is still a program of the user's that can be started with a
-  library preloaded into it.
+  self-declared. The front end is still a program of the user's that can
+  be pointed at another bus. Anything that arrives
+  over the message bus is attribution only.
 - A program that holds a grant can be used. Another program of the same
   user can trace it, or change what it loads, and ask in its name.
 - The bus name. The front end can be pushed off
@@ -1560,7 +1781,7 @@ A program cannot stand in for the core for these reasons:
   longer possible.
 - Root.
 
-### 12.4 A core that was broken into
+### 12.5 A core that was broken into
 
 Suppose a request makes the core do what it was not written to do. Such
 a core has the following.
@@ -1595,14 +1816,15 @@ it.
 `tests/system-mode.sh` turns the mode on for two users and tries each of
 these as one core's user against the other's.
 
-### 12.5 Limits
+### 12.6 Limits
 
 - The core cannot inspect a caller that runs under a group other than
   the owner's group (`newgrp`, `sg`). Such a caller is `opaque`.
   `--owner-group` names the group if it is not the one in the user
   database.
 - The core does not answer a program that runs as a user other than the
-  owner. This includes a setuid program.
+  owner. This includes a setuid program. The one exception is root on
+  the socket for root (12.3).
 - System mode is tested on Arch (Linux 7.3, systemd 262). It is untested
   on a machine with SELinux enforcing, with `/proc` mounted with
   `hidepid=`, and with a home directory on a network file system.
@@ -1660,6 +1882,16 @@ The core identifies the caller as on its own socket. The kernel names
 the process on the other end, and the core inspects it again for each
 request. That process is `ssh`, `git`'s `ssh-keygen`, or whatever else
 opened the socket.
+
+A connection belongs to one program here too. The agent protocol has
+nothing that a client sends back, so there is no greeting to confirm.
+The core notes the program when it reads the first message of a
+connection, and ends the connection when the program changes.
+
+One gap remains. A process that writes its first message and becomes
+another program before the core reads it is taken for that program. The
+window is short and a client cannot stretch it, because the agent's
+answers are small and the core writes them with a time limit.
 
 **Signing**
 

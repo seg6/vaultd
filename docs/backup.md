@@ -22,6 +22,9 @@ All four commands ask for the store password first, whatever
 permissions the caller already has. A backup holds every secret of every
 program, and an import can bring back permissions.
 
+In system mode root runs `export` and `import`. See
+[Backups in system mode](#backups-in-system-mode).
+
 ## What the files hold
 
 | | Backup | Plain export |
@@ -66,6 +69,36 @@ What you can rely on:
 - The export is one reading of the store. If a program stores an item
   while `export` runs, that item is in the backup completely or not at
   all.
+
+## Backups in system mode
+
+In system mode the core refuses `export` and `import` unless root runs
+them. This covers every form: the encrypted backup, `--passphrase`,
+`--plain` and `import --from-secret-service`. `check` is not affected.
+
+Run the commands with `sudo` and `--owner`, which takes the user name or
+number of the store's owner:
+
+```sh
+sudo vaultctl --owner alice export /root/alice.vaultd
+sudo vaultctl --owner alice import /root/alice.vaultd
+sudo vaultctl --owner alice export --plain /root/alice.json
+```
+
+`vaultctl` still asks for the store password. Root and the password are
+both needed. The file belongs to root.
+
+Without root the core answers:
+
+```
+the system keeps this store, and this is done as root: sudo vaultctl --owner USER ...
+```
+
+The store password is what a look-alike of the prompt collects. A backup
+holds every secret and the SSH keys, so in system mode the password
+alone does not get one.
+
+User mode is unchanged. You make backups as yourself.
 
 ## Restore a backup
 

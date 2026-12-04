@@ -27,11 +27,14 @@ vaultctl audit tail                  # which program read what, and why it was a
   program is ever given the key.
 - **Audit log.** Every decision is recorded. A record that was changed or
   removed from the middle shows up in `vaultctl audit verify`.
-- **Per-program permissions.** A program reads what it stored without
-  being asked. For anything else you get a prompt that names the program,
-  and you choose how long the permission lasts. This stops programs that
-  ask the keyring for everything. A program that sets out to borrow
-  another program's permission can do so.
+- **Attribution.** vaultd knows which program asks. A program reads what
+  it stored without being asked. For anything else you get a prompt that
+  names the program, and you choose how long the permission lasts. This
+  stops programs that ask the keyring for everything. A program that sets
+  out to borrow another program's permission can do so, so permissions
+  do not separate your programs from each other.
+- **Rules that ask every time.** A policy rule can make vaultd ask for
+  every read of a collection, whatever permissions exist.
 - **git credential helper**, and `vaultctl run` to start a command with
   secrets in its environment.
 - **Unlock at login** through a PAM module. The store locks before sleep
@@ -40,8 +43,9 @@ vaultctl audit tail                  # which program read what, and why it was a
 - **Import** from any keyring that speaks the Secret Service.
 - **System mode.** Root can run the core for your store as a separate
   system user. Your own programs can then no longer copy the store, stop
-  the core, or erase the log. This is the setup with the strongest
-  guarantees.
+  the core, or erase the log. A backup, a permission given by path and a
+  policy change then take root as well as the store password. This is
+  the setup with the strongest guarantees.
 
 ## Status
 
@@ -56,6 +60,16 @@ Hardware keys (FIDO2, TPM) are not supported yet.
 
 Read this before you rely on vaultd. [docs/design.md](docs/design.md) has
 the full threat model.
+
+vaultd gives you four things:
+
+- Attribution. It knows which program asked for a secret.
+- An audit log of every release.
+- In system mode, a store that is out of reach of your programs.
+- SSH keys that are used without being handed out.
+
+Permissions are built on attribution. They do not wall your programs off
+from each other.
 
 ### What vaultd guarantees
 
@@ -90,6 +104,8 @@ separate system user (`sudo vaultd-system on "$USER"`).
 | use a secret once a program has it | yes | yes |
 | put an older copy of the database back, or delete it | yes | no |
 | copy the database and guess the password offline | yes | no |
+| with the store password, export the store, give a program a permission by path, or change the policy | yes | no |
+| with the store password, read secrets or answer a prompt | yes | yes |
 | rewrite the audit log in the database | yes | no |
 | lock you out with wrong guesses, or dismiss prompts | yes | yes |
 | stop the core | yes | no |
@@ -110,17 +126,27 @@ Notes on the rows:
   sandbox, and any program can build a sandbox that claims any name. The
   prompt marks such names. Either way the program gets only what the other
   program was already allowed, never anything that still needs your
-  password.
+  password. Anything that arrives over the message bus is therefore
+  attribution only, in both modes.
 - **Acting through a permitted program.** A program can attach to another
-  one, preload a library into it, start it with different settings, or run
-  as its extension. vaultd asks shells, Python and Node every time for this
-  reason. It does not do that for browsers or Electron apps.
-  `vault-session` can be abused the same way: a copy started with a
-  preloaded library, or on a private bus, speaks for any program it is told
-  to.
+  one, start it with different settings, or run as its extension. vaultd
+  asks shells, Python and Node every time for this reason. It does not do
+  that for browsers or Electron apps. A packaged program that has a
+  library from a directory you can write to loaded into it, as with
+  `LD_PRELOAD`, loses its identity and is asked every time. Code put into
+  a running program by other means is not seen. `vault-session` on a
+  private bus speaks for any program it is told to.
 - **Old database.** Restoring an older copy undoes a revocation or a policy
   change. Deleting the stored policy restores the default rules, which
   allow nothing without the password.
+- **The store password.** A look-alike of the prompt collects it. In
+  system mode `vaultctl export`, `vaultctl import`, `vaultctl grant add`
+  and `vaultctl policy set` take root as well, so the password alone
+  gives no copy of the store. In both modes the password alone reads the
+  secrets the store holds, through a direct connection, while the store
+  is unlocked. It also answers a prompt in your place. In user mode that
+  can leave a permission that lasts. In system mode it lasts until the
+  store locks, and anything longer is given at the prompt or by root.
 - **Offline guessing** runs at the speed Argon2id allows. With the database
   and `service.key`, a program can also test guesses of an item's
   attributes. That reveals nothing about secrets.
@@ -132,6 +158,21 @@ Notes on the rows:
 Also out of scope: attacks by root or the kernel, and telling apart two
 programs inside one sandbox or one interpreter. When a secret is released
 the record is marked, but no desktop notification appears yet.
+
+### Secrets that matter
+
+Put them in a collection with an `ask-always` rule. vaultd then asks for
+every read, and a borrowed permission releases nothing until you answer
+a prompt.
+
+```toml
+[[rule]]
+object.collection = ["bank"]
+action = "ask-always"
+```
+
+The cost is a prompt for every read. The guide shows how to
+[set it up](docs/guide.md#ask-every-time).
 
 ## Requirements
 
@@ -216,7 +257,7 @@ use vaultd.
 | SSH keys in the store | Run `vaultctl ssh generate`, then point `ssh` at the socket that `vaultctl ssh socket` prints. |
 | git passwords in the store | `git config --global credential.helper vaultd` |
 | Answers for programs that use KWallet | Copy three files from `/usr/share/vaultd/`. |
-| System mode | `sudo vaultd-system on "$USER"`, and `off` to undo it. The store moves to `/var/lib/vaultd/<uid>` unchanged and comes back locked. |
+| System mode | `sudo vaultd-system on "$USER"`, and `off` to undo it. The store moves to `/var/lib/vaultd/<uid>` unchanged and comes back locked. A store password different from your login password is recommended there. |
 
 [docs/guide.md](docs/guide.md) covers each of these. `vaultd-system(8)`
 covers system mode.
@@ -225,6 +266,14 @@ The PAM module cannot fail or delay a login. If anything goes wrong, the
 store stays locked and vaultd asks on first use. Once the module is set
 up, changing your login password with `passwd` changes the store password
 too.
+
+In system mode the recommended setup is a store password that differs
+from your login password. Programs that steal passwords ask for the
+login password, and it then opens nothing in the store. The cost is that
+the store is not unlocked at login, so the first use after login asks.
+The guide has the
+[steps](docs/guide.md#use-a-separate-store-password). In user mode
+nothing changes.
 
 ## Try it without installing
 

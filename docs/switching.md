@@ -83,6 +83,11 @@ You can run `import` again at any time. It adds only what the store does
 not have yet from that keyring. It never changes an item that is already
 in the store.
 
+These steps are for user mode. In system mode the core refuses `import`
+and `grant add` unless root runs them (see
+[What takes root](guide.md#what-takes-root)). Import the old keyring
+first and turn system mode on afterwards.
+
 ### What comes over
 
 - The old keyring's default collection (GNOME's "Login", the default

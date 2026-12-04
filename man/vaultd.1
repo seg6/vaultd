@@ -6,8 +6,9 @@ vaultd \- the core of the vaultd secret store
 .RI [ options ]
 .SH DESCRIPTION
 .B vaultd
-is the core of the store. It keeps the keys, decides which program may
-read which secret, and records every decision in the audit log.
+is the core of the store. It keeps the keys, works out which program
+makes each request, and records every decision in the audit log. It
+signs with the SSH keys it holds and gives them to no program.
 .PP
 The core listens on a unix socket and never connects to a message bus.
 Programs reach it through
@@ -31,6 +32,16 @@ be inspected at all. A program reads an item it stored without the user
 being asked. For any other item the core asks the user, who answers with
 the store password at
 .BR vault\-prompt (1).
+.PP
+This is attribution. It does not separate the programs of one user from
+each other. A program that sets out to borrow another program's grant
+can do so, in particular over the message bus. A policy rule with the
+action
+.B ask\-always
+makes the core ask for every use of an item, whatever grants exist.
+.PP
+A connection belongs to the program that opened it. The core ends a
+connection when its process runs another executable.
 .SH OPTIONS
 .TP
 .BI \-\-socket " PATH"
@@ -61,7 +72,9 @@ Keep the store in this directory. The default is
 .TP
 .BI \-\-owner " UID"
 Keep the store of this user while running as another user (system mode).
-The core answers only that user's programs. This option needs
+The core answers only that user's programs. On one more socket,
+.I /run/vaultd/UID.admin.sock
+by default, it answers root and nobody else. This option needs
 .B \-\-data\-dir
 and the capabilities
 .B CAP_SETUID
@@ -150,8 +163,15 @@ signal or trace the core,
 .IP \(bu
 put a socket where clients look for the core.
 .PP
-Everything else stays the same, including the store's format and its
-password.
+The store's format and its password stay the same.
+.PP
+A system mode core refuses four requests unless root makes them, on the
+socket
+.IR /run/vaultd/UID.admin.sock :
+writing a backup or a plain export, importing, giving a program a grant
+by the path of its executable, and replacing the policy. Root has to
+give the store password as well. See
+.BR vaultd\-system (8).
 .PP
 To see which programs call it, a few threads of a system mode core read
 files as the store's owner does. The capabilities
@@ -202,6 +222,9 @@ The core's socket in system mode.
 .TP
 .I /run/vaultd/UID.ssh\-agent.sock
 The SSH agent socket in system mode.
+.TP
+.I /run/vaultd/UID.admin.sock
+The socket on which a system mode core answers root.
 .SH ENVIRONMENT
 .TP
 .BR LISTEN_PID ", " LISTEN_FDS

@@ -41,8 +41,9 @@ starts the core when it is needed. The core answers only
 on a socket in a directory that belongs to root. The user's own core no
 longer starts.
 .IP
-Nothing else changes for the user. The password, the items, the grants,
-the audit log and the commands stay the same.
+The password, the items, the grants and the audit log stay the same.
+Four commands then take root (see
+.BR "WHAT TAKES ROOT" ).
 .IP
 If the user has no store yet, the store is created in
 .I /var/lib/vaultd/UID
@@ -80,11 +81,58 @@ There is a store in both places. Remove one of them first.
 For
 .BR on ,
 a core of the user's own is still running. Stop it first.
+.SH WHAT TAKES ROOT
+The store password is what a look-alike of the prompt collects. In
+system mode the core refuses these commands unless root runs them:
+.TP
+.B vaultctl export
+A backup or a plain export. Either is a copy of the store, SSH keys
+included.
+.TP
+.B vaultctl import
+From a backup or from another keyring.
+.TP
+.B vaultctl grant add
+A standing grant for a program named by the path of its executable.
+.TP
+.B vaultctl policy set
+A new policy.
+.PP
+The core answers root on a separate socket,
+.IR /run/vaultd/UID.admin.sock ,
+and answers nobody else there. Root still has to give the store
+password. Both are needed.
+.PP
+.EX
+sudo vaultctl \-\-owner alice export /root/alice.vaultd
+sudo vaultctl \-\-owner alice policy set policy.toml
+.EE
+.PP
+Without root the core answers "the system keeps this store, and this is
+done as root: sudo vaultctl \-\-owner USER ...".
+.SH STORE PASSWORD
+The recommended setup in system mode is a store password that differs
+from the user's login password. Programs that steal passwords ask for
+the login password, and with a separate store password that gets them
+nothing from the store. The user sets it with
+.BR "vaultctl passwd" .
+.PP
+The cost is that the store is not unlocked at login.
+.BR pam_vaultd (8)
+unlocks with the login password, so the first use after login asks for
+the store password.
+.PP
+One password for both, with unlock at login, remains possible.
 .SH LIMITS
 System mode does not change the following.
 .IP \(bu 2
-The password still unlocks everything. A program that gets the user to
-type it into a window made to look like the prompt has the store.
+The password alone still unlocks the store and reads the secrets it
+holds, through a direct connection that authenticates with it. It also
+answers a prompt in the user's place. What such an answer gives ends
+when the store locks. A program that gets the user to type the password
+into a window made to look like the prompt can do both.
+.IP \(bu
+Anything that arrives over the message bus is attribution only.
 .IP \(bu
 The core tells programs apart no better than the message bus and the
 sandboxes do.
@@ -109,6 +157,9 @@ The socket of that user's core.
 .TP
 .I /run/vaultd/UID.ssh\-agent.sock
 The SSH agent socket of that user's core.
+.TP
+.I /run/vaultd/UID.admin.sock
+The socket on which that user's core answers root.
 .TP
 .I /etc/sysusers.d/vaultd\-UID.conf
 The declaration of the system user that the core runs as.

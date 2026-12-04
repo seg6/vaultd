@@ -12,12 +12,17 @@ below.
 
 ### Added
 
-- `vaultd`, the core. It keeps the store and decides which program may
-  read which secret.
+- `vaultd`, the core. It keeps the store, attributes every request to
+  the program that made it, and records every release of a secret.
 - Consent with the store password when a program asks for a secret it
   did not store.
 - Grants, which let a program keep access without being asked again.
-- An access policy, written as TOML.
+- A policy, written as TOML.
+- The policy action `ask-always`. Under it vaultd asks for every use of
+  an item, and no standing grant counts.
+- A packaged program that has a library from a directory the user can
+  write to loaded into it, as with `LD_PRELOAD`, loses its identity and
+  is asked every time.
 - An audit log of every decision. A record that was changed or taken out
   of the middle shows in `vaultctl audit verify`.
 - `vault-session`, the freedesktop.org Secret Service front end. Existing
@@ -35,6 +40,13 @@ below.
 - System mode. `vaultd-system on USER`, run as root, has a core that
   runs as a system user keep that user's store, out of reach of the
   user's programs. `vaultd-system off USER` moves the store back.
+- In system mode `vaultctl export`, `vaultctl import`, `vaultctl grant
+  add` and `vaultctl policy set` take root as well as the store
+  password. The core answers root on `/run/vaultd/<uid>.admin.sock`.
+- `vaultctl --owner USER`, for root to act on the store the system keeps
+  for a user.
+- A connection to the core belongs to one program. The core ends it when
+  its process runs another executable. The core protocol is version 2.
 - SSH keys. The core holds Ed25519 keys and works as an SSH agent. It
   signs for the programs you allow and gives the key to none.
 - `vaultctl ssh generate` to make a key in the store, and `vaultctl ssh
