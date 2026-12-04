@@ -5,6 +5,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backup::{Exported, Imported};
+
 use crate::{Id, Secret};
 
 /// Attribute name to value, as Secret Service clients use to find items.
@@ -67,12 +69,18 @@ pub enum Call {
     CancelConsent(ById),
     ListConsents,
     AnswerConsent(AnswerConsent),
+    Check,
+    Export(Export),
+    Import(Import),
 }
 
 impl Call {
     /// Method name as it appears on the wire and in the audit log.
     pub fn name(&self) -> &'static str {
         match self {
+            Call::Check => "Check",
+            Call::Export(_) => "Export",
+            Call::Import(_) => "Import",
             Call::Hello(_) => "Hello",
             Call::Status => "Status",
             Call::Whoami => "Whoami",
@@ -128,6 +136,9 @@ pub enum Reply {
     AuditVerify(AuditVerifyReply),
     Consent(ConsentInfo),
     Consents(Vec<ConsentInfo>),
+    Check(CheckReply),
+    Exported(Exported),
+    Imported(Imported),
 }
 
 /// Something the core tells a connection without being asked.
@@ -295,6 +306,44 @@ pub struct Authenticate {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SetPassword {
     pub password: Secret,
+}
+
+// --- backup and check ------------------------------------------------------
+
+/// Writes everything the store holds into the regular file whose
+/// descriptor comes with the request. Needs the password presented on this
+/// connection a moment ago, and the direct channel.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Export {
+    /// What the backup is encrypted under. Without one the contents are
+    /// written in the clear, as CBOR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<Secret>,
+}
+
+/// Reads a backup from the regular file whose descriptor comes with the
+/// request and adds what the store does not have. Same conditions as
+/// [`Export`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Import {
+    pub passphrase: Secret,
+    /// Bring back standing permissions as well.
+    pub grants: bool,
+}
+
+/// What `Check` found. It reads every row and changes none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckReply {
+    pub ok: bool,
+    /// The format of the store on disk.
+    pub format: u32,
+    pub collections: u64,
+    pub items: u64,
+    pub grants: u64,
+    pub audit_records: u64,
+    /// One line for each thing that is wrong. Empty when `ok`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 // --- collections and items -------------------------------------------------

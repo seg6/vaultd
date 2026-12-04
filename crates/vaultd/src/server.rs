@@ -157,11 +157,16 @@ fn converse(
                 subject,
                 pidfd: fd.as_fd(),
                 relayer: Some(&peer_subject),
+                file: None,
             },
             None => Caller {
                 subject: &peer_subject,
                 pidfd: peer,
                 relayer: None,
+                file: match session.channel() {
+                    Channel::Direct => request.fd.as_ref().map(|fd| fd.as_fd()),
+                    Channel::Relayed => None,
+                },
             },
         };
 

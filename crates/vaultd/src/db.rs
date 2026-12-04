@@ -303,6 +303,26 @@ impl Db {
         }
     }
 
+    /// What SQLite itself finds wrong with the file. Empty when nothing.
+    pub fn self_check(&self) -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        let lines = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for line in lines {
+            let line = line?;
+            if line != "ok" {
+                problems.push(format!("the database file: {line}"));
+            }
+        }
+        let mut stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            problems.push(format!("a row in {table} refers to a row that is gone"));
+        }
+        Ok(problems)
+    }
+
     /// Starts a transaction, or joins the one that is open. Every `begin`
     /// is followed by one [`Db::end`].
     pub fn begin(&self) -> Result<()> {
@@ -513,6 +533,15 @@ impl Db {
             .optional()?)
     }
 
+    /// Every alias in the cache, sorted by name.
+    pub fn aliases(&self) -> Result<Vec<(String, Id)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, collection_id FROM aliases ORDER BY name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, id_at(r, 1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn aliases_of(&self, collection: &Id) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -642,6 +671,15 @@ impl Db {
             params![&tag[..], collection.map(|id| id.as_bytes().to_vec())],
             |r| Ok((id_at(r, 0)?, id_at(r, 1)?)),
         )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The index tags stored for an item, sorted.
+    pub fn item_tags(&self, item: &Id) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM attr_tags WHERE item_id = ?1 ORDER BY tag")?;
+        let rows = stmt.query_map([item.as_bytes()], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -92,6 +92,9 @@ pub struct Caller<'a> {
     pub pidfd: BorrowedFd<'a>,
     /// The connection's own peer, when it forwards for someone else.
     pub relayer: Option<&'a Subject>,
+    /// A descriptor that came with the request on the direct channel: the
+    /// file a backup is written to or read from.
+    pub file: Option<BorrowedFd<'a>>,
 }
 
 pub struct Core {
@@ -111,8 +114,8 @@ pub(crate) struct Inner {
 pub(crate) struct State {
     pub(crate) vault: Vault,
     pub(crate) grants: Grants,
-    policy: Policy,
-    audit: Audit,
+    pub(crate) policy: Policy,
+    pub(crate) audit: Audit,
     pub(crate) failures: VecDeque<Instant>,
     /// Bumped on every lock, so a password presented before it stops counting.
     epoch: u64,
@@ -210,7 +213,7 @@ impl Cx<'_> {
         record
     }
 
-    fn require_fresh(&self) -> Result<()> {
+    pub(crate) fn require_fresh(&self) -> Result<()> {
         if self.fresh {
             Ok(())
         } else {
@@ -291,7 +294,7 @@ impl Inner {
     }
 
     /// Measured outside the state lock: it runs the KDF a few times.
-    fn kdf(&self) -> KdfParams {
+    pub(crate) fn kdf(&self) -> KdfParams {
         *self.kdf.get_or_init(|| crypto::calibrate(KDF_TARGET_MS))
     }
 
@@ -332,6 +335,8 @@ impl Inner {
                 self.present(session, caller, Credential::Password(auth.password), false)
             }
             Call::AnswerConsent(answer) => self.answer_consent(session, caller, answer),
+            Call::Export(export) => self.export(session, caller, export),
+            Call::Import(import) => self.import(session, caller, import),
             other => {
                 let reply = self.lock().handle(session, caller, other);
                 // The queue of consent requests may have changed.
@@ -433,7 +438,7 @@ impl State {
 
     /// Writes a record that a change depends on: inside [`State::atomically`]
     /// the change is undone when its record cannot be written.
-    fn record(&self, record: AuditRecord) -> Result<()> {
+    pub(crate) fn record(&self, record: AuditRecord) -> Result<()> {
         self.audit.append(&self.vault, &record)
     }
 
@@ -819,6 +824,7 @@ impl State {
             }
             Call::AuditTail(tail) => Ok(Reply::Audit(self.audit.tail(&self.vault, tail.count)?)),
             Call::AuditVerify => Ok(Reply::AuditVerify(self.audit.verify(&self.vault)?)),
+            Call::Check => self.check(&cx).map(Reply::Check),
 
             Call::Subscribe => {
                 let sink = &cx.session.sink;
@@ -837,7 +843,9 @@ impl State {
             | Call::Unlock(_)
             | Call::Authenticate(_)
             | Call::SetPassword(_)
-            | Call::AnswerConsent(_) => Err(Error::Internal(
+            | Call::AnswerConsent(_)
+            | Call::Export(_)
+            | Call::Import(_) => Err(Error::Internal(
                 "request routed to the wrong handler".into(),
             )),
         }

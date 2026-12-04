@@ -1,0 +1,809 @@
+//! Backups, restoring from them, and the check that reads everything back.
+//!
+//! The server runs inside the test process, so the calling subject is the
+//! test binary itself, in every store a test starts: a program that stored
+//! something in one store is the same program to the store it is restored
+//! into.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use vaultd::consent::Settings;
+use vaultd::core::{Config, Core};
+use vaultd::crypto::KdfParams;
+use vaultd::server;
+use vaultd_proto::*;
+
+struct Daemon {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl Daemon {
+    fn start(name: &str) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("vaultd-backup-{name}-{}", Id::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s");
+        let core = Core::open(
+            &dir.join("data"),
+            Config {
+                kdf: Some(KdfParams::TESTING),
+                journal: false,
+                audit_keep: None,
+                consent: Settings::default(),
+            },
+        )
+        .unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || server::serve(listener, Arc::new(core)));
+        Daemon { dir, socket }
+    }
+
+    fn connect(&self) -> Client {
+        Client::connect(&self.socket, "test").unwrap().0
+    }
+
+    /// A store with the given password and the connection that created it,
+    /// on which the password counts as just presented.
+    fn initialised(name: &str, password: &str) -> (Daemon, Client, Id) {
+        let daemon = Daemon::start(name);
+        let mut client = daemon.connect();
+        let reply = client
+            .call(Call::Init(Init {
+                password: Secret::from(password),
+            }))
+            .unwrap();
+        let Reply::Init(init) = reply else {
+            panic!("unexpected reply: {reply:?}");
+        };
+        (daemon, client, init.default_collection)
+    }
+
+    /// A new, empty file for a backup to go into.
+    fn file(&self, name: &str) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(self.dir.join(name))
+            .unwrap()
+    }
+
+    /// A second connection to the database file, to damage it with.
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.join("data/store.db")).unwrap()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn attrs(pairs: &[(&str, &str)]) -> Attrs {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<BTreeMap<_, _>>()
+}
+
+fn add(client: &mut Client, collection: &str, label: &str, about: Attrs, secret: &[u8]) -> Id {
+    match client
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias(collection.into()),
+            label: label.into(),
+            attrs: about,
+            secret: Secret::new(secret.to_vec()),
+            content_type: "application/octet-stream".into(),
+            replace: false,
+        }))
+        .unwrap()
+    {
+        Reply::Item(item) => item.id,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn failure(result: Result<Reply, ClientError>) -> ErrorBody {
+    match result {
+        Err(ClientError::Server(body)) => body,
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+fn export(
+    client: &mut Client,
+    file: &File,
+    passphrase: Option<&str>,
+) -> Result<Exported, ErrorBody> {
+    let call = Call::Export(Export {
+        passphrase: passphrase.map(Secret::from),
+    });
+    match client.call_with_fd(call, Some(file.as_fd())) {
+        Ok(Reply::Exported(exported)) => Ok(exported),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn import(
+    client: &mut Client,
+    file: &File,
+    passphrase: &str,
+    grants: bool,
+) -> Result<Imported, ErrorBody> {
+    let call = Call::Import(Import {
+        passphrase: Secret::from(passphrase),
+        grants,
+    });
+    match client.call_with_fd(call, Some(file.as_fd())) {
+        Ok(Reply::Imported(imported)) => Ok(imported),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(ClientError::Server(body)) => Err(body),
+        Err(other) => panic!("transport failed: {other}"),
+    }
+}
+
+fn check(client: &mut Client) -> CheckReply {
+    match client.call(Call::Check).unwrap() {
+        Reply::Check(found) => found,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn authenticate(client: &mut Client, password: &str) {
+    client
+        .call(Call::Authenticate(Authenticate {
+            password: Secret::from(password),
+        }))
+        .unwrap();
+}
+
+fn everything(mut file: &File) -> Vec<u8> {
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    bytes
+}
+
+fn audited(client: &mut Client, event: &str) -> Vec<AuditRecord> {
+    match client
+        .call(Call::AuditTail(AuditTail { count: 1000 }))
+        .unwrap()
+    {
+        Reply::Audit(entries) => entries
+            .into_iter()
+            .map(|entry| entry.record)
+            .filter(|record| record.event == event)
+            .collect(),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+/// One item as a client sees it.
+#[derive(PartialEq)]
+struct Item {
+    id: Id,
+    about: ItemMeta,
+    secret: Vec<u8>,
+    content_type: String,
+}
+
+impl std::fmt::Debug for Item {
+    /// A failed comparison prints both sides; megabytes of secret would
+    /// bury the difference.
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = &self.secret[..self.secret.len().min(16)];
+        write!(
+            out,
+            "Item {{ {} {:?} {} {} bytes starting {shown:?} }}",
+            self.id,
+            self.about,
+            self.content_type,
+            self.secret.len()
+        )
+    }
+}
+
+/// One collection as a client sees it.
+#[derive(Debug, PartialEq)]
+struct Collection {
+    id: Id,
+    label: Option<String>,
+    metadata: MetadataMode,
+    aliases: Vec<String>,
+    created: i64,
+    modified: i64,
+    items: Vec<Item>,
+}
+
+/// Everything a backup is meant to carry, read the way a client reads it.
+#[derive(Debug, PartialEq)]
+struct Picture {
+    collections: Vec<Collection>,
+    /// Standing permissions, without the counters of their use.
+    grants: Vec<String>,
+    policy: String,
+}
+
+/// Takes the picture of a store. Secrets are read on a connection that has
+/// not presented the password, so they come out only where a standing
+/// permission of this program allows it.
+fn picture(daemon: &Daemon, password: &str) -> Picture {
+    let mut reader = daemon.connect();
+    let Reply::Collections(listed) = reader.call(Call::ListCollections).unwrap() else {
+        panic!("no collections");
+    };
+    let mut collections = Vec::new();
+    for info in listed {
+        let Reply::Items(refs) = reader
+            .call(Call::ListItems(ListItems {
+                collection: CollectionRef::Id(info.id),
+            }))
+            .unwrap()
+        else {
+            panic!("no items");
+        };
+        let mut items = Vec::new();
+        for item in refs {
+            let Reply::Secret(secret) = reader.call(Call::GetSecret(ById { id: item.id })).unwrap()
+            else {
+                panic!("no secret");
+            };
+            items.push(Item {
+                id: item.id,
+                about: item.meta.expect("the owner sees what it stored"),
+                secret: secret.secret.expose().to_vec(),
+                content_type: secret.content_type,
+            });
+        }
+        items.sort_by_key(|item| item.id.to_string());
+        assert_eq!(items.len() as u64, info.items);
+        let mut aliases = info.aliases;
+        aliases.sort();
+        collections.push(Collection {
+            id: info.id,
+            label: info.label,
+            metadata: info.metadata,
+            aliases,
+            created: info.created,
+            modified: info.modified,
+            items,
+        });
+    }
+    collections.sort_by_key(|collection| collection.id.to_string());
+
+    let mut admin = daemon.connect();
+    authenticate(&mut admin, password);
+    let Reply::Grants(grants) = admin.call(Call::ListGrants).unwrap() else {
+        panic!("no grants");
+    };
+    let mut grants: Vec<String> = grants
+        .into_iter()
+        .map(|grant| {
+            format!(
+                "{} {:?} {:?} {:?} {:?} {:?} {:?} {}",
+                grant.id,
+                grant.subject,
+                grant.object,
+                grant.ops,
+                grant.level,
+                grant.lifetime,
+                grant.origin,
+                grant.created
+            )
+        })
+        .collect();
+    grants.sort();
+    let Reply::Policy(policy) = admin.call(Call::GetPolicy).unwrap() else {
+        panic!("no policy");
+    };
+    Picture {
+        collections,
+        grants,
+        policy: format!("{policy:?}"),
+    }
+}
+
+/// A policy that is not the built-in one.
+fn a_policy() -> Policy {
+    let mut rule = Rule {
+        subject: SubjectRule::default(),
+        object: ObjectRule::default(),
+        op: Some(vec![Op::Delete]),
+        channel: None,
+        action: Action::Ask,
+        level: Some(Level::Password),
+        max_lifetime: Some(Lifetime::Once),
+        notify: false,
+    };
+    rule.object.collection = Some(vec!["work".into()]);
+    Policy { rules: vec![rule] }
+}
+
+/// A store with a bit of everything in it.
+fn a_store(name: &str) -> (Daemon, Client) {
+    let (daemon, mut client, _default) = Daemon::initialised(name, "pw");
+    client
+        .call(Call::CreateCollection(CreateCollection {
+            label: "Wörk ☂".into(),
+            metadata: MetadataMode::Open,
+            alias: Some("work".into()),
+        }))
+        .unwrap();
+    add(
+        &mut client,
+        "default",
+        "Mail",
+        attrs(&[("service", "mail"), ("user", "ada")]),
+        b"hunter2",
+    );
+    add(&mut client, "default", "", Attrs::new(), b"");
+    add(
+        &mut client,
+        "work",
+        "A key that is not text",
+        attrs(&[("kind", "key"), ("ключ", "значение")]),
+        &[0, 159, 146, 150, 255, 10, 13],
+    );
+    // More than fits into one frame, all together.
+    for part in 0..4u8 {
+        add(
+            &mut client,
+            "work",
+            &format!("Large {part}"),
+            attrs(&[("part", &part.to_string())]),
+            &vec![part; 300 * 1024],
+        );
+    }
+    client
+        .call(Call::SetPolicy(SetPolicy { policy: a_policy() }))
+        .unwrap();
+    (daemon, client)
+}
+
+#[test]
+fn a_backup_restores_a_store_item_for_item() {
+    let (source, mut client) = a_store("round-trip");
+    let original = picture(&source, "pw");
+    assert_eq!(original.collections.len(), 2);
+    assert_eq!(original.grants.len(), 7);
+
+    let backup = source.file("backup.vaultd");
+    let wrote = export(&mut client, &backup, Some("a passphrase")).unwrap();
+    assert_eq!(
+        wrote,
+        Exported {
+            collections: 2,
+            items: 7,
+            grants: 7,
+        }
+    );
+    let bytes = everything(&backup);
+    assert!(bytes.starts_with(b"VAULTD-BACKUP\n"));
+    assert!(bytes.len() > 1024 * 1024);
+    for secret in [&b"hunter2"[..], b"Mail", b"service"] {
+        assert!(
+            !bytes.windows(secret.len()).any(|window| window == secret),
+            "the backup shows {:?}",
+            String::from_utf8_lossy(secret)
+        );
+    }
+
+    // Another store, with another password and a default collection of its
+    // own, hears about what arrives.
+    let (target, mut admin, made_by_init) = Daemon::initialised("round-trip-target", "other");
+    let mut listener = target.connect();
+    listener.call(Call::Subscribe).unwrap();
+    let done = import(&mut admin, &backup, "a passphrase", true).unwrap();
+    assert_eq!(
+        done,
+        Imported {
+            collections_added: 2,
+            collections_kept: 0,
+            collections_removed: 1,
+            items_added: 7,
+            items_kept: 0,
+            grants_added: 7,
+            policy_restored: true,
+        }
+    );
+
+    let restored = picture(&target, "other");
+    assert_eq!(restored, original);
+    assert!(
+        restored
+            .collections
+            .iter()
+            .all(|collection| collection.id != made_by_init)
+    );
+    let found = check(&mut admin);
+    assert!(found.ok, "{:?}", found.problems);
+    assert_eq!((found.collections, found.items, found.grants), (2, 7, 7));
+
+    let mut created = 0;
+    let mut removed = Vec::new();
+    while let Some(event) = listener
+        .next_event(Some(Duration::from_millis(200)))
+        .unwrap()
+    {
+        match event {
+            Event::ItemCreated(_) => created += 1,
+            Event::CollectionDeleted(by) => removed.push(by.id),
+            _ => {}
+        }
+    }
+    assert_eq!(created, 7);
+    assert_eq!(removed, [made_by_init]);
+
+    // A second time there is nothing left to do.
+    let again = import(&mut admin, &backup, "a passphrase", true).unwrap();
+    assert_eq!(
+        again,
+        Imported {
+            collections_kept: 2,
+            items_kept: 7,
+            ..Imported::default()
+        }
+    );
+    assert_eq!(picture(&target, "other"), original);
+
+    // Both sides have it on record.
+    assert_eq!(audited(&mut client, "Export").len(), 1);
+    let records = audited(&mut admin, "Import");
+    assert_eq!(records.len(), 2);
+    assert!(
+        records[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("7 items")),
+        "{:?}",
+        records[0].detail
+    );
+
+    // And what was restored survives a lock, like anything else.
+    admin.call(Call::Lock).unwrap();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("other")),
+        }))
+        .unwrap();
+    assert_eq!(picture(&target, "other"), original);
+}
+
+#[test]
+fn a_store_that_moved_on_gets_back_what_it_lost_and_keeps_its_changes() {
+    let (daemon, mut client, _default) = Daemon::initialised("moved-on", "pw");
+    let changed = add(
+        &mut client,
+        "default",
+        "Changed",
+        attrs(&[("n", "1")]),
+        b"old",
+    );
+    let deleted = add(
+        &mut client,
+        "default",
+        "Deleted",
+        attrs(&[("n", "2")]),
+        b"lost",
+    );
+    let backup = daemon.file("backup.vaultd");
+    export(&mut client, &backup, Some("pw")).unwrap();
+
+    client
+        .call(Call::UpdateItem(UpdateItem {
+            id: changed,
+            label: Some("Changed since".into()),
+            attrs: None,
+            secret: Some(Secret::from("new")),
+            content_type: None,
+        }))
+        .unwrap();
+    client.call(Call::DeleteItem(ById { id: deleted })).unwrap();
+    let added = add(
+        &mut client,
+        "default",
+        "Added",
+        attrs(&[("n", "3")]),
+        b"later",
+    );
+    client
+        .call(Call::SetPolicy(SetPolicy { policy: a_policy() }))
+        .unwrap();
+
+    // Without the permissions, the item that comes back belongs to nobody.
+    let done = import(&mut client, &backup, "pw", false).unwrap();
+    assert_eq!(
+        done,
+        Imported {
+            collections_kept: 1,
+            items_added: 1,
+            items_kept: 1,
+            ..Imported::default()
+        }
+    );
+    let secret = |client: &mut Client, id| match client.call(Call::GetSecret(ById { id })) {
+        Ok(Reply::Secret(reply)) => Ok(reply.secret.expose().to_vec()),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(err) => Err(failure(Err(err)).code),
+    };
+    let mut stranger = daemon.connect();
+    assert_eq!(secret(&mut stranger, changed).unwrap(), b"new");
+    assert_eq!(secret(&mut stranger, added).unwrap(), b"later");
+    assert_eq!(secret(&mut stranger, deleted), Err(ErrorCode::NeedsConsent));
+    assert_eq!(secret(&mut client, deleted).unwrap(), b"lost");
+
+    // With them, its owner has it back. The policy the store has stays.
+    client.call(Call::DeleteItem(ById { id: deleted })).unwrap();
+    let done = import(&mut client, &backup, "pw", true).unwrap();
+    assert_eq!((done.items_added, done.grants_added), (1, 1));
+    assert!(!done.policy_restored);
+    assert_eq!(secret(&mut stranger, deleted).unwrap(), b"lost");
+    let Reply::Policy(policy) = client.call(Call::GetPolicy).unwrap() else {
+        panic!("no policy");
+    };
+    assert_eq!(format!("{policy:?}"), format!("{:?}", a_policy()));
+    let found = check(&mut client);
+    assert!(found.ok, "{:?}", found.problems);
+}
+
+#[test]
+fn everything_in_the_clear_is_written_only_when_asked_for_by_name() {
+    let (daemon, mut client) = a_store("plain");
+    let file = daemon.file("everything.cbor");
+    let wrote = export(&mut client, &file, None).unwrap();
+    assert_eq!(wrote.items, 7);
+    let backup: Backup = frame::decode(&everything(&file)).unwrap();
+    assert_eq!(backup.format, BACKUP_FORMAT);
+    assert_eq!(backup.grants.len(), 7);
+    assert_eq!(
+        format!("{:?}", backup.policy),
+        format!("{:?}", Some(a_policy()))
+    );
+    let mail = backup
+        .collections
+        .iter()
+        .flat_map(|collection| &collection.items)
+        .find(|item| item.label == "Mail")
+        .unwrap();
+    assert_eq!(mail.secret.expose(), b"hunter2");
+    assert_eq!(mail.attrs, attrs(&[("service", "mail"), ("user", "ada")]));
+    let record = audited(&mut client, "Export").pop().unwrap();
+    assert!(
+        record
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("in the clear")),
+        "{:?}",
+        record.detail
+    );
+
+    // It is not a backup, and is not taken for one.
+    let refused = import(&mut client, &file, "pw", true).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Invalid);
+    assert!(
+        refused.msg.contains("not a vaultd backup"),
+        "{}",
+        refused.msg
+    );
+}
+
+#[test]
+fn backups_need_the_password_a_file_and_the_direct_channel() {
+    let (daemon, mut client) = a_store("conditions");
+    let backup = daemon.file("backup.vaultd");
+    export(&mut client, &backup, Some("pw")).unwrap();
+    let good = everything(&backup);
+
+    // A connection that has not presented the password gets nothing, and
+    // nothing is written.
+    let mut stranger = daemon.connect();
+    let untouched = daemon.file("untouched");
+    for result in [
+        export(&mut stranger, &untouched, Some("pw")).map(|_| ()),
+        export(&mut stranger, &untouched, None).map(|_| ()),
+        import(&mut stranger, &backup, "pw", true).map(|_| ()),
+    ] {
+        let refused = result.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NeedsConsent);
+        assert_eq!(refused.level, Some(Level::Password));
+    }
+    assert_eq!(
+        failure(stranger.call(Call::Check)).code,
+        ErrorCode::NeedsConsent
+    );
+    assert!(everything(&untouched).is_empty());
+
+    // Whatever a relaying connection presents, it is not the user's hands.
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    assert_eq!(
+        failure(relay.call(Call::Export(Export { passphrase: None }))).code,
+        ErrorCode::Unsupported
+    );
+
+    // No file, or something that is not one.
+    let no_file = failure(client.call(Call::Export(Export {
+        passphrase: Some(Secret::from("pw")),
+    })));
+    assert_eq!(no_file.code, ErrorCode::Invalid);
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let pipe = failure(client.call_with_fd(
+        Call::Export(Export { passphrase: None }),
+        Some(writer.as_fd()),
+    ));
+    assert!(pipe.msg.contains("not a regular file"), "{}", pipe.msg);
+    writer.write_all(b"VAULTD-BACKUP\n").unwrap();
+    let pipe = failure(client.call_with_fd(
+        Call::Import(Import {
+            passphrase: Secret::from("pw"),
+            grants: true,
+        }),
+        Some(reader.as_fd()),
+    ));
+    assert!(pipe.msg.contains("not a regular file"), "{}", pipe.msg);
+    let read_only = File::open(daemon.dir.join("backup.vaultd")).unwrap();
+    let refused = export(&mut client, &read_only, Some("pw")).unwrap_err();
+    assert!(
+        refused.msg.contains("cannot write the file"),
+        "{}",
+        refused.msg
+    );
+    assert_eq!(everything(&backup), good);
+    assert_eq!(
+        export(&mut client, &untouched, Some("")).unwrap_err().code,
+        ErrorCode::Invalid
+    );
+
+    // A wrong passphrase, a damaged backup and a file that is something
+    // else all leave the store as it was.
+    let before = picture(&daemon, "pw");
+    let wrong = import(&mut client, &backup, "not it", true).unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::Denied);
+    let mut bent = good.clone();
+    let last = bent.len() - 1;
+    bent[last] ^= 1;
+    let damaged = daemon.file("damaged");
+    (&damaged).write_all(&bent).unwrap();
+    assert_eq!(
+        import(&mut client, &damaged, "pw", true).unwrap_err().code,
+        ErrorCode::Denied
+    );
+    let other = daemon.file("other");
+    (&other)
+        .write_all(b"{\"format\": \"vaultd-export\"}")
+        .unwrap();
+    let refused = import(&mut client, &other, "pw", true).unwrap_err();
+    assert!(
+        refused.msg.contains("not a vaultd backup"),
+        "{}",
+        refused.msg
+    );
+    assert_eq!(picture(&daemon, "pw"), before);
+    assert!(audited(&mut client, "Import").is_empty());
+
+    // A locked store is neither written out nor added to.
+    client.call(Call::Lock).unwrap();
+    assert_eq!(
+        export(&mut client, &untouched, Some("pw"))
+            .unwrap_err()
+            .code,
+        ErrorCode::Locked
+    );
+    assert_eq!(
+        import(&mut client, &backup, "pw", true).unwrap_err().code,
+        ErrorCode::Locked
+    );
+    assert_eq!(failure(client.call(Call::Check)).code, ErrorCode::Locked);
+}
+
+#[test]
+fn the_check_finds_what_was_damaged() {
+    let (daemon, mut client) = a_store("check");
+    let found = check(&mut client);
+    assert!(found.ok, "{:?}", found.problems);
+    assert_eq!(found.format, 1);
+    assert_eq!((found.collections, found.items, found.grants), (2, 7, 7));
+    assert!(found.audit_records >= 10);
+    // Looking leaves no trace: the same again.
+    assert_eq!(check(&mut client), found);
+
+    let Reply::Items(items) = client
+        .call(Call::ListItems(ListItems {
+            collection: CollectionRef::Alias("default".into()),
+        }))
+        .unwrap()
+    else {
+        panic!("no items");
+    };
+    let labelled = |label: &str| {
+        let found = items
+            .iter()
+            .find(|item| item.meta.as_ref().is_some_and(|about| about.label == label));
+        found.expect("an item with that label").id
+    };
+    // The one without attributes, and the one with two.
+    let [first, second] = [labelled(""), labelled("Mail")];
+    let db = daemon.database();
+    let damage = |sql: &str, id: Option<Id>| {
+        let changed = match id {
+            Some(id) => db.execute(sql, [id.as_bytes().to_vec()]).unwrap(),
+            None => db.execute(sql, []).unwrap(),
+        };
+        assert!(changed > 0, "{sql} changed nothing");
+    };
+    let problems = |client: &mut Client| {
+        let found = check(client);
+        assert_eq!(found.ok, found.problems.is_empty());
+        found.problems
+    };
+    let expect = |client: &mut Client, count: usize, text: &str| {
+        let found = problems(client);
+        assert!(
+            found.iter().any(|problem| problem.contains(text)),
+            "nothing about {text:?} in {found:?}"
+        );
+        assert_eq!(found.len(), count, "{found:?}");
+    };
+
+    // A secret that was written over.
+    damage(
+        "UPDATE items SET secret_ct = zeroblob(length(secret_ct)) WHERE id = ?1",
+        Some(first),
+    );
+    expect(
+        &mut client,
+        1,
+        &format!("item {first}: its secret does not decrypt"),
+    );
+
+    // An item the search no longer finds.
+    damage("DELETE FROM attr_tags WHERE item_id = ?1", Some(second));
+    expect(&mut client, 2, &format!("item {second}: the search index"));
+
+    // A name that points nowhere it should.
+    damage("DELETE FROM aliases WHERE name = 'work'", None);
+    expect(&mut client, 3, "the table of aliases");
+
+    // A permission nobody gave.
+    damage(
+        "INSERT INTO grants (id, version, ct) VALUES (randomblob(16), 0, randomblob(80))",
+        None,
+    );
+    expect(&mut client, 4, "1 standing permissions do not decrypt");
+
+    // A record that was taken out of the log.
+    damage("DELETE FROM audit WHERE seq = 3", None);
+    expect(
+        &mut client,
+        5,
+        "the audit log does not verify from record 4 on",
+    );
+
+    // An item removed behind the core's back leaves its permission behind.
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    damage("DELETE FROM items WHERE id = ?1", Some(second));
+    let found = problems(&mut client);
+    assert!(
+        found
+            .iter()
+            .any(|problem| problem.contains("what it is for no longer exists")),
+        "{found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|problem| problem.contains("the search index")),
+        "{found:?}"
+    );
+    assert_eq!(found.len(), 5, "{found:?}");
+}

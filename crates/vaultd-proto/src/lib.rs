@@ -3,6 +3,7 @@
 //! A frame is a 4-byte little-endian length followed by one CBOR map. A frame
 //! may carry at most one file descriptor, attached to its first byte.
 
+mod backup;
 pub mod client;
 pub mod frame;
 mod id;
@@ -10,6 +11,7 @@ pub mod prompt;
 mod secret;
 mod wire;
 
+pub use backup::*;
 pub use client::{Client, ClientError};
 pub use id::{Id, hex};
 pub use secret::Secret;

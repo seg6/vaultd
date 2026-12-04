@@ -27,12 +27,19 @@ const CONTROL_WORDS: usize = 8;
 ///
 /// The buffer is wiped on drop, and on every reallocation while it grows.
 pub fn encode<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut out = WipingWriter(Vec::with_capacity(512));
-    ciborium::into_writer(msg, &mut out).map_err(|e| invalid(e.to_string()))?;
-    if out.0.len() > MAX_FRAME {
-        out.0.zeroize();
+    let mut out = encode_large(msg)?;
+    if out.len() > MAX_FRAME {
+        out.zeroize();
         return Err(invalid("message exceeds the frame limit"));
     }
+    Ok(out)
+}
+
+/// Serialises to CBOR something that does not travel as a frame, such as
+/// the contents of a backup, and so may be larger than one.
+pub fn encode_large<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut out = WipingWriter(Vec::with_capacity(512));
+    ciborium::into_writer(msg, &mut out).map_err(|e| invalid(e.to_string()))?;
     Ok(Zeroizing::new(mem::take(&mut out.0)))
 }
 

@@ -161,6 +161,34 @@ impl Grants {
         Ok(grant)
     }
 
+    /// Puts back a standing grant that was read from a backup. Says whether
+    /// it was added: one that is not standing, is tied to a single process,
+    /// or matches one the store has (the same subject on the same object)
+    /// is left out, so nothing the store holds is changed.
+    pub fn insert(&mut self, vault: &Vault, grant: &GrantInfo) -> Result<bool> {
+        if grant.lifetime != Lifetime::Persistent
+            || matches!(grant.subject, SubjectMatch::Instance(_))
+        {
+            return Ok(false);
+        }
+        let known = |held: &&GrantInfo| {
+            held.id == grant.id
+                || (held.lifetime == Lifetime::Persistent
+                    && held.subject == grant.subject
+                    && held.object == grant.object)
+        };
+        if self.list.iter().find(known).is_some() {
+            return Ok(false);
+        }
+        let mut grant = grant.clone();
+        // Counted from here on: the uses were another installation's.
+        grant.last_used = 0;
+        grant.uses = 0;
+        vault.grant_put(&grant.id, &encode(&grant)?)?;
+        self.list.push(grant);
+        Ok(true)
+    }
+
     /// Records a use. A single-use grant is spent by a read or, when it
     /// does not cover reading, by its first use.
     pub fn used(&mut self, vault: &Vault, id: &Id, op: Op) {
