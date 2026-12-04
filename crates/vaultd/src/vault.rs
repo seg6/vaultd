@@ -783,14 +783,17 @@ impl Vault {
         })
     }
 
-    fn check_item_input(label: &str, attrs: &Attrs, content_type: &str) -> Result<()> {
-        if label.len() > 1024 || content_type.len() > 255 {
-            return Err(Error::invalid("label or content type too long"));
+    fn check_item_input(
+        label: &str,
+        attrs: &Attrs,
+        content_type: &str,
+        secret: Option<&Secret>,
+    ) -> Result<()> {
+        let secret_len = secret.map_or(0, Secret::len);
+        match vaultd_proto::item_misfit(label, attrs, content_type, secret_len) {
+            Some(why) => Err(Error::invalid(why)),
+            None => Ok(()),
         }
-        if attrs.len() > 64 || attrs.iter().any(|(k, v)| k.len() > 1024 || v.len() > 4096) {
-            return Err(Error::invalid("too many or too large attributes"));
-        }
-        Ok(())
     }
 
     pub fn create_item(
@@ -823,7 +826,7 @@ impl Vault {
         meta: &ItemMeta,
         secret: &Secret,
     ) -> Result<()> {
-        Self::check_item_input(&meta.label, &meta.attrs, &meta.content_type)?;
+        Self::check_item_input(&meta.label, &meta.attrs, &meta.content_type, Some(secret))?;
         if self.db.item(&id)?.is_some() {
             return Err(Error::Exists("item"));
         }
@@ -934,7 +937,7 @@ impl Vault {
         if let Some(content_type) = content_type {
             meta.content_type = content_type.to_owned();
         }
-        Self::check_item_input(&meta.label, &meta.attrs, &meta.content_type)?;
+        Self::check_item_input(&meta.label, &meta.attrs, &meta.content_type, secret)?;
         meta.modified = now();
 
         if let Some(secret) = secret {

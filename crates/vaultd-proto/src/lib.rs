@@ -23,6 +23,41 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Largest frame either side will send or accept.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// Largest secret the store keeps: what still fits a frame on its way out.
+pub const MAX_SECRET: usize = MAX_FRAME - 4096;
+pub const MAX_LABEL: usize = 1024;
+pub const MAX_CONTENT_TYPE: usize = 255;
+pub const MAX_ATTRS: usize = 64;
+pub const MAX_ATTR_NAME: usize = 1024;
+pub const MAX_ATTR_VALUE: usize = 4096;
+
+/// Why the store would not take an item, if it would not. The limits are
+/// the same whichever way an item arrives, so a program that reads items
+/// from somewhere else can tell beforehand which of them will not fit.
+pub fn item_misfit(
+    label: &str,
+    attrs: &Attrs,
+    content_type: &str,
+    secret_len: usize,
+) -> Option<&'static str> {
+    if label.len() > MAX_LABEL {
+        Some("the label is too long")
+    } else if content_type.len() > MAX_CONTENT_TYPE {
+        Some("the content type is too long")
+    } else if attrs.len() > MAX_ATTRS {
+        Some("it has too many attributes")
+    } else if attrs
+        .iter()
+        .any(|(name, value)| name.len() > MAX_ATTR_NAME || value.len() > MAX_ATTR_VALUE)
+    {
+        Some("an attribute is too long")
+    } else if secret_len > MAX_SECRET {
+        Some("the secret is too large")
+    } else {
+        None
+    }
+}
+
 /// Socket the core listens on when it runs as the calling user.
 pub fn default_socket_path() -> std::path::PathBuf {
     // SAFETY: getuid cannot fail and has no preconditions.
