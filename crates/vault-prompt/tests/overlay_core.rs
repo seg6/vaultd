@@ -6,11 +6,10 @@
 mod rig;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rig::{PROMPT, Sway, wait_for};
+use rig::{Sway, wait_for};
 use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
@@ -53,7 +52,7 @@ fn the_core_is_answered_through_the_overlay_and_takes_it_away_in_time() {
             relayers: vec![std::env::current_exe().unwrap()],
             audit_keep: None,
             consent: Settings {
-                prompter: Prompter::Program(PathBuf::from(PROMPT)),
+                prompter: Prompter::Program(sway.prompter()),
                 timeout: TIME_TO_ANSWER,
                 ..Settings::default()
             },

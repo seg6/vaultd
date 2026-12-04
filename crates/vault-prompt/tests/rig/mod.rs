@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -53,8 +52,68 @@ pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A line of what a Wayland client says to its compositor and hears from
+/// it, which the client writes down when `WAYLAND_DEBUG` is set. The
+/// tests go by the prompt's own account of itself: a compositor has no
+/// common way to say which overlays it shows.
+fn spoken(line: &str) -> bool {
+    line.starts_with('[')
+}
+
+/// What a prompt wrote down, by the process that wrote it.
+fn trace(dir: &Path, pid: u32) -> String {
+    fs::read_to_string(dir.join("traces").join(pid.to_string())).unwrap_or_default()
+}
+
+/// Whether a process is there and has not ended.
+fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| Some(stat.rsplit_once(") ")?.1.chars().next()? != 'Z'))
+        .unwrap_or(false)
+}
+
+/// Where the overlay of a prompt is, once it is shown and has the
+/// keyboard: left, top, width and height. A layer surface that asks for
+/// no edge is put in the middle of the screen at the size it was told.
+fn overlay_of(trace: &str) -> Option<[i64; 4]> {
+    let mut asked = false;
+    let mut size = None;
+    let mut keyboard = false;
+    for line in trace.lines().filter(|line| spoken(line)) {
+        if line.contains("get_layer_surface(") {
+            // The layer is a number: 3 is the one above everything.
+            asked = line.contains(", 3, \"vault-prompt\")");
+        } else if line.contains("zwlr_layer_surface_v1") && line.contains(".configure(") {
+            let numbers: Vec<i64> = line
+                .rsplit_once('(')?
+                .1
+                .trim_end_matches(')')
+                .split(", ")
+                .filter_map(|number| number.parse().ok())
+                .collect();
+            if let [_, width, height] = numbers[..] {
+                size = Some((width, height));
+            }
+        } else if line.contains("wl_keyboard") && line.contains(".enter(") {
+            keyboard = true;
+        } else if line.contains("wl_keyboard") && line.contains(".leave(") {
+            keyboard = false;
+        }
+    }
+    let (width, height) = size.filter(|_| asked && keyboard)?;
+    let (screen_width, screen_height) = (i64::from(SCREEN.0), i64::from(SCREEN.1));
+    Some([
+        (screen_width - width) / 2,
+        (screen_height - height) / 2,
+        width,
+        height,
+    ])
+}
+
 /// A prompt that was started, and what it said when it ended. It knows
-/// where the compositor it runs in keeps its log.
+/// the directory of the compositor it runs in, where what it and the
+/// compositor wrote is kept.
 pub struct Prompt(Child, PathBuf, PathBuf);
 
 impl Prompt {
@@ -69,12 +128,14 @@ impl Prompt {
         self.said()
     }
 
-    /// What the prompt wrote to standard error, once it has ended.
-    fn said(&mut self) -> String {
-        let mut said = String::new();
-        let mut stderr = self.0.stderr.take().expect("stderr");
-        stderr.read_to_string(&mut said).expect("read stderr");
-        said
+    /// What the prompt wrote to standard error, without its talk with
+    /// the compositor.
+    fn said(&self) -> String {
+        trace(&self.2, self.0.id())
+            .lines()
+            .filter(|line| !spoken(line))
+            .map(|line| format!("{line}\n"))
+            .collect()
     }
 
     /// Waits for the prompt to be on screen. A prompt that never gets
@@ -86,18 +147,11 @@ impl Prompt {
             if Instant::now() >= deadline {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
-                // What sway reports is what the wait went by, and not
-                // every version reports the same.
-                let seen = Command::new("swaymsg")
-                    .args(["--raw", "--type", "get_outputs"])
-                    .env("SWAYSOCK", self.2.join("sway.sock"))
-                    .output()
-                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-                    .unwrap_or_default();
                 panic!(
-                    "timed out waiting for {what}; the prompt said:\n{}\nand sway:\n{}\nwhose outputs are:\n{seen}",
+                    "timed out waiting for {what}; the prompt said:\n{}\nand sway:\n{}\nand between them:\n{}",
                     self.said(),
-                    fs::read_to_string(&self.1).unwrap_or_default()
+                    fs::read_to_string(&self.1).unwrap_or_default(),
+                    trace(&self.2, self.0.id())
                 );
             }
             sleep(Duration::from_millis(50));
@@ -151,6 +205,20 @@ impl Sway {
         )
         .expect("write sway's configuration");
 
+        // The prompt is started through a script that has it write down
+        // its talk with the compositor, in a file named by its process.
+        fs::create_dir_all(dir.join("traces")).expect("a directory for traces");
+        let wrapper = dir.join("prompt");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nWAYLAND_DEBUG=1 exec '{PROMPT}' \"$@\" 2> '{}'/$$\n",
+                dir.join("traces").display()
+            ),
+        )
+        .expect("write the script that starts the prompt");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("make it run");
+
         // What sway has to say outlives the directory, for a test that
         // fails where nobody can look.
         let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sway-{name}.log"));
@@ -193,7 +261,7 @@ impl Sway {
     }
 
     /// A command that runs inside this compositor and nowhere else.
-    pub fn command(&self, program: &str) -> Command {
+    pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
         command
             .env("XDG_RUNTIME_DIR", &self.dir)
@@ -208,12 +276,17 @@ impl Sway {
         command
     }
 
+    /// The program that starts the prompt in this compositor: for a core
+    /// that starts its prompts itself.
+    pub fn prompter(&self) -> PathBuf {
+        self.dir.join("prompt")
+    }
+
     pub fn prompt(&self, args: &[&str]) -> Prompt {
         let child = self
-            .command(PROMPT)
+            .command(self.prompter())
             .args(args)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
             .spawn()
             .expect("start the prompt");
         Prompt(child, self.log.clone(), self.dir.clone())
@@ -228,22 +301,17 @@ impl Sway {
         serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
     }
 
-    /// Where the prompt's overlays are: left, top, width and height.
+    /// Where the overlays of the prompts that run here are: left, top,
+    /// width and height, by each prompt's own account.
     pub fn overlays(&self) -> Vec<[i64; 4]> {
-        let outputs = self.ask("get_outputs");
-        let surfaces = outputs
-            .as_array()
-            .into_iter()
+        let Ok(traces) = fs::read_dir(self.dir.join("traces")) else {
+            return Vec::new();
+        };
+        traces
             .flatten()
-            .filter_map(|output| output["layer_shell_surfaces"].as_array())
-            .flatten();
-        surfaces
-            .filter(|surface| surface["namespace"] == "vault-prompt")
-            .filter(|surface| surface["layer"] == "overlay")
-            .map(|surface| {
-                let side = |name: &str| surface["extent"][name].as_i64().unwrap_or(0);
-                [side("x"), side("y"), side("width"), side("height")]
-            })
+            .filter_map(|file| file.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| alive(*pid))
+            .filter_map(|pid| overlay_of(&trace(&self.dir, pid)))
             .collect()
     }
 
