@@ -161,7 +161,8 @@ impl Grants {
         Ok(grant)
     }
 
-    /// Records a use. A single-use grant is spent by a read.
+    /// Records a use. A single-use grant is spent by a read or, when it
+    /// does not cover reading, by its first use.
     pub fn used(&mut self, vault: &Vault, id: &Id, op: Op) {
         let Some(index) = self.list.iter().position(|grant| grant.id == *id) else {
             return;
@@ -175,7 +176,7 @@ impl Grants {
                     eprintln!("vaultd: cannot record the use of grant {id}: {err}");
                 }
             }
-            Lifetime::Once if op == Op::Read => {
+            Lifetime::Once if op == Op::Read || !grant.ops.read => {
                 self.list.remove(index);
             }
             _ => {}
@@ -350,6 +351,21 @@ pub(crate) mod tests {
         assert!(
             grants
                 .find(&opaque, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+
+        // One that does not cover reading is spent by its first use.
+        let mut write_only = new_grant(&opaque, &me, ObjectMatch::Item(item), Lifetime::Once);
+        write_only.ops = Ops {
+            read: false,
+            write: true,
+            delete: false,
+        };
+        let once = grants.add(&vault, write_only).unwrap();
+        grants.used(&vault, &once.id, Op::Write);
+        assert!(
+            grants
+                .find(&opaque, Some(&item), &collection, Op::Write)
                 .is_none()
         );
 
