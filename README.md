@@ -7,19 +7,22 @@ a decision the first time, and is logged.
 
 The store is split in two. The core (`vaultd`) owns storage, keys, policy,
 grants and the audit log, and speaks a private protocol on a unix socket. A
-session front end will translate the Secret Service D-Bus API to that
-protocol. Today both run as the logged-in user; the core is written so it can
-move under its own system user later without a format or protocol change.
+session front end (`vault-session`) translates the Secret Service D-Bus API
+to that protocol and tells the core which process sent each call. Today both
+run as the logged-in user; the core is written so it can move under its own
+system user later without a format or protocol change.
 
 See [docs/design.md](docs/design.md) for the design, the threat model and
 what is and is not claimed.
 
 ## Status
 
-Early. The core, the `vaultctl` command line and the consent prompt work.
-The D-Bus front end does not exist yet, so nothing that speaks Secret Service
-can use it, and neither do unlock at login, backup or hardware keys. Do not
-keep secrets in it that you cannot afford to lose.
+Early. The core, the `vaultctl` command line, the consent prompt and the
+Secret Service front end work, and programs such as `secret-tool`, git,
+`gh`, Chromium and Flatpak apps use the store unmodified
+([docs/compat.md](docs/compat.md) has what each one does). There is no unlock
+at login yet, no backup, no import from another keyring and no hardware
+keys. Do not keep secrets in it that you cannot afford to lose.
 
 One limit is worth knowing before anything else: consent is given by typing
 the store password into a window, and any program running as you can draw a
@@ -61,14 +64,40 @@ vaultctl consent list
 vaultctl consent allow --for session    # or: vaultctl consent deny
 ```
 
+To let ordinary programs use it, run the front end. It takes
+`org.freedesktop.secrets`, so the keyring you have must not be running on
+that bus; a bus of its own keeps the experiment away from your session:
+
+```sh
+dbus-run-session -- sh -c '
+  ./target/release/vault-session --socket /tmp/vaultd-demo/core.sock &
+  sleep 1
+  echo -n s3cret | secret-tool store --label Demo service demo
+  secret-tool lookup service demo'
+```
+
+`secret-tool` is asked for the password when it reads, like `vaultctl`. A
+program with a file of its own, such as `git-credential-libsecret` or a
+browser, reads back what it stored without a question, and is asked once
+when it wants something another program stored.
+
 ## Installing
 
 ```sh
-install -Dm755 target/release/vaultd target/release/vault-prompt target/release/vaultctl -t /usr/bin
+install -Dm755 target/release/vaultd target/release/vault-prompt target/release/vaultctl \
+    target/release/vault-session -t /usr/bin
 setcap cap_ipc_lock+ep /usr/bin/vaultd
-install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service -t /usr/lib/systemd/user
+install -Dm644 dist/systemd/vaultd.socket dist/systemd/vaultd.service \
+    dist/systemd/vault-session.service -t /usr/lib/systemd/user
+install -Dm644 dist/dbus/*.service -t /usr/share/dbus-1/services
+install -Dm644 dist/portal/vaultd.portal -t /usr/share/xdg-desktop-portal/portals
 systemctl --user enable --now vaultd.socket
 ```
+
+The bus starts `vault-session` when a program first asks for the Secret
+Service, provided no other keyring is installed to answer for that name.
+For Flatpak apps that get their key through the portal, add the line in
+`dist/portal/vaultd-portals.conf` to your portal configuration.
 
 The file capability is what makes the kernel start the core non-dumpable, so
 other programs of the same user cannot attach to it or read its memory. The
@@ -83,8 +112,12 @@ it. The core starts the `vault-prompt` that sits next to it and no other.
 | `crates/vaultd` | the core daemon |
 | `crates/vaultctl` | command line client |
 | `crates/vault-prompt` | the window that asks for consent |
-| `dist/systemd` | user units for socket activation |
+| `crates/vault-session` | the Secret Service front end and the portal backend |
+| `dist/systemd` | user units for the core's socket and the front end |
+| `dist/dbus` | bus activation for the front end |
+| `dist/portal` | the portal backend's description and the setting that selects it |
 | `docs/design.md` | design, threat model and decisions |
+| `docs/compat.md` | what real programs do with vaultd |
 
 ## Tests
 
@@ -95,5 +128,9 @@ cargo test
 The tests serve a core from the test process and drive it over its socket,
 both through the client library and through the `vaultctl` binary. Consent
 is tested with a prompter that follows a script, and once with the real one
-where there is no display. They expect Linux 6.13 or later
-(`PIDFD_GET_INFO`) and a mounted `/proc`. No test opens a window.
+where there is no display. The front end is tested on a message bus of its
+own, started with `dbus-daemon`, by a client in the test and by
+`secret-tool`, python-keyring and `git-credential-libsecret` where they are
+installed. They expect Linux 6.13 or later (`PIDFD_GET_INFO`), a mounted
+`/proc` and a bus that reports `ProcessFD` (dbus 1.15.8 or dbus-broker 34).
+No test opens a window or touches the session bus.

@@ -83,7 +83,7 @@ Non-goals:
 |---|---|---|---|---|
 | `vaultd` | user | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
-| `vault-session` | user | no | none | planned |
+| `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
 
 Rules that keep system mode possible:
@@ -201,6 +201,10 @@ returns at once and completes through an event.
 
 `locked`, `needs_consent`, `denied`, `not_found`, `exists`, `invalid`,
 `rate_limited`, `unsupported`, `internal`.
+
+`needs_consent` about a single item names the item. A front end that got it
+from a write knows from that which item to ask the user about, without
+searching for it first.
 
 ### 5.3 Methods
 
@@ -365,7 +369,9 @@ Rules:
    with all three operations, at the longest lifetime its class allows. This
    is what keeps prompts rare: a program reading back what it stored never
    asks.
-4. `once` is consumed by the next `GetSecret` from that instance.
+4. `once` is consumed by the next `GetSecret` from that instance. A `once`
+   grant that does not cover reading is consumed by its first use instead,
+   so leave to change or delete an item once is good for one change.
 5. `session` and shorter grants live in memory only and end when the store
    locks. `persistent` grants are stored encrypted, one row each.
 6. Imported items have no creator. The importer assigns grants for schemas it
@@ -532,32 +538,117 @@ A secret is released only after its record has been written.
 Planned: alarms for decoy items and for sweeps (many distinct secrets read by
 one subject in a short time), and desktop notifications.
 
-## 10. Secret Service front end (planned)
+## 10. Secret Service front end
 
-`vault-session` implements `org.freedesktop.Secret.Service`, `.Collection`,
-`.Item`, `.Session` and `.Prompt`, with both the `plain` and
-`dh-ietf1024-sha256-aes128-cbc-pkcs7` session algorithms. For every incoming
-call it asks the bus for the sender's `ProcessFD` and attaches it to the core
-request.
+`vault-session` owns `org.freedesktop.secrets` on the session bus and
+implements `org.freedesktop.Secret.Service`, `.Collection`, `.Item`,
+`.Session` and `.Prompt`, with both the `plain` and
+`dh-ietf1024-sha256-aes128-cbc-pkcs7` session algorithms. It holds no keys
+and makes no decisions. Each call is passed to the core on the relayed
+channel together with the caller's process, and the core decides for that
+process.
+
+**Who is calling.** For every sender the service asks the bus for
+`GetConnectionCredentials` and takes the `ProcessFD` from the answer: a pidfd
+the bus obtained from the client's socket, so it names the process that
+connected and cannot be a reused PID. It is kept for as long as the sender is
+on the bus. A sender for which the bus gives no pidfd is refused.
+
+**No object tree.** Nothing about the store is kept in the service. A call
+names a path, the path says what it is about, and the answer is put together
+from what the core says at that moment for that caller. Dispatch is by hand,
+without the D-Bus library's object server, because the same object has to
+answer differently to different callers.
+
+**Paths.** A collection is `/org/freedesktop/secrets/collection/<id>` and an
+item is `<collection>/<item id>`, ids in lower-case hex. The same collection
+answers at `aliases/<alias>`, and the default collection also answers at
+`collection/login`, which some clients hard-code. Paths the service hands out
+are always the ones made from ids.
+
+**Lock state is per caller.** A collection is locked when the store is. An
+item is locked for a caller when that caller has no grant to read it, so two
+clients can see different values of `Item.Locked` for one item. Changes of an
+item's lock state are sent to the one client they are true for, as
+`PropertiesChanged` carrying the new value. They are never sent as an
+invalidation: libsecret keeps reading its cached value after one.
 
 | D-Bus call | Core call | Notes |
 |---|---|---|
-| `Service.SearchItems` | `Search` | `granted` → unlocked; everything else → locked |
-| `Item.GetSecret` | `GetSecret` | `needs_consent`, `locked` → `IsLocked`, at once |
-| `Service.Unlock` | `RequestAccess` or `Unlock` | returns a Prompt if a request is pending |
-| `Prompt.Prompt` | `StartConsent` | |
-| `Collection.CreateItem` | `CreateItem` | the creator grant makes it readable at once |
-| `Item.Locked` | access state | answered per caller |
+| `Service.SearchItems`, `Collection.SearchItems` | `Search` | `granted` → unlocked, everything else → locked. Works on a locked store. |
+| `Item.GetSecret`, `Service.GetSecrets` | `GetSecret` | No grant or a locked store → `IsLocked`, at once. `GetSecrets` leaves such items out. |
+| `Service.Unlock` | `StartConsent` | Read access to the items named, or opening the store, or both in one request. Returns a prompt unless everything named is open already. |
+| `Service.Lock` | `Lock` | Naming any collection locks the store. Items alone change nothing. |
+| `Collection.CreateItem` | `CreateItem` | The creator's grant makes the item readable at once. |
+| `Item.SetSecret`, setting `Label`, `Attributes`, `Type` | `UpdateItem` | |
+| `Item.Delete` | `DeleteItem` | Without a grant: a prompt for leave to delete, once. |
+| `Service.CreateCollection` | `CreateCollection` | Only the alias `default` may be asked for, and a collection that has it is returned as it is. On a locked store: a prompt. |
+| `Prompt.Prompt` | `StartConsent` | The core shows its own prompt. The window id is ignored. |
+| `Prompt.Dismiss`, a client leaving the bus | `CancelConsent` | |
 
-Hard requirements, from reading client source:
+**Writes that need consent are held.** `CreateItem` with `replace` that hits
+an item the caller may not write, `SetSecret` and setting a property are not
+answered with an error or a prompt object. The reply waits while the core
+asks the user for leave to write that one item, and then carries the result,
+or `IsLocked` if the user said no. `SetSecret` and `Properties.Set` have no
+way to return a prompt, and of the clients that get one from `CreateItem`,
+python's secretstorage ignores it and reports success. Reads are not held:
+clients are written to get `IsLocked` and to unlock, and one that lists
+everything would otherwise raise a prompt per item.
 
-1. **Reply to every method call immediately.** Chromium gives up on any call
-   after 3 seconds. Only the wait for `Prompt.Completed` is unbounded.
+**What the bus cannot do.** `Collection.Delete`, moving an alias with
+`SetAlias` and renaming a collection answer `NotSupported`. In the core these
+need a password presented on the same connection, which a relayed connection
+cannot do, and they change what every other client sees. They are done with
+`vaultctl`.
+
+**Errors.** `locked` and `needs_consent` become
+`org.freedesktop.Secret.Error.IsLocked`; `not_found` becomes `NoSuchObject`;
+`denied` becomes `org.freedesktop.DBus.Error.AccessDenied`; `invalid`, which
+is also what a store that was never set up answers, `InvalidArgs`;
+`rate_limited` `LimitsExceeded`; `unsupported` `NotSupported`; anything else,
+and a core that cannot be reached, `Failed`.
+
+**Limits.** 32 sessions and 8 unanswered requests per client, 256 items per
+call, 512 calls waiting in all. A prompt object nobody starts goes after five
+minutes.
+
+Requirements that come from reading and running clients:
+
+1. **Reply to every method call at once**, except the held writes above and
+   the wait for `Prompt.Completed`. Chromium gives up on a call after a few
+   seconds.
 2. **The `locked` array contains true matches only.** libsecret unlocks the
    first entry and reads it.
 3. **Never hide an item.**
-4. **Keep attributes byte-identical on import.** Chromium finds its storage
+4. **`Completed` is the first signal a client receives after it starts a
+   prompt.** go-keyring takes whatever signal arrives first as the prompt's
+   result, so the notice that an item's lock state changed is sent after it.
+5. **Keep attributes byte-identical on import.** Chromium finds its storage
    key by schema and attributes.
+
+### 10.1 The portal for sandboxed programs
+
+A Flatpak app without access to the Secret Service keeps its secrets in a
+file of its own, encrypted with a key it gets from the desktop portal. The
+portal asks a backend for that key, and `vault-session` is one: it owns
+`org.freedesktop.impl.portal.desktop.vaultd` and answers
+`org.freedesktop.impl.portal.Secret.RetrieveSecret` at
+`/org/freedesktop/portal/desktop`.
+
+The key is an ordinary item in the default collection, 64 random bytes,
+carrying the attributes GNOME's keyring uses for the same thing
+(`xdg:schema=org.freedesktop.portal.Secret`, `app_id=<id>`). It is created
+for, and so belongs to, whoever called: the portal. No caller is trusted for
+being the portal. A program that calls the backend itself gets a key made for
+it under its own identity, and can read the portal's only through a prompt
+like any other item. Among the items that match, only one the caller can
+already read is used, so an item planted under the same attributes is never
+handed to an app as its key.
+
+While the store is locked the request waits, and all waiting requests of one
+caller share a single unlock prompt. The portal can withdraw a request by
+closing its handle.
 
 The session bus is reachable by the attacker, so everything arriving on this
 path is attribution-grade in both modes. Secrets that need more belong in a
