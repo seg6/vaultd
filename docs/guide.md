@@ -95,6 +95,15 @@ as you can draw a window that looks like the prompt. vaultd cannot stop you
 from typing the password into the wrong window; it helps to notice whether
 you were doing something that needs a secret when a prompt appears.
 
+On sway, Hyprland, KDE Plasma and the other Wayland desktops that have the
+layer-shell protocol, the prompt is shown above everything and keeps the
+keyboard until you answer it or press Escape: a window that opens in the
+meantime waits behind it and gets none of what you type. On GNOME and on
+X11 the prompt is a window like any other, and one that opens after it can
+take the keyboard; look where the cursor is before you type. If the
+overlay is in your way, `Environment=VAULT_PROMPT_WINDOW=1` in
+`systemctl --user edit vaultd.service` makes it a window everywhere.
+
 Without a display, requests wait and are answered from a terminal:
 
 ```sh

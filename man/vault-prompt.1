@@ -2,10 +2,14 @@
 .SH NAME
 vault\-prompt \- the consent prompt of vaultd
 .SH SYNOPSIS
-.B vault\-prompt \-\-fd
+.B vault\-prompt
+.RB [ \-\-window ]
+.B \-\-fd
 .I N
 .br
-.B vault\-prompt \-\-demo
+.B vault\-prompt
+.RB [ \-\-window ]
+.B \-\-demo
 .IR KIND [: CLASS ]
 .RI [ LABEL ...]
 .SH DESCRIPTION
@@ -13,6 +17,14 @@ vault\-prompt \- the consent prompt of vaultd
 shows one request: which program wants which secrets, or that the store
 is to be unlocked. It sends back the store password the user types and
 for how long the answer holds. It holds no keys and decides nothing.
+.PP
+On a Wayland compositor that has the layer shell, which sway and the
+others built on wlroots, Hyprland, niri and KWin do, the prompt is shown
+above all windows and has the keyboard to itself until it is answered,
+dismissed with Escape or taken away by the core. A window that opens in
+the meantime does not get what is typed. Everywhere else, and when the
+overlay cannot be set up, the prompt is a window of its own, and it is
+the desktop that decides which window is typed into.
 .PP
 It is started by
 .BR vaultd (1),
@@ -23,6 +35,10 @@ reason to run it by hand except with
 .TP
 .BI \-\-fd " N"
 The socket inherited from the core.
+.TP
+.B \-\-window
+Show a window even where the prompt could be an overlay. Given before
+the other options.
 .TP
 .BI \-\-demo " KIND\fR[:\fPCLASS\fR]"
 Show a made-up request without a core.
@@ -47,6 +63,23 @@ Show the options.
 .TP
 .BR \-V ", " \-\-version
 Show the version.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PROMPT_WINDOW
+Set to anything, the same as
+.BR \-\-window .
+The core passes it on from its own environment, so this is how to have
+windows for good: with
+.B systemctl \-\-user edit vaultd.service
+and a line
+.B Environment=VAULT_PROMPT_WINDOW=1
+under
+.BR [Service] .
+.SH NOTES
+As an overlay the prompt is a layer surface with the namespace
+.BR vault\-prompt ,
+and as a window its application id is the same, for compositors that
+have rules by either.
 .SH SEE ALSO
 .BR vaultd (1),
 .BR vaultctl (1)

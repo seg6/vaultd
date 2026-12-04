@@ -422,6 +422,12 @@ How a request is handled:
 - **The prompter** inherits its socket and no other descriptor. It never
   holds keys and never touches the store. It is the binary installed next to
   `vaultd`, never one found through `PATH`.
+- **Where the prompt is shown.** On a compositor with the layer shell it is
+  a surface of the overlay layer that asks for the keyboard to itself, so a
+  window that opens while it is up does not get what is typed. Anywhere
+  else it is a window, and the compositor decides which window that is.
+  The overlay makes the real prompt dependable and is no defence: any
+  program can put up an overlay of its own.
 
 What this does not solve: any program of the same user can draw an identical
 window and ask for the password, and can point a core it starts itself at a

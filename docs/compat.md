@@ -576,6 +576,41 @@ steps backwards, logging out and in. `gnome-keyring-daemon` has the name
 again with its own two items, and has the other two after the recipe at
 the end of [backup.md](backup.md) is run as written.
 
+### The prompt as an overlay (sway)
+
+Since 4 December 2026 the prompt is an overlay with the keyboard to itself
+where the compositor has the layer-shell protocol. Run on swayfx 0.6.1
+(sway 1.12) without a screen, on the development machine, with keys from
+`wtype`, a pointer from the virtual-pointer protocol and `wl-copy` for
+the clipboard. Most of it is a test now
+(`crates/vault-prompt/tests/overlay.rs`, `overlay_core.rs`), which starts
+a sway of its own:
+
+- A window that opens after the prompt does not get what is typed: the
+  password still reaches the prompt. The same steps with
+  `vault-prompt --window` end the other way round, which is the case
+  under "Known rough edges" as it was.
+- Typing with letters outside ASCII, Ctrl+U, Enter, Tab and Shift+Tab
+  between the controls, space on a button, Escape; a click on a button;
+  Ctrl+V and Shift+Insert from the clipboard.
+- The real core starts the prompt, is answered through it and unlocks.
+  A prompt nobody answers is taken away when the core's time is up.
+  After either, and after the prompt's process was killed, the next
+  window has the keyboard again.
+- At one and a half and at two times the size the prompt is as sharp as
+  at one. With llvmpipe it draws and answers the same.
+- Over AT-SPI the overlay has the tree the window has: a dialog with its
+  name, the labels, the choices as radio buttons, the password field
+  focused, the two buttons.
+- With EGL made unusable, and on an output too small to hold the prompt,
+  the overlay is given up before anything is shown and the window comes
+  up in its place, with a line on standard error saying why.
+
+Not run: labwc, Hyprland, niri and KDE Plasma, which have the same
+protocol (the machines they were in are gone); a dead key, since
+`wtype` types finished characters; Orca speaking; a touch screen; GNOME
+and X11 since the change, where the prompt is the window it was.
+
 ### Kernels from 6.9 to 6.12
 
 Debian 13 has 6.12, and the Debian section above ran on it. The way the
@@ -620,15 +655,18 @@ shown in Plasma's X11 session on Debian 13 (see above).
 | A snap from the store, a classic snap | The one snap that was run was made for the purpose. |
 | Import from KeePassXC | Not installed in any of the machines. GNOME Keyring, oo7 and KWallet were each read for real. |
 | The lock screen after a real sleep | The one machine that really slept (Fedora) did not get its display back, which is the virtual graphics card's doing. The store was locked before the sleep and after the wake-up. |
+| The overlay prompt on labwc, Hyprland, niri and KDE Plasma | Built after the machines were deleted. Run on sway only. |
 | Fuzzing for the hours the plan asks | Stopped on the development machine; the totals so far are in the plan. |
 
 ## Known rough edges
 
-- **The prompt can lose keyboard focus on sway.** A window that opens after
-  the prompt (a browser starting up) takes focus from it. The prompt stays on
-  top as a floating window but has to be clicked before typing. An ordinary
-  Wayland window cannot take focus back; this needs layer-shell on wlroots
-  and KDE, and the shell's own prompter on GNOME.
+- **Where the prompt is a window, a later window can take the keyboard.**
+  A window that opens after the prompt (a browser starting up) is given
+  the focus, and the prompt has to be clicked before typing. Seen on sway,
+  where the prompt has since become an overlay that keeps the keyboard
+  (see "The prompt as an overlay"). It remains wherever the prompt is
+  still a window: on GNOME, on X11, and with `VAULT_PROMPT_WINDOW` set.
+  On GNOME only the shell's own prompter could do better.
 - **A prompt that opens under GNOME's overview has to be clicked.** The
   overview is what GNOME shows right after a login. A prompt that opens
   while it is up does not have the keyboard once it is left. One that
