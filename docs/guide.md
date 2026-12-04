@@ -26,6 +26,12 @@ hold up a login; when anything goes wrong the store stays locked and asks
 on first use. Changing your login password with `passwd` afterwards changes
 the store's with it.
 
+Some distributions keep a login manager's file under `/usr/lib/pam.d`,
+where the next update of its package writes over it: Fedora does for GDM.
+Copy it to `/etc/pam.d` under the same name and add the lines to the copy,
+which is the one PAM then goes by. GNOME's lock screen uses GDM's file,
+so it needs no line of its own.
+
 **By hand.**
 
 ```sh

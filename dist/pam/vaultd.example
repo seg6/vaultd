@@ -11,6 +11,9 @@
 # password line has to come after the module that changes the password
 # (pam_unix.so, often through "include"), so both passwords are known.
 #
+# A file that is under /usr/lib/pam.d and not under /etc/pam.d (GDM's on
+# Fedora) is copied to /etc/pam.d first and the lines go into the copy.
+#
 # Many of these files include another one ("auth include login"). Lines
 # in the included file then count for every file that includes it, the
 # screen locker's too. Having them in both does no harm.
