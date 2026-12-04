@@ -1,0 +1,52 @@
+.TH VAULT\-SESSION 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vault\-session \- the Secret Service front end of vaultd
+.SH SYNOPSIS
+.B vault\-session
+.RI [ options ]
+.SH DESCRIPTION
+.B vault\-session
+takes the name
+.B org.freedesktop.secrets
+on the session bus and passes what programs ask of it on to
+.BR vaultd (1),
+together with which process asked. It holds no keys and decides nothing.
+It also answers the desktop portal for the keys of sandboxed programs.
+.PP
+It locks the store before the machine sleeps, when the session ends and
+when it is stopped. It is started with the user's session by
+.BR vault\-session.service .
+.PP
+Only one program can have the name. If another keyring has it,
+.B vault\-session
+says which and leaves; see
+.B "vaultctl doctor"
+and the guide for moving over.
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+The core's socket. The default is
+.IR $XDG_RUNTIME_DIR/vaultd/core.sock .
+.TP
+.B \-\-replace
+Take the name from a service that allows being replaced.
+.TP
+.B \-\-keep\-open\-on\-sleep
+Do not lock the store before suspend or hibernate.
+.TP
+.B \-\-keep\-open\-on\-exit
+Do not lock the store at logout or when this service stops.
+.TP
+.BR \-h ", " \-\-help
+Show the options.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH NOTES
+The message bus has to say which process a caller is: dbus 1.15.8 or
+later, or dbus\-broker 34 or later. On an older bus
+.B vault\-session
+does not take the name.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vaultctl (1)

@@ -1,0 +1,48 @@
+.TH PAM_VAULTD 8 "December 2026" "vaultd 0.1" "System Administration"
+.SH NAME
+pam_vaultd \- open the vaultd store with the login password
+.SH SYNOPSIS
+.B pam_vaultd.so
+.RI [ arguments ]
+.SH DESCRIPTION
+.B pam_vaultd
+hands the password someone logs in with to their
+.BR vaultd (1),
+so the store is open when the session starts. In a screen locker's file
+it opens the store again after a suspend locked it. On the password
+stack it changes the store password along with the login password.
+.PP
+The module cannot fail or hold up a login. Whatever goes wrong, it
+answers
+.B PAM_IGNORE
+and the store stays locked until it is first used.
+.SH CONFIGURATION
+In the file of a login manager, each line after the lines of its kind
+that are already there:
+.PP
+.nf
+\-auth      optional  pam_vaultd.so
+\-session   optional  pam_vaultd.so
+\-password  optional  pam_vaultd.so
+.fi
+.PP
+The password line has to come after the module that changes the login
+password. In the file of a screen locker, the auth line only.
+.SH ARGUMENTS
+.TP
+.BI helper= PATH
+The program that talks to the core. The default is
+.IR /usr/bin/vaultctl .
+.TP
+.BI socket= PATH
+The core's socket, if not the usual one.
+.TP
+.BI timeout= SECONDS
+How long the helper gets, 1 to 30. The default is 5.
+.TP
+.B debug
+Say what happened in the system log.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vaultctl (1),
+.BR pam.conf (5)

@@ -1,0 +1,99 @@
+.TH VAULTD 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vaultd \- the core of the vaultd secret store
+.SH SYNOPSIS
+.B vaultd
+.RI [ options ]
+.SH DESCRIPTION
+.B vaultd
+keeps the keys, decides who may read which secret, and writes down every
+decision. It listens on a socket in the user's runtime directory and is
+never on a message bus. Programs reach it through
+.BR vault\-session (1),
+which serves the freedesktop.org Secret Service, and people through
+.BR vaultctl (1).
+.PP
+It is normally started by its socket unit,
+.BR vaultd.socket ,
+when first needed. For every request it looks at the process on the other
+end: which executable it runs, which package, Flatpak or snap that belongs
+to, and whether it could be looked at at all. A program reads without a
+question what it stored itself; for anything else the user is asked, with
+the store password, by
+.BR vault\-prompt (1).
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+Listen here. The default is
+.IR /run/user/UID/vaultd/core.sock .
+A socket passed by the service manager is used instead.
+.TP
+.BI \-\-data\-dir " DIR"
+Keep the store here. The default is
+.IR ~/.local/share/vaultd .
+.TP
+.BI \-\-prompter " PROGRAM"
+Ask for consent with this program. The default is the
+.B vault\-prompt
+installed next to
+.BR vaultd .
+.TP
+.B \-\-no\-prompter
+Never open a prompt. Requests for consent wait to be answered with
+.BR "vaultctl consent" .
+.TP
+.BI \-\-front\-end " PROGRAM"
+Take the requests of other programs from
+.I PROGRAM
+only. The default is the
+.BR vault\-session (1)
+installed next to
+.BR vaultd .
+Whoever passes on a request says which process it is from and is
+believed, so no other program may.
+.TP
+.BI \-\-audit\-keep\-days " N"
+Remove audit records older than
+.I N
+days; 0 keeps them for ever. The default is 365.
+.TP
+.BI \-\-journal\-socket " PATH"
+Copy audit records to the journal that listens on
+.IR PATH .
+The default is
+.IR /run/systemd/journal/socket .
+.TP
+.B \-\-require\-secure\-exec
+Exit unless started in secure-execution mode, which is what a file
+capability on the executable brings about. The unit passes this.
+.TP
+.BR \-h ", " \-\-help
+Show the options.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH FILES
+.TP
+.I ~/.local/share/vaultd
+The store:
+.IR store.db ,
+an SQLite database in which every secret is encrypted, and
+.IR service.key ,
+which lets attributes be matched while the store is locked and protects
+no secret.
+.TP
+.I /run/user/UID/vaultd/core.sock
+The socket.
+.SH NOTES
+The executable carries the file capability
+.B cap_ipc_lock
+so that the kernel starts it closed to other programs of the same user:
+they cannot attach to it or read its memory. Without the capability the
+core closes itself a moment after it starts, and says so on standard error.
+.PP
+It needs Linux 6.9 or later and refuses to start on an older kernel.
+.SH SEE ALSO
+.BR vaultctl (1),
+.BR vault\-session (1),
+.BR vault\-prompt (1),
+.BR pam_vaultd (8)

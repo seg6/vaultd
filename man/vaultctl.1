@@ -1,0 +1,110 @@
+.TH VAULTCTL 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vaultctl \- command line of the vaultd secret store
+.SH SYNOPSIS
+.B vaultctl
+.RI [ options ]
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B vaultctl
+talks to
+.BR vaultd (1)
+over its socket: it creates and unlocks the store, stores and reads
+items, answers programs that wait for consent, and looks after
+permissions, policy, the audit log and backups.
+.PP
+Commands that change who may read what, or that read everything at once,
+ask for the store password even when the store is open. Every command and
+subcommand describes itself with
+.BR \-\-help .
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+The core's socket. The default is
+.IR /run/user/UID/vaultd/core.sock .
+.TP
+.BI \-\-password\-fd " FD"
+Read the store password from this descriptor, one line, instead of from
+the terminal.
+.SH COMMANDS
+.SS The store
+.TP
+.B init
+Create the store and print its recovery code, which is not shown again.
+.TP
+.B status
+Show whether the store is unlocked and how much it holds.
+.TP
+.BR unlock " [" \-\-recovery "] [" \-\-if\-locked ]
+Unlock the store with the password or the recovery code.
+.TP
+.B lock
+Drop every key from the core's memory.
+.TP
+.BR passwd " [" \-\-recovery ]
+Change the store password.
+.TP
+.B whoami
+Show how the core sees this process.
+.SS Secrets
+.TP
+.BR collection " ..."
+List, create and delete collections, and point aliases at them.
+.TP
+.BR item " ..."
+Store, list, search, show, read and delete items.
+.SS Who may read what
+.TP
+.BR consent " ..."
+List the requests that wait for an answer, and allow or deny them from a
+terminal.
+.TP
+.BR grant " " list | revoke | add
+Show and take back standing permissions.
+.B "grant add \-\-exe"
+.I PATH
+gives the program at a path a permission for an item or a collection
+without it having to ask.
+.TP
+.BR policy " ..."
+Show or replace the access policy, as TOML.
+.TP
+.BR audit " ..."
+Read the log of decisions and verify that nothing was removed from it.
+.SS Backups and moving
+.TP
+.BR export " [" \-\-plain "] [" \-\-passphrase ] " FILE"
+Write an encrypted backup, or with
+.B \-\-plain
+everything in the clear as JSON.
+.TP
+.BI import " FILE"
+Add what a backup holds and the store does not.
+.TP
+.BR "import \-\-from\-secret\-service" " [" \-\-bus " \fIADDRESS\fR] [" \-\-allow\-known ]
+Bring over everything another keyring holds: the one that has
+.B org.freedesktop.secrets
+on the session bus, or on the bus at
+.IR ADDRESS .
+.TP
+.B check
+Read everything back and say what does not hold up.
+.SS The install
+.TP
+.BR doctor " [" \-\-bus " \fIADDRESS\fR]"
+Look over the install and say what is wrong with it: the kernel, whether
+the core answers and is closed to other programs, who has the Secret
+Service name and whom the bus would start for it, the units, the PAM
+module, the prompt and the portal. Changes nothing. Fails when it found
+a problem.
+.TP
+.BI completions " SHELL"
+Print the completion script for bash, zsh, fish, elvish or powershell.
+.SH EXIT STATUS
+0 when the command did what it was asked, 1 otherwise, 2 for a command
+line that could not be understood.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vault\-session (1),
+.BR pam_vaultd (8)

@@ -1,0 +1,52 @@
+.TH VAULT\-PROMPT 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vault\-prompt \- the consent prompt of vaultd
+.SH SYNOPSIS
+.B vault\-prompt \-\-fd
+.I N
+.br
+.B vault\-prompt \-\-demo
+.IR KIND [: CLASS ]
+.RI [ LABEL ...]
+.SH DESCRIPTION
+.B vault\-prompt
+shows one request: which program wants which secrets, or that the store
+is to be unlocked. It sends back the store password the user types and
+for how long the answer holds. It holds no keys and decides nothing.
+.PP
+It is started by
+.BR vaultd (1),
+which starts the one installed next to itself and no other. There is no
+reason to run it by hand except with
+.BR \-\-demo .
+.SH OPTIONS
+.TP
+.BI \-\-fd " N"
+The socket inherited from the core.
+.TP
+.BI \-\-demo " KIND\fR[:\fPCLASS\fR]"
+Show a made-up request without a core.
+.I KIND
+is
+.B unlock
+or
+.BR access ;
+.I CLASS
+is
+.BR package ,
+.BR system ,
+.BR sandboxed ,
+.BR user\-binary ,
+.B interpreter
+or
+.BR opaque .
+The password is "demo".
+.TP
+.BR \-h ", " \-\-help
+Show the options.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vaultctl (1)
