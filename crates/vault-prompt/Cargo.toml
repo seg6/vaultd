@@ -1,0 +1,18 @@
+[package]
+name = "vault-prompt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Consent prompt for the vaultd secret store"
+
+[dependencies]
+eframe.workspace = true
+egui_system_font_provider.workspace = true
+fontique.workspace = true
+image.workspace = true
+libc.workspace = true
+vaultd-proto = { path = "../vaultd-proto" }
+zbus.workspace = true
+zeroize.workspace = true

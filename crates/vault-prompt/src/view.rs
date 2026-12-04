@@ -1,0 +1,269 @@
+//! What the prompt shows, apart from the window it is shown in.
+//!
+//! Keeping the content separate lets it be laid out once off screen to learn
+//! its height before any window exists.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Key, Label, Margin, RichText, TextStyle, Ui, vec2};
+use vaultd_proto::Lifetime;
+use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptWhat};
+
+use crate::field::PasswordField;
+use crate::text;
+use crate::theme::{BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
+use crate::widgets::{self, Face, Look, Row};
+
+pub enum State {
+    Editing,
+    /// An answer is with the core.
+    Checking,
+    /// No answer is taken until this instant.
+    Throttled(Instant),
+}
+
+/// What the user did in a frame.
+pub enum Action {
+    None,
+    Cancel,
+    Submit,
+}
+
+pub struct View {
+    request: PromptRequest,
+    field: PasswordField,
+    lifetime: Lifetime,
+    pub state: State,
+    /// The last password was wrong.
+    pub wrong: bool,
+    pub focus_field: bool,
+    deadline: Instant,
+    strong: Strong,
+    /// The requesting program as the user knows it.
+    name: String,
+    face: Face,
+}
+
+impl View {
+    pub fn new(request: PromptRequest, strong: Strong, name: String, face: Face) -> View {
+        View {
+            field: PasswordField::new(),
+            lifetime: request.lifetime,
+            state: State::Editing,
+            wrong: false,
+            focus_field: true,
+            deadline: Instant::now() + Duration::from_secs(u64::from(request.timeout)),
+            strong,
+            name,
+            face,
+            request,
+        }
+    }
+
+    /// The answer the user has entered. Wipes the field.
+    pub fn answer(&mut self) -> PromptAnswer {
+        PromptAnswer::Password {
+            password: self.field.take(),
+            lifetime: self.lifetime,
+        }
+    }
+
+    pub fn wipe(&mut self) {
+        self.field.clear();
+    }
+
+    /// Draws the prompt at the top of `ui` and returns its height.
+    pub fn show(&mut self, ui: &mut Ui) -> (Action, f32) {
+        let look = Look {
+            palette: Palette::of(ui),
+            strong: self.strong,
+        };
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, look.palette.bg);
+        // What a screen reader announces when the window opens.
+        let title = text::window_title(&self.request);
+        ui.ctx()
+            .accesskit_node_builder(egui::accesskit_root_id(), |node| node.set_label(title));
+        let mut action = Action::None;
+        let laid_out = egui::Frame::new()
+            .inner_margin(Margin {
+                left: MARGIN as i8,
+                right: MARGIN as i8,
+                top: MARGIN as i8 + 4,
+                bottom: MARGIN as i8 - 2,
+            })
+            .show(ui, |ui| {
+                ui.set_width(WIDTH - 2.0 * MARGIN);
+                action = self.body(ui, &look);
+            });
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            action = Action::Cancel;
+        }
+        (action, laid_out.response.rect.height())
+    }
+
+    fn header(&self, ui: &mut Ui, look: &Look) {
+        let palette = look.palette;
+        ui.vertical_centered(|ui| {
+            widgets::face(ui, look, &self.face, &self.name);
+            ui.add_space(16.0);
+            let title = text::title(&self.request, &self.name);
+            ui.add(Label::new(look.strong.text(title, TITLE).color(palette.text)).wrap());
+            if matches!(self.request.what, PromptWhat::Unlock) {
+                ui.add_space(8.0);
+                let reason = text::unlock_reason(&self.name);
+                ui.add(Label::new(RichText::new(reason).size(BODY).color(palette.muted)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.add(
+                Label::new(
+                    RichText::new(&self.request.subject.exe)
+                        .text_style(TextStyle::Monospace)
+                        .color(palette.muted),
+                )
+                .truncate(),
+            );
+            ui.add_space(4.0);
+            let provenance = text::provenance(&self.request);
+            ui.add(Label::new(RichText::new(provenance).size(SMALL).color(palette.faint)).wrap());
+        });
+    }
+
+    fn body(&mut self, ui: &mut Ui, look: &Look) -> Action {
+        let palette = look.palette;
+        self.header(ui, look);
+
+        if let PromptWhat::Access(access) = &self.request.what {
+            ui.add_space(20.0);
+            let rest = text::unnamed_items(access);
+            let mut rows: Vec<Row<'_>> = access
+                .labels
+                .iter()
+                .map(|label| Row {
+                    label,
+                    quiet: false,
+                    aside: access.collection.as_deref(),
+                })
+                .collect();
+            if let Some(rest) = &rest {
+                rows.push(Row {
+                    label: rest,
+                    quiet: true,
+                    aside: None,
+                });
+            }
+            widgets::rows(ui, look, &rows);
+        }
+
+        if let Some(caution) = text::caution(&self.request.subject) {
+            ui.add_space(10.0);
+            widgets::caution(ui, look, caution);
+        }
+
+        let editing = matches!(self.state, State::Editing);
+        if self.request.lifetimes.len() > 1 {
+            ui.add_space(16.0);
+            ui.label(
+                RichText::new(text::HOW_LONG)
+                    .size(SMALL)
+                    .color(palette.muted),
+            );
+            ui.add_space(6.0);
+            widgets::lifetimes(
+                ui,
+                look,
+                &mut self.lifetime,
+                &self.request.lifetimes,
+                editing,
+            );
+        }
+
+        ui.add_space(if self.request.lifetimes.len() > 1 {
+            10.0
+        } else {
+            18.0
+        });
+        let field = self.field.show(ui, look, editing, text::PASSWORD);
+        // The password field is where typing goes unless the user moved to
+        // another control: at the start, after a wrong password, and when
+        // focus was dropped by a click on nothing or by the window losing it.
+        let nothing_focused = ui.memory(|memory| memory.focused().is_none());
+        if editing && (self.focus_field || nothing_focused) {
+            field.request_focus();
+            self.focus_field = false;
+        }
+
+        let status = match self.state {
+            State::Checking => Some((text::CHECKING.to_owned(), palette.muted)),
+            State::Throttled(until) => {
+                let left = until.saturating_duration_since(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                Some((text::throttled(left.as_secs() + 1), palette.error))
+            }
+            State::Editing if self.wrong => Some((text::WRONG_PASSWORD.to_owned(), palette.error)),
+            State::Editing => {
+                let left = self.deadline.saturating_duration_since(Instant::now());
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                (left <= Duration::from_secs(30))
+                    .then(|| (text::closes_in(left.as_secs()), palette.muted))
+            }
+        };
+        // The line is always there, so the window keeps its height as
+        // messages come and go.
+        ui.add_space(7.0);
+        let (line, color) = status.unwrap_or((" ".to_owned(), palette.bg));
+        ui.label(RichText::new(line).size(SMALL).color(color));
+        ui.add_space(12.0);
+
+        let (no, yes) = match self.request.what {
+            PromptWhat::Unlock => (text::CANCEL, text::UNLOCK),
+            PromptWhat::Access(_) => (text::DENY, text::ALLOW),
+        };
+        let ready = editing && !self.field.is_empty();
+        let mut submit =
+            ready && field.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let width = (ui.available_width() - 10.0) / 2.0;
+            cancel |= widgets::button(ui, look, no, false, true, width).clicked();
+            submit |= widgets::button(ui, look, yes, true, ready, width).clicked();
+        });
+
+        if cancel {
+            Action::Cancel
+        } else if submit {
+            Action::Submit
+        } else {
+            Action::None
+        }
+    }
+}
+
+/// Lays the prompt out without a window and returns the height it needs.
+///
+/// The window is created at exactly this size and never resized: a Wayland
+/// client that changes its own size right after appearing races with the
+/// compositor placing it, and a fixed size is also what makes tiling
+/// compositors float the window.
+pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> f32 {
+    let ctx = egui::Context::default();
+    fonts.install(&ctx);
+    let face = Face::Letter('a');
+    let mut view = View::new(request.clone(), fonts.strong, name.to_owned(), face);
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            vec2(WIDTH, 4096.0),
+        )),
+        ..Default::default()
+    };
+    let mut height = 0.0;
+    // Wrapped, centred text settles on the second pass.
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(input(), |ui| height = view.show(ui).1);
+        // Nothing is drawn from this context, so its textures go unused.
+        output.textures_delta.clear();
+    }
+    height.ceil() + 1.0
+}
