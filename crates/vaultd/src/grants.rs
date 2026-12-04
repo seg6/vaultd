@@ -1,0 +1,453 @@
+//! Standing permissions: this subject may do these things to that object.
+//!
+//! Persistent grants are stored encrypted, one row each. Everything shorter
+//! lives only here and is gone when the store locks. Grants for a single
+//! process are keyed on its pidfs instance id, and a pidfd is kept for each
+//! such process so its grants can be dropped when it exits.
+
+use std::collections::HashMap;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+
+use vaultd_proto::frame::{decode, encode};
+use vaultd_proto::{GrantInfo, Id, Level, Lifetime, ObjectMatch, Op, Ops, Origin, SubjectMatch};
+
+use crate::error::Result;
+use crate::subject::Subject;
+use crate::vault::{Vault, now};
+
+#[derive(Default)]
+pub struct Grants {
+    list: Vec<GrantInfo>,
+    watched: HashMap<u64, OwnedFd>,
+}
+
+pub struct NewGrant<'a> {
+    pub subject: &'a Subject,
+    pub pidfd: BorrowedFd<'a>,
+    pub object: ObjectMatch,
+    pub ops: Ops,
+    pub level: Option<Level>,
+    /// Longest lifetime wanted. The subject's class may shorten it.
+    pub lifetime: Lifetime,
+    pub origin: Origin,
+}
+
+fn exited(pidfd: BorrowedFd<'_>) -> bool {
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one pollfd, zero timeout. A pidfd becomes readable on exit.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0 && poll.revents != 0
+}
+
+impl Grants {
+    /// Replaces the table with the stored persistent grants.
+    pub fn load(&mut self, vault: &Vault) -> Result<()> {
+        self.clear();
+        for stored in vault.grants_load()? {
+            let Ok(mut grant) = decode::<GrantInfo>(&stored.plain) else {
+                eprintln!("vaultd: ignoring grant {} that does not parse", stored.id);
+                continue;
+            };
+            // The row id is what the ciphertext is bound to.
+            if grant.id != stored.id || grant.lifetime != Lifetime::Persistent {
+                continue;
+            }
+            grant.last_used = stored.last_used;
+            grant.uses = stored.uses;
+            self.list.push(grant);
+        }
+        Ok(())
+    }
+
+    /// Forgets every grant. Persistent ones stay on disk.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.watched.clear();
+    }
+
+    pub fn list(&self) -> &[GrantInfo] {
+        &self.list
+    }
+
+    /// Drops the grants of processes that have exited.
+    pub fn sweep(&mut self) {
+        let list = &mut self.list;
+        self.watched.retain(|instance, pidfd| {
+            let subject = SubjectMatch::Instance(*instance);
+            if exited(pidfd.as_fd()) {
+                list.retain(|grant| grant.subject != subject);
+                return false;
+            }
+            list.iter().any(|grant| grant.subject == subject)
+        });
+    }
+
+    /// A grant letting `subject` perform `op`, preferring the longest-lived
+    /// so a single-use grant is not spent when a standing one would do.
+    pub fn find(
+        &self,
+        subject: &Subject,
+        item: Option<&Id>,
+        collection: &Id,
+        op: Op,
+    ) -> Option<&GrantInfo> {
+        let identity = subject.matcher();
+        let instance = SubjectMatch::Instance(subject.instance);
+        self.list
+            .iter()
+            .filter(|grant| grant.ops.allows(op))
+            .filter(|grant| match grant.object {
+                ObjectMatch::Item(id) => Some(&id) == item,
+                ObjectMatch::Collection(id) => id == *collection,
+            })
+            .filter(|grant| grant.subject == identity || grant.subject == instance)
+            .max_by_key(|grant| grant.lifetime)
+    }
+
+    pub fn add(&mut self, vault: &Vault, new: NewGrant<'_>) -> Result<GrantInfo> {
+        let lifetime = new.lifetime.min(new.subject.max_lifetime());
+        // Anything that ends with the process is tied to the process.
+        let subject = if lifetime <= Lifetime::Process {
+            SubjectMatch::Instance(new.subject.instance)
+        } else {
+            new.subject.matcher()
+        };
+
+        if let Some(existing) = self.list.iter_mut().find(|grant| {
+            grant.subject == subject && grant.object == new.object && grant.lifetime == lifetime
+        }) {
+            let merged = Ops {
+                read: existing.ops.read || new.ops.read,
+                write: existing.ops.write || new.ops.write,
+                delete: existing.ops.delete || new.ops.delete,
+            };
+            if merged != existing.ops {
+                let mut widened = existing.clone();
+                widened.ops = merged;
+                if lifetime == Lifetime::Persistent {
+                    vault.grant_put(&widened.id, &encode(&widened)?)?;
+                }
+                *existing = widened;
+            }
+            return Ok(existing.clone());
+        }
+
+        let grant = GrantInfo {
+            id: Id::random(),
+            subject,
+            object: new.object,
+            ops: new.ops,
+            level: new.level,
+            lifetime,
+            origin: new.origin,
+            created: now(),
+            last_used: 0,
+            uses: 0,
+        };
+        if lifetime == Lifetime::Persistent {
+            vault.grant_put(&grant.id, &encode(&grant)?)?;
+        }
+        if let SubjectMatch::Instance(instance) = grant.subject
+            && !self.watched.contains_key(&instance)
+        {
+            self.watched
+                .insert(instance, new.pidfd.try_clone_to_owned()?);
+        }
+        self.list.push(grant.clone());
+        Ok(grant)
+    }
+
+    /// Records a use. A single-use grant is spent by a read.
+    pub fn used(&mut self, vault: &Vault, id: &Id, op: Op) {
+        let Some(index) = self.list.iter().position(|grant| grant.id == *id) else {
+            return;
+        };
+        let grant = &mut self.list[index];
+        grant.last_used = now();
+        grant.uses += 1;
+        match grant.lifetime {
+            Lifetime::Persistent => {
+                if let Err(err) = vault.grant_touch(id) {
+                    eprintln!("vaultd: cannot record the use of grant {id}: {err}");
+                }
+            }
+            Lifetime::Once if op == Op::Read => {
+                self.list.remove(index);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn revoke(&mut self, vault: &Vault, id: &Id) -> Result<Option<GrantInfo>> {
+        let Some(index) = self.list.iter().position(|grant| grant.id == *id) else {
+            return Ok(None);
+        };
+        if self.list[index].lifetime == Lifetime::Persistent {
+            vault.grant_delete(id)?;
+        }
+        Ok(Some(self.list.remove(index)))
+    }
+
+    /// Removes every grant on an object that no longer exists.
+    pub fn forget(&mut self, vault: &Vault, object: ObjectMatch) -> Result<()> {
+        let mut failed = None;
+        self.list.retain(|grant| {
+            if grant.object != object {
+                return true;
+            }
+            if grant.lifetime == Lifetime::Persistent
+                && let Err(err) = vault.grant_delete(&grant.id)
+            {
+                failed = Some(err);
+            }
+            false
+        });
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use vaultd_proto::Class;
+
+    use super::*;
+    use crate::subject::pidfd_open;
+    use crate::vault::tests::new_vault;
+
+    pub(crate) fn subject(class: Class, instance: u64) -> Subject {
+        Subject {
+            instance,
+            pid: 4242,
+            uid: 1000,
+            exe: "/usr/lib/chromium/chromium".into(),
+            sha256: Some([7; 32]),
+            package: (class == Class::Package).then(|| "chromium".to_owned()),
+            sandbox: (class == Class::Sandboxed)
+                .then(|| ("flatpak".to_owned(), "org.example.App".to_owned())),
+            class,
+            flags: Vec::new(),
+            unit: None,
+            ancestry: Vec::new(),
+        }
+    }
+
+    fn new_grant<'a>(
+        subject: &'a Subject,
+        pidfd: &'a OwnedFd,
+        object: ObjectMatch,
+        lifetime: Lifetime,
+    ) -> NewGrant<'a> {
+        NewGrant {
+            subject,
+            pidfd: pidfd.as_fd(),
+            object,
+            ops: Ops::ALL,
+            level: None,
+            lifetime,
+            origin: Origin::Creator,
+        }
+    }
+
+    #[test]
+    fn a_package_grant_survives_a_new_process_and_a_reload() {
+        let (_dir, vault, _code, collection) = new_vault("grants-package");
+        let me = pidfd_open(std::process::id()).unwrap();
+        let item = Id::random();
+        let mut grants = Grants::default();
+
+        let first = subject(Class::Package, 1);
+        let grant = grants
+            .add(
+                &vault,
+                new_grant(&first, &me, ObjectMatch::Item(item), Lifetime::Persistent),
+            )
+            .unwrap();
+        assert_eq!(grant.lifetime, Lifetime::Persistent);
+        assert!(matches!(grant.subject, SubjectMatch::Package { .. }));
+
+        // A later process of the same package, after the store was reloaded.
+        let later = subject(Class::Package, 2);
+        grants.load(&vault).unwrap();
+        assert!(
+            grants
+                .find(&later, Some(&item), &collection, Op::Read)
+                .is_some()
+        );
+        assert!(
+            grants
+                .find(&later, Some(&Id::random()), &collection, Op::Read)
+                .is_none()
+        );
+
+        // Another program does not inherit it, nor does the same path once
+        // it stops being the packaged file.
+        let mut other = subject(Class::Package, 3);
+        other.package = Some("not-chromium".into());
+        assert!(
+            grants
+                .find(&other, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+        let copy = subject(Class::UserBinary, 4);
+        assert!(
+            grants
+                .find(&copy, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+
+        grants.used(&vault, &grant.id, Op::Read);
+        grants.load(&vault).unwrap();
+        assert_eq!(grants.list()[0].uses, 1);
+
+        assert!(grants.revoke(&vault, &grant.id).unwrap().is_some());
+        grants.load(&vault).unwrap();
+        assert!(grants.list().is_empty());
+    }
+
+    #[test]
+    fn class_caps_the_lifetime_and_short_grants_stay_in_memory() {
+        let (_dir, vault, _code, collection) = new_vault("grants-caps");
+        let me = pidfd_open(std::process::id()).unwrap();
+        let item = Id::random();
+        let mut grants = Grants::default();
+
+        let script = subject(Class::Interpreter, 10);
+        let grant = grants
+            .add(
+                &vault,
+                new_grant(&script, &me, ObjectMatch::Item(item), Lifetime::Persistent),
+            )
+            .unwrap();
+        assert_eq!(grant.lifetime, Lifetime::Process);
+        assert_eq!(grant.subject, SubjectMatch::Instance(10));
+
+        // Another run of the same interpreter is another process.
+        let rerun = subject(Class::Interpreter, 11);
+        assert!(
+            grants
+                .find(&rerun, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+        assert!(
+            grants
+                .find(&script, Some(&item), &collection, Op::Read)
+                .is_some()
+        );
+
+        let opaque = subject(Class::Opaque, 12);
+        let once = grants
+            .add(
+                &vault,
+                new_grant(&opaque, &me, ObjectMatch::Item(item), Lifetime::Persistent),
+            )
+            .unwrap();
+        assert_eq!(once.lifetime, Lifetime::Once);
+        grants.used(&vault, &once.id, Op::Read);
+        assert!(
+            grants
+                .find(&opaque, Some(&item), &collection, Op::Read)
+                .is_none()
+        );
+
+        // Nothing above reached the database.
+        grants.load(&vault).unwrap();
+        assert!(grants.list().is_empty());
+    }
+
+    #[test]
+    fn grants_merge_cover_collections_and_follow_their_object() {
+        let (_dir, vault, _code, collection) = new_vault("grants-merge");
+        let me = pidfd_open(std::process::id()).unwrap();
+        let item = Id::random();
+        let mut grants = Grants::default();
+        let app = subject(Class::Sandboxed, 20);
+
+        let mut read_only = new_grant(&app, &me, ObjectMatch::Item(item), Lifetime::Session);
+        read_only.ops = Ops::READ;
+        let first = grants.add(&vault, read_only).unwrap();
+        assert!(
+            grants
+                .find(&app, Some(&item), &collection, Op::Write)
+                .is_none()
+        );
+        let second = grants
+            .add(
+                &vault,
+                new_grant(&app, &me, ObjectMatch::Item(item), Lifetime::Session),
+            )
+            .unwrap();
+        assert_eq!(first.id, second.id);
+        assert!(
+            grants
+                .find(&app, Some(&item), &collection, Op::Write)
+                .is_some()
+        );
+
+        grants
+            .add(
+                &vault,
+                new_grant(
+                    &app,
+                    &me,
+                    ObjectMatch::Collection(collection),
+                    Lifetime::Persistent,
+                ),
+            )
+            .unwrap();
+        let elsewhere = Id::random();
+        assert!(
+            grants
+                .find(&app, Some(&elsewhere), &collection, Op::Read)
+                .is_some()
+        );
+        assert!(grants.find(&app, None, &collection, Op::Write).is_some());
+        assert!(
+            grants
+                .find(&app, Some(&elsewhere), &Id::random(), Op::Read)
+                .is_none()
+        );
+
+        grants
+            .forget(&vault, ObjectMatch::Collection(collection))
+            .unwrap();
+        grants.forget(&vault, ObjectMatch::Item(item)).unwrap();
+        assert!(grants.list().is_empty());
+        grants.load(&vault).unwrap();
+        assert!(grants.list().is_empty());
+    }
+
+    #[test]
+    fn grants_of_an_exited_process_are_swept() {
+        let (_dir, vault, _code, collection) = new_vault("grants-sweep");
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pidfd = pidfd_open(child.id()).unwrap();
+        let item = Id::random();
+        let mut grants = Grants::default();
+        let script = subject(Class::Interpreter, 30);
+
+        grants
+            .add(
+                &vault,
+                new_grant(&script, &pidfd, ObjectMatch::Item(item), Lifetime::Process),
+            )
+            .unwrap();
+        grants.sweep();
+        assert!(
+            grants
+                .find(&script, Some(&item), &collection, Op::Read)
+                .is_some()
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        grants.sweep();
+        assert!(grants.list().is_empty());
+    }
+}
