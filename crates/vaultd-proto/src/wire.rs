@@ -38,6 +38,7 @@ pub enum Outcome {
 #[serde(tag = "method", content = "params")]
 pub enum Call {
     Hello(Hello),
+    Confirm(Confirm),
     Status,
     Whoami,
     Init(Init),
@@ -89,6 +90,7 @@ impl Call {
             Call::SshGenerate(_) => "SshGenerate",
             Call::SshList => "SshList",
             Call::Hello(_) => "Hello",
+            Call::Confirm(_) => "Confirm",
             Call::Status => "Status",
             Call::Whoami => "Whoami",
             Call::Init(_) => "Init",
@@ -278,6 +280,19 @@ pub struct HelloReply {
     pub version: u32,
     pub mode: Mode,
     pub state: StoreState,
+    /// What the client sends back in [`Confirm`], its next request.
+    #[serde(default)]
+    pub token: String,
+}
+
+/// The second request on a connection: the value the core's greeting
+/// carried. Only a program that read the greeting can write it, which is
+/// how the core knows what program its requests come from. A process
+/// that wrote its requests ahead and then became another program could
+/// not have written this one.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Confirm {
+    pub token: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

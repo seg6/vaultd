@@ -335,6 +335,19 @@ fn served_by_a_program(file: &File) -> bool {
     unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) == 0 && fs.f_type as i64 == FUSE_SUPER_MAGIC }
 }
 
+/// The file a process runs, by device and inode. An `exec` changes it
+/// and nothing else does.
+pub fn program(pidfd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let pid = pidfd_info(pidfd)
+        .map(|info| info.pid)
+        .or_else(|_| pidfd_pid(pidfd))
+        .ok()?;
+    let meta = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
+    // The number was this process's for as long as it is still there.
+    pidfd_alive(pidfd).then(|| (meta.dev(), meta.ino()))
+}
+
 /// Whether two pidfds are for the same process.
 pub fn same_process(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> bool {
     matches!((inode(a), inode(b)), (Ok(a), Ok(b)) if a == b)

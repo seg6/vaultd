@@ -777,3 +777,132 @@ fn a_program_cannot_pass_for_another_on_the_cores_socket() {
     }
     assert!(frame::recv(mine.as_fd()).unwrap().is_none());
 }
+
+/// A process that opens a connection, says hello, writes the requests it
+/// is sent and then becomes `program`. What comes back is the connection,
+/// for reading the answers, and the way to send it its requests.
+fn wrote_then_became(
+    program: &str,
+    socket: &Path,
+    requests: usize,
+) -> (thread::JoinHandle<Child>, UnixStream, UnixStream) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let path = socket.as_os_str().as_bytes().to_vec();
+    let hello = frame::encode(&Request {
+        id: 1,
+        call: Call::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            channel: Channel::Direct,
+            client: "borrowed".into(),
+        }),
+    })
+    .unwrap();
+    let mut command = Command::new(program);
+    command.arg("30").stdout(Stdio::null());
+    // SAFETY: between fork and exec the child makes system calls, and
+    // allocates, which the C library allows a forked child.
+    unsafe {
+        command.pre_exec(move || {
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in address.sun_path.iter_mut().zip(&path) {
+                *to = *from as libc::c_char;
+            }
+            let sock = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let connected = libc::connect(
+                sock,
+                (&raw const address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            if sock < 0 || connected != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let sock = BorrowedFd::borrow_raw(sock);
+            frame::send(theirs.as_fd(), b"", Some(sock))?;
+            frame::send(sock, &hello, None)?;
+            for _ in 0..requests {
+                let request = frame::recv(theirs.as_fd())?
+                    .ok_or_else(|| std::io::Error::other("no request to write"))?;
+                frame::send(sock, &request.payload, None)?;
+            }
+            Ok(())
+        });
+    }
+    // Starting it returns once it has become the program, which it does
+    // after it was sent its requests.
+    let child = thread::spawn(move || command.spawn().unwrap());
+    let handed = frame::recv(ours.as_fd()).unwrap().unwrap();
+    (child, UnixStream::from(handed.fd.unwrap()), ours)
+}
+
+/// The other order: the process writes its requests itself, as the
+/// program it is, and becomes a program that has permission before the
+/// core gets to them. The core looks at who asks when it handles a
+/// request, so it has to notice that the program is no longer the one
+/// that wrote it.
+#[test]
+fn a_request_written_before_becoming_another_program_is_not_that_programs() {
+    let (daemon, mut owner) = Daemon::initialised("write-then-exec");
+    let id = add(&mut owner, "default", "mail", "hunter2");
+    revoke_all(&mut owner);
+    // Something long to answer with, so that the core is still sending
+    // when the process becomes the other program.
+    let long = add(&mut owner, "default", "filler", &"x".repeat(900 * 1024));
+    for item in [id, long] {
+        owner
+            .call(Call::AddGrant(AddGrant {
+                exe: "/usr/bin/sleep".into(),
+                object: ObjectMatch::Item(item),
+                ops: Ops::READ,
+            }))
+            .unwrap();
+    }
+
+    let (sleep, connection, feed) = wrote_then_became("/usr/bin/sleep", &daemon.socket, 3);
+    let answer = |what: &str| -> Option<Response> {
+        let frame = frame::recv_reply(connection.as_fd()).unwrap()?;
+        Some(frame::decode(&frame.payload).unwrap_or_else(|err| panic!("{what}: {err}")))
+    };
+    let Some(Response {
+        outcome: Outcome::Ok(Reply::Hello(hello)),
+        ..
+    }) = answer("hello")
+    else {
+        panic!("no hello");
+    };
+    // It does everything right while it is still itself, then asks.
+    let calls = [
+        Call::Confirm(Confirm { token: hello.token }),
+        Call::GetSecret(ById { id: long }),
+        Call::GetSecret(ById { id }),
+    ];
+    for (number, call) in calls.into_iter().enumerate() {
+        let request = frame::encode(&Request {
+            id: number as u64 + 2,
+            call,
+        })
+        .unwrap();
+        frame::send(feed.as_fd(), &request, None).unwrap();
+    }
+    // It is the other program from here on.
+    let mut sleep = sleep.join().unwrap();
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{}/exe", sleep.id())).unwrap(),
+        Path::new("/usr/bin/sleep")
+    );
+
+    while let Some(response) = answer("an answer") {
+        if response.id == 4 || response.id == 0 {
+            match response.outcome {
+                Outcome::Ok(reply) => panic!("handed out as the other program: {reply:?}"),
+                Outcome::Err(body) => assert!(
+                    matches!(body.code, ErrorCode::NeedsConsent | ErrorCode::Denied),
+                    "{body:?}"
+                ),
+            }
+            break;
+        }
+    }
+    sleep.kill().unwrap();
+    sleep.wait().unwrap();
+}

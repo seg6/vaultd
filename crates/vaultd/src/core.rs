@@ -433,6 +433,8 @@ impl Inner {
                     version: PROTOCOL_VERSION,
                     mode: self.mode(),
                     state: self.lock().vault.state(),
+                    // The connection's own thread puts it in.
+                    token: String::new(),
                 }))
             }
             Call::Init(init) => {
@@ -985,6 +987,7 @@ impl State {
             Call::ListConsents => Ok(Reply::Consents(self.pending_consents())),
 
             Call::Hello(_)
+            | Call::Confirm(_)
             | Call::Init(_)
             | Call::Unlock(_)
             | Call::Authenticate(_)

@@ -15,6 +15,7 @@ use vaultd_proto::{
 };
 
 use crate::core::{Caller, Core, Session};
+use crate::crypto;
 use crate::error::{Error, Result};
 use crate::events::{self, Sink};
 use crate::subject::{self, Subject};
@@ -190,6 +191,20 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
     // the socket to another and become a program the store trusts, and
     // the kernel would go on naming it.
     let mut owner: Option<OwnedFd> = None;
+    // The program that process ran when it was greeted, and what it has
+    // to send back to show that it read the greeting as that program.
+    // Who asks is looked at when a request is handled, which can be long
+    // after it was written: a process can write its requests and become
+    // a program the store trusts before the core gets to them. So the
+    // connection is one program's as well as one process's, and it ends
+    // when the process runs another.
+    //
+    // A program the core cannot read (another user's without the
+    // capability, or one that hides itself) is pinned as that: it has no
+    // identity to lend, and turning into one that can be read is a change
+    // like any other.
+    let mut program: Option<Option<(u64, u64)>> = None;
+    let mut token: Option<String> = None;
     loop {
         for event in session.sink().take() {
             frame::send(sock, &frame::encode(&EventFrame { event })?, None)?;
@@ -241,6 +256,27 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
         };
         let method = call.name();
         let shows = matches!(call, Call::ShowConsent);
+        let greets = matches!(call, Call::Hello(_));
+        if let Some(expected) = token.take() {
+            // Nothing else is handled before the greeting came back. A
+            // program that was exec'd into does not know to send it, and
+            // the one that does know wrote it after it was greeted.
+            let confirmed = matches!(&call, Call::Confirm(confirm)
+                if crypto::mac_eq(confirm.token.as_bytes(), expected.as_bytes()));
+            if !confirmed || Some(subject::program(peer)) != program {
+                return turn_away(
+                    sock,
+                    ErrorCode::Denied,
+                    "the greeting was not confirmed by the program that was greeted",
+                );
+            }
+            let reply = frame::encode(&Response {
+                id,
+                outcome: Outcome::Ok(vaultd_proto::Reply::Done),
+            })?;
+            frame::send(sock, &reply, None)?;
+            continue;
+        }
 
         // Inspected again for every request: the process may have exec'd
         // something else since the last one.
@@ -267,12 +303,30 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             },
         };
 
+        // After the look at the process, not before: had it become another
+        // program in between, the look would have been at that one.
+        if program.is_some_and(|pinned| subject::program(peer) != pinned) {
+            return turn_away(
+                sock,
+                ErrorCode::Denied,
+                "this connection belongs to the program that opened it",
+            );
+        }
+
         let owner = core.inspector().owner();
         let result = admit(&peer_subject, owner)
             .and_then(|()| admit(caller.subject, owner))
             .and_then(|()| core.dispatch(session, &caller, call));
         let reply_ok = Some(result.is_ok());
         let outcome = match result {
+            Ok(vaultd_proto::Reply::Hello(mut hello)) if greets => {
+                let mut bytes = [0u8; 16];
+                vaultd_proto::random_bytes(&mut bytes);
+                hello.token = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                token = Some(hello.token.clone());
+                program = Some(subject::program(peer));
+                Outcome::Ok(vaultd_proto::Reply::Hello(hello))
+            }
             Ok(reply) => Outcome::Ok(reply),
             Err(err) => {
                 if err.is_internal() {

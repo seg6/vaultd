@@ -18,7 +18,7 @@ pub use secret::Secret;
 pub use wire::*;
 
 /// Version of the protocol spoken by this crate.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side will send or accept.
 pub const MAX_FRAME: usize = 1 << 20;

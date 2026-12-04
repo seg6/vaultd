@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::frame;
 use crate::{
-    Call, Channel, ConsentInfo, ErrorBody, Event, Hello, HelloReply, Id, Incoming,
+    Call, Channel, Confirm, ConsentInfo, ErrorBody, Event, Hello, HelloReply, Id, Incoming,
     PROTOCOL_VERSION, Reply, Request,
 };
 
@@ -70,8 +70,14 @@ impl Client {
             channel,
             client: name.to_owned(),
         }))?;
-        match reply {
-            Reply::Hello(hello) => Ok((client, hello)),
+        let hello = match reply {
+            Reply::Hello(hello) => hello,
+            other => return Err(unexpected(&other)),
+        };
+        match client.call(Call::Confirm(Confirm {
+            token: hello.token.clone(),
+        }))? {
+            Reply::Done => Ok((client, hello)),
             other => Err(unexpected(&other)),
         }
     }
