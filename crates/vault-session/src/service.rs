@@ -147,8 +147,8 @@ pub struct Service {
     peers: HashMap<String, Peer>,
     sessions: HashMap<String, Session>,
     asking: HashMap<String, Asking>,
-    /// Where this session shows windows, for a core that has no display of
-    /// its own.
+    /// Where the session showed windows when this service started. A core
+    /// started before the session has no display of its own.
     display: BTreeMap<String, String>,
     serial: u64,
 }
@@ -1115,9 +1115,15 @@ impl Service {
             return;
         };
         let owner = asking.owner.clone();
+        // This service can outlive the session it started in, and the next
+        // session may show its windows somewhere else.
+        let mut display = self.display.clone();
+        if let Some(now) = crate::bus::session_environment(&self.bus) {
+            crate::refresh(&mut display, &now);
+        }
         let start = StartConsent {
             what: asking.what.clone(),
-            display: self.display.clone(),
+            display,
         };
         match self.ask(&owner, Call::StartConsent(start)) {
             Ok(Reply::Consent(info)) if info.state == ConsentState::Pending => {

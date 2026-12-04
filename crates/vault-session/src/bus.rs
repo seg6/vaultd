@@ -122,6 +122,24 @@ pub fn process_of(bus: &Connection, sender: &str) -> Result<OwnedFd, Fault> {
         .map_err(|err| refuse(&err.to_string()))
 }
 
+/// The environment of the user's service manager, which a session keeps
+/// up to date with where it shows windows. `None` where there is no such
+/// manager on this bus.
+pub fn session_environment(bus: &Connection) -> Option<Vec<String>> {
+    let reply = bus
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.systemd1.Manager", "Environment"),
+        )
+        .ok()?;
+    let body = reply.body();
+    let value: zbus::zvariant::Value<'_> = body.deserialize().ok()?;
+    Vec::<String>::try_from(value).ok()
+}
+
 /// Counts method calls that have been read and not handled yet.
 #[derive(Clone, Default)]
 pub struct Backlog(Arc<AtomicUsize>);

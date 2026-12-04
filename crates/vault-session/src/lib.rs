@@ -34,23 +34,40 @@ pub struct Options {
     pub replace: bool,
 }
 
-/// Where this session shows windows, to pass on with consent requests: a
-/// core started before the session has no display of its own.
+/// The variables that say where a session shows its windows. They change
+/// from one session to the next.
+const WHERE: [&str; 5] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+];
+
+/// The variables that say in which language. They are the user's and stay
+/// as this service was given them.
+const LANGUAGE: [&str; 4] = ["LANG", "LC_ALL", "LC_MESSAGES", "LC_CTYPE"];
+
+/// Where the session showed windows when this service started, and in
+/// which language.
 fn display() -> BTreeMap<String, String> {
-    [
-        "WAYLAND_DISPLAY",
-        "DISPLAY",
-        "XAUTHORITY",
-        "XDG_SESSION_TYPE",
-        "XDG_CURRENT_DESKTOP",
-        "LANG",
-        "LC_ALL",
-        "LC_MESSAGES",
-        "LC_CTYPE",
-    ]
-    .into_iter()
-    .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
-    .collect()
+    WHERE
+        .into_iter()
+        .chain(LANGUAGE)
+        .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+        .collect()
+}
+
+/// Brings where windows are shown up to date from an environment given as
+/// `NAME=value` lines. A name the lines do not mention keeps what it had.
+pub(crate) fn refresh(display: &mut BTreeMap<String, String>, environment: &[String]) {
+    for line in environment {
+        if let Some((name, value)) = line.split_once('=')
+            && WHERE.contains(&name)
+        {
+            display.insert(name.to_owned(), value.to_owned());
+        }
+    }
 }
 
 /// Serves the Secret Service until the bus or the name is gone. `ready` is
@@ -91,4 +108,34 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
     ready();
     let service = Service::new(bus, link, display());
     Ok(service.run(rx, || backlog.handled()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_display_follows_the_session_and_nothing_else_does() {
+        let mut display = BTreeMap::from([
+            ("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned()),
+            ("LANG".to_owned(), "de_DE.UTF-8".to_owned()),
+        ]);
+        let environment = [
+            "WAYLAND_DISPLAY=wayland-0".to_owned(),
+            "DISPLAY=:0".to_owned(),
+            "LANG=C".to_owned(),
+            "LD_PRELOAD=/tmp/evil.so".to_owned(),
+            "PATH=/tmp".to_owned(),
+            "nonsense".to_owned(),
+        ];
+        refresh(&mut display, &environment);
+        assert_eq!(
+            display,
+            BTreeMap::from([
+                ("DISPLAY".to_owned(), ":0".to_owned()),
+                ("LANG".to_owned(), "de_DE.UTF-8".to_owned()),
+                ("WAYLAND_DISPLAY".to_owned(), "wayland-0".to_owned()),
+            ])
+        );
+    }
 }
