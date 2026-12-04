@@ -9,6 +9,7 @@
 pub mod bus;
 pub mod dh;
 pub mod fault;
+pub mod import;
 mod introspect;
 pub mod link;
 pub mod logind;
