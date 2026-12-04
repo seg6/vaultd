@@ -10,6 +10,10 @@
 # three, each after the lines of its kind that are already there. The
 # password line has to come after the module that changes the password
 # (pam_unix.so, often through "include"), so both passwords are known.
+#
+# Many of these files include another one ("auth include login"). Lines
+# in the included file then count for every file that includes it, the
+# screen locker's too. Having them in both does no harm.
 
 -auth      optional  pam_vaultd.so
 -session   optional  pam_vaultd.so
