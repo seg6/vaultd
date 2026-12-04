@@ -14,8 +14,8 @@ use crate::text;
 use crate::theme::{BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
 use crate::widgets::{self, Face, Look, Row};
 
-/// How round the corners of a window without a frame are.
-const BARE_RADIUS: f32 = 14.0;
+/// How round the corners of the window are, where they can be.
+const RADIUS: f32 = 14.0;
 
 pub enum State {
     Editing,
@@ -45,9 +45,10 @@ pub struct View {
     /// The requesting program as the user knows it.
     name: String,
     face: Face,
-    /// The window has no frame from anybody: the prompt rounds its own
-    /// corners, draws its own edge and is moved by its background.
-    bare: bool,
+    /// Whether the corners of the window are round. The window never has
+    /// a frame from anybody: the prompt draws its own edge and is moved by
+    /// its background.
+    round: bool,
 }
 
 impl View {
@@ -56,7 +57,7 @@ impl View {
         strong: Strong,
         name: String,
         face: Face,
-        bare: bool,
+        round: bool,
     ) -> View {
         View {
             field: PasswordField::new(),
@@ -68,7 +69,7 @@ impl View {
             strong,
             name,
             face,
-            bare,
+            round,
             request,
         }
     }
@@ -86,9 +87,9 @@ impl View {
         parts.join(". ")
     }
 
-    /// Whether the prompt draws the outline of its own window.
-    pub fn bare(&self) -> bool {
-        self.bare
+    /// Whether what is behind the window's corners shows through.
+    pub fn round(&self) -> bool {
+        self.round
     }
 
     /// The answer the user has entered. Wipes the field.
@@ -109,27 +110,22 @@ impl View {
             palette: Palette::of(ui),
             strong: self.strong,
         };
-        if self.bare {
-            let whole = ui.max_rect();
-            ui.painter()
-                .rect_filled(whole, BARE_RADIUS, look.palette.bg);
-            ui.painter().rect_stroke(
-                whole,
-                BARE_RADIUS,
-                egui::Stroke::new(1.0, look.palette.border),
-                egui::StrokeKind::Inside,
-            );
-            // With no title bar to take hold of, the background moves the
-            // window: a press that no button, field or text takes. It is
-            // not a widget of its own, which a screen reader would find
-            // as a nameless thing to stop at.
-            let pressed = ui.input(|input| input.pointer.primary_pressed());
-            if pressed && !ui.ctx().egui_is_using_pointer() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
-        } else {
-            ui.painter()
-                .rect_filled(ui.max_rect(), 0.0, look.palette.bg);
+        let whole = ui.max_rect();
+        let radius = if self.round { RADIUS } else { 0.0 };
+        ui.painter().rect_filled(whole, radius, look.palette.bg);
+        ui.painter().rect_stroke(
+            whole,
+            radius,
+            egui::Stroke::new(1.0, look.palette.border),
+            egui::StrokeKind::Inside,
+        );
+        // With no title bar to take hold of, the background moves the
+        // window: a press that no button, field or text takes. It is not a
+        // widget of its own, which a screen reader would find as a
+        // nameless thing to stop at.
+        let pressed = ui.input(|input| input.pointer.primary_pressed());
+        if pressed && !ui.ctx().egui_is_using_pointer() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         // What a screen reader announces when the window opens.
         let title = text::window_title(&self.request);

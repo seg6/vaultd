@@ -3580,7 +3580,6 @@ dependencies = [
  "unic-langid",
  "vaultd",
  "vaultd-proto",
- "wayland-client",
  "zbus",
  "zeroize",
 ]

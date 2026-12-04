@@ -145,10 +145,9 @@ impl eframe::App for Dialog {
         }
     }
 
-    /// Nothing behind the rounded corners of a window that draws its own
-    /// outline.
+    /// Nothing of the prompt's own behind its round corners.
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.view.bare() {
+        if self.view.round() {
             [0.0; 4]
         } else {
             visuals.panel_fill.to_normalized_gamma_f32()
