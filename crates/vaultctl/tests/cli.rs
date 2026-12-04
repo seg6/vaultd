@@ -211,6 +211,16 @@ fn a_locked_store_is_unlocked_on_demand_and_recovered_with_the_code() {
     );
     assert!(daemon.run(&["status"], "").stdout.contains("unlocked"));
 
+    // What the login module runs: it opens a locked store and otherwise
+    // does nothing, without reading the password it was given.
+    let unlock = ["--password-fd", "0", "unlock", "--if-locked"];
+    assert!(daemon.run(&unlock, "").ok);
+    assert!(daemon.run(&["lock"], "").ok);
+    assert!(!daemon.run(&unlock, "not-it\n").ok);
+    assert!(daemon.run(&["status"], "").stdout.contains("locked"));
+    assert!(daemon.run(&unlock, "pw\n").ok);
+    assert!(daemon.run(&["status"], "").stdout.contains("unlocked"));
+
     // The password is lost: the recovery code sets a new one.
     assert!(daemon.run(&["lock"], "").ok);
     daemon.with_password(&["passwd", "--recovery"], &format!("{code}\nnew\n"));

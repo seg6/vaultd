@@ -51,6 +51,9 @@ enum Command {
         /// Use the recovery code instead of the password
         #[arg(long)]
         recovery: bool,
+        /// Do nothing, and read no password, unless the store is locked
+        #[arg(long)]
+        if_locked: bool,
     },
     /// Drop every key from the core's memory
     Lock,
@@ -354,7 +357,13 @@ fn run(cli: Cli) -> Result<()> {
             Reply::Whoami(subject) => output::subject(&subject),
             other => return Err(unexpected(&other).into()),
         },
-        Command::Unlock { recovery } => {
+        Command::Unlock {
+            recovery,
+            if_locked,
+        } => {
+            if if_locked && session.hello.state != StoreState::Locked {
+                return Ok(());
+            }
             let credential = if recovery {
                 Credential::Recovery(session.password("Recovery code")?)
             } else {
