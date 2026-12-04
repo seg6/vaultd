@@ -26,7 +26,18 @@ and the guide for moving over.
 .TP
 .BI \-\-socket " PATH"
 The core's socket. The default is
-.IR $XDG_RUNTIME_DIR/vaultd/core.sock .
+.IR /run/vaultd/UID.sock
+where the system keeps the user's store, and
+.I $XDG_RUNTIME_DIR/vaultd/core.sock
+everywhere else.
+.TP
+.BI \-\-prompt " PROGRAM"
+The prompt to start for a core that cannot start one itself, which is the
+case where the system keeps the store: such a core says that a request
+is waiting, and the prompt is started here, in the session, and connects
+to the core. The default is the
+.BR vault\-prompt (1)
+installed next to this program.
 .TP
 .B \-\-replace
 Take the name from a service that allows being replaced.

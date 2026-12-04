@@ -22,7 +22,10 @@ subcommand describes itself with
 .TP
 .BI \-\-socket " PATH"
 The core's socket. The default is
-.IR /run/user/UID/vaultd/core.sock .
+.IR /run/vaultd/UID.sock
+where the system keeps the user's store, and
+.I /run/user/UID/vaultd/core.sock
+everywhere else.
 .TP
 .BI \-\-password\-fd " FD"
 Read the store password from this descriptor, one line, instead of from

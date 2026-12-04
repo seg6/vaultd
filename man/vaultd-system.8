@@ -1,0 +1,80 @@
+.TH VAULTD\-SYSTEM 8 "December 2026" "vaultd 0.1" "System Administration"
+.SH NAME
+vaultd\-system \- have the system keep a user's vaultd store
+.SH SYNOPSIS
+.B vaultd\-system on
+.I USER
+.br
+.B vaultd\-system off
+.I USER
+.br
+.B vaultd\-system status
+.RI [ USER ]
+.SH DESCRIPTION
+By default the core of vaultd,
+.BR vaultd (1),
+is one of the user's own programs. The kernel closes it to the others,
+but the store's files belong to the user, and so does the unit that
+starts the core: a program of theirs can copy the encrypted store, put
+back an older one, or put something else where the core should be.
+.PP
+.B vaultd\-system on
+moves the store of
+.I USER
+out of their reach. The files go to
+.IR /var/lib/vaultd/UID ,
+which belongs to the system user
+.BR vaultd ,
+and from then on a core that runs as that user keeps them, started when
+needed by
+.BI vaultd@ UID .socket \fR.\fP
+It answers nobody but
+.IR USER ,
+on a socket in a directory that is root's. The user's own core does not
+start any more. Nothing else changes for them: the same password, the
+same items, grants and log, the same commands.
+.PP
+.B vaultd\-system off
+moves the store back into the user's home and disables the socket.
+.PP
+The store is locked while it moves. The user unlocks it as before, by
+logging in or with
+.BR "vaultctl unlock" .
+A session that is running keeps running: its
+.BR vault\-session (1)
+is restarted and finds the other core.
+.PP
+.B vaultd\-system status
+says for one user, or for everyone whose store the system keeps, where the
+store is and whether the core runs.
+.SH WHAT IT DOES NOT CHANGE
+The password still opens everything: a program that gets the user to type
+it, into a window made to look like the prompt, has the store. Programs
+are still told apart no better than the message bus and the sandboxes
+tell them apart, and a program that holds a grant can still be made to
+use it by another program of the same user. The design document has the
+list.
+.PP
+All cores run as the one user
+.BR vaultd .
+One that was made to do what it was not written to could remove or put
+back the files of another user's store. It could not read them: each is
+encrypted under its owner's password.
+.SH FILES
+.TP
+.I /var/lib/vaultd/UID
+The store of a user the system keeps it for. That this directory exists
+is what tells the user's programs, and the PAM module, where to look.
+.TP
+.I /run/vaultd/UID.sock
+The socket of that user's core.
+.TP
+.IR /usr/lib/systemd/system/vaultd@.socket ", " vaultd@.service
+The units, with the user's number as the instance.
+.SH EXIT STATUS
+0 when done, 1 when not, and then with the store where it was unless the
+message says otherwise. 2 for a command line it does not understand.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vaultctl (1),
+.BR pam_vaultd (8)

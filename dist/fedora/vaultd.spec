@@ -86,6 +86,7 @@ cargo test --locked --release -p vaultd-proto -p vaultd --lib
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
 %{_mandir}/man8/pam_vaultd.8*
+%{_mandir}/man8/vaultd-system.8*
 %{_datadir}/bash-completion/completions/vaultctl
 %{_datadir}/zsh/site-functions/_vaultctl
 %{_datadir}/fish/vendor_completions.d/vaultctl.fish

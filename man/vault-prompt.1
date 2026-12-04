@@ -9,6 +9,11 @@ vault\-prompt \- the consent prompt of vaultd
 .br
 .B vault\-prompt
 .RB [ \-\-window ]
+.B \-\-attach
+.I SOCKET
+.br
+.B vault\-prompt
+.RB [ \-\-window ]
 .B \-\-demo
 .IR KIND [: CLASS ]
 .RI [ LABEL ...]
@@ -28,13 +33,21 @@ the desktop that decides which window is typed into.
 .PP
 It is started by
 .BR vaultd (1),
-which starts the one installed next to itself and no other. There is no
+which starts the one installed next to itself and no other. Where the
+system keeps the store the core cannot reach the display, and
+.BR vault\-session (1)
+starts the prompt in its place. There is no
 reason to run it by hand except with
 .BR \-\-demo .
 .SH OPTIONS
 .TP
 .BI \-\-fd " N"
 The socket inherited from the core.
+.TP
+.BI \-\-attach " SOCKET"
+Connect to the core that listens at
+.I SOCKET
+and show the request that waits for a prompt there. If none does, exit.
 .TP
 .B \-\-window
 Show a window even where the prompt could be an overlay. Given before

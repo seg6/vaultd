@@ -50,7 +50,7 @@ install -Dm644 -t "$share/vaultd" \
 
 install -Dm644 -t "$share/man/man1" \
     man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1
-install -Dm644 -t "$share/man/man8" man/pam_vaultd.8
+install -Dm644 -t "$share/man/man8" man/pam_vaultd.8 man/vaultd-system.8
 
 install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \
     "$share/fish/vendor_completions.d"

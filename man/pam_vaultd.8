@@ -35,7 +35,13 @@ The program that talks to the core. The default is
 .IR /usr/bin/vaultctl .
 .TP
 .BI socket= PATH
-The core's socket, if not the usual one.
+The core's socket, if not the usual one. That is
+.IR /run/vaultd/UID.sock
+where the system keeps the user's store (see
+.BR vaultd\-system (8)),
+and the one in the user's runtime directory everywhere else. Once the
+system keeps a store the module looks nowhere else, so that the password
+does not go to something the user's own programs put in its place.
 .TP
 .BI timeout= SECONDS
 How long the helper gets, 1 to 30. The default is 5.
