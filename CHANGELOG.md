@@ -1,35 +1,51 @@
 # Changelog
 
-What changed for someone who uses vaultd, newest first. The format on disk
-and what is promised about it are in the README under "What stays the same".
+All user-visible changes to vaultd are listed here, newest first. The
+format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+The README says what stays compatible between releases under
+[Stability](README.md#stability).
 
 ## Unreleased
 
-Nothing has been released yet. What will be the first release has:
+No version has been released. The first release will contain everything
+below.
 
-- The core, `vaultd`: the store, who may read what, consent with the store
-  password, standing permissions, policy and an audit log in which a
-  record that was changed or taken out of the middle shows.
-- `vault-session`: the freedesktop.org Secret Service and the portal for
-  the keys of sandboxed programs, so existing programs use the store
-  unmodified.
-- `vault-prompt`: the consent prompt.
-- `vaultctl`: the command line, with backups (`export`, `import`), a check
-  of the store (`check`), bringing over what another keyring holds
-  (`import --from-secret-service`) and a look over the install (`doctor`).
-- `pam_vaultd.so`: opening the store with the password someone logs in
-  with.
-- System mode: `vaultd-system on USER`, as root, has a core that runs as a
-  system user keep that user's store, out of reach of the user's own
-  programs. `off` brings it back.
-- SSH keys: the core holds Ed25519 keys and is an SSH agent. A key is
-  made in the store (`vaultctl ssh generate`) or handed over (`vaultctl
-  ssh add`), signs for the programs you allow, and is given to none.
-- `git-credential-vaultd`: git keeps the passwords of HTTPS remotes in the
-  store (`git config --global credential.helper vaultd`).
-- `vaultctl run`: start a command with secrets in its environment.
-- `vault-session --kwallet`: answer programs that speak to KWallet
+### Added
+
+- `vaultd`, the core. It keeps the store and decides which program may
+  read which secret.
+- Consent with the store password when a program asks for a secret it
+  did not store.
+- Grants, which let a program keep access without being asked again.
+- An access policy, written as TOML.
+- An audit log of every decision. A record that was changed or taken out
+  of the middle shows in `vaultctl audit verify`.
+- `vault-session`, the freedesktop.org Secret Service front end. Existing
+  programs use the store unmodified.
+- The desktop portal for the keys of sandboxed programs, in
+  `vault-session`.
+- `vault-prompt`, the consent prompt.
+- `vaultctl`, the command line.
+- Encrypted backups with `vaultctl export` and `vaultctl import`.
+- `vaultctl check`, which reads the whole store back and reports errors.
+- `vaultctl import --from-secret-service`, which brings over what
+  another keyring holds.
+- `vaultctl doctor`, which inspects the install and reports problems.
+- `pam_vaultd.so`, which unlocks the store with the login password.
+- System mode. `vaultd-system on USER`, run as root, has a core that
+  runs as a system user keep that user's store, out of reach of the
+  user's programs. `vaultd-system off USER` moves the store back.
+- SSH keys. The core holds Ed25519 keys and works as an SSH agent. It
+  signs for the programs you allow and gives the key to none.
+- `vaultctl ssh generate` to make a key in the store, and `vaultctl ssh
+  add` to hand over an existing key.
+- `git-credential-vaultd`, which keeps git's passwords for HTTPS remotes
+  in the store. Set it up with `git config --global credential.helper
+  vaultd`.
+- `vaultctl run`, which starts a command with secrets in its
+  environment.
+- `vault-session --kwallet`, which answers programs that talk to KWallet
   directly.
-- Programs installed from packages are known by their package on openSUSE
-  too (rpm's `ndb` database).
+- Package detection on openSUSE. vaultd identifies programs installed
+  from packages through rpm's `ndb` database.
 - Store format 1 and backup format 1.
