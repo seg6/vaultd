@@ -1,19 +1,29 @@
 # Making a release
 
-1. Everything in section 2 of [plan.md](plan.md) that the release claims
-   is ticked, and `cargo fmt --all --check`, `cargo clippy --workspace
-   --all-targets -- -D warnings`, `cargo test --workspace` and `cargo deny
-   check` are clean on the commit.
-2. If the store or backup format changed: the format number went up, there
-   is a step from the one before and a fixture store of the new format in
-   `crates/vaultd/tests/fixtures` (the test
-   `every_format_ever_written_still_opens_with_everything_in_it` fails
-   without one).
-3. Set the version in `Cargo.toml`, in `dist/arch/PKGBUILD`,
-   `dist/fedora/vaultd.spec` and `dist/debian/changelog`, and the dates in
-   `man/`. Move what is under "Unreleased" in `CHANGELOG.md` under the
-   version and its date. Commit.
-4. Tag the commit with a signed tag, and push both:
+Steps for cutting a release, and how to run the fuzz targets.
+
+## Checklist
+
+1. Run the checks on the commit you will tag. All four must be clean.
+
+   ```sh
+   cargo fmt --all --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   cargo deny check
+   ```
+
+2. If the store or backup format changed, check three things:
+   - the format number went up;
+   - there is an upgrade step from the previous format;
+   - `crates/vaultd/tests/fixtures` has a store of the new format. The
+     test `every_format_ever_written_still_opens_with_everything_in_it`
+     fails without one.
+3. Set the version in `Cargo.toml`, `dist/arch/PKGBUILD`,
+   `dist/fedora/vaultd.spec` and `dist/debian/changelog`. Update the dates
+   in `man/`. In `CHANGELOG.md`, move the entries under "Unreleased" to a
+   heading with the version and date. Commit.
+4. Tag the commit with a signed tag and push both.
 
    ```sh
    git tag -s v0.2.0 -m "vaultd 0.2.0"
@@ -21,30 +31,43 @@
    ```
 
 5. Put the checksum of the tag's archive into `dist/arch/PKGBUILD`
-   (`sha256sums`), and build each package on the distribution it is for.
-   A package built on a newer distribution does not start on an older one.
-6. On a machine that has the package installed, `vaultctl doctor` reports
-   no problem, and a store made by the release before opens.
+   (`sha256sums`). Build each package on the distribution it is for. A
+   package built on a newer distribution does not start on an older one.
+6. On a machine with the package installed, check that `vaultctl doctor`
+   reports no problem and that a store made by the previous release
+   opens.
 
-A release is checked by its tag: `git tag -v v0.2.0`.
+Anyone can verify a release by its tag:
+
+```sh
+git tag -v v0.2.0
+```
 
 ## Fuzzing
 
-`fuzz/` is a workspace of its own with seven targets: `wire` (every
-message of both protocols), `frames` (bytes off a socket), `server`
-(requests against a running core), `backup` (a backup file), `bus` (what
-the front end takes apart of a bus message), `exchange` (the key exchange
-a bus client opens with) and `pam` (the module's arguments and
-passwords). They need a nightly toolchain. With `cargo-fuzz`:
+`fuzz/` is a separate workspace. The targets need a nightly toolchain.
+
+| Target | Input |
+|---|---|
+| `wire` | every message of both protocols |
+| `frames` | bytes off a socket |
+| `server` | requests against a running core |
+| `backup` | a backup file |
+| `bus` | the parts of a bus message the front end parses |
+| `exchange` | the key exchange a bus client opens with |
+| `pam` | the PAM module's arguments and passwords |
+| `agent` | a message on the SSH agent socket |
+
+With `cargo-fuzz`:
 
 ```sh
 cd fuzz
-cargo run --bin seeds                 # a starting corpus for wire and server
+cargo run --bin seeds        # a starting corpus for wire, server and agent
 cargo +nightly fuzz run server -- -max_total_time=86400
 ```
 
-Without it, the targets are ordinary binaries once built with the
-sanitizer's flags:
+Without `cargo-fuzz`, build the targets as ordinary binaries with the
+sanitizer flags:
 
 ```sh
 cd fuzz
@@ -59,6 +82,8 @@ RUSTFLAGS="--cfg fuzzing -Cpasses=sancov-module \
   -artifact_prefix=artifacts/server/ corpus/server
 ```
 
-A crash or a hang leaves the input that caused it under `artifacts/`. A
-run before a release is 24 hours for each target on the commit that is
-released, or since the last change to what the target covers.
+A crash or a hang leaves its input under `artifacts/`.
+
+Before a release, run each target for 24 hours on the commit being
+released. A target whose code has not changed since its last full run can
+be skipped.
