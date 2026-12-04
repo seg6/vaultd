@@ -1,0 +1,23 @@
+[package]
+name = "vault-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Secret Service front end for the vaultd secret store"
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+hkdf.workspace = true
+libc.workspace = true
+num-bigint.workspace = true
+serde.workspace = true
+sha2.workspace = true
+vaultd-proto = { path = "../vaultd-proto" }
+zbus.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+vaultd = { path = "../vaultd" }
