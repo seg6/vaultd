@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use vault_session::bus::NAME;
 use vaultd_proto::{
-    Call, Channel, Hello, Outcome, PROTOCOL_VERSION, Reply, Request, Response, StoreState, frame,
+    Call, Channel, Hello, Mode, Outcome, PROTOCOL_VERSION, Reply, Request, Response, StoreState,
+    frame,
 };
 
 use crate::output::count;
@@ -150,13 +151,13 @@ fn kernel(report: &mut Report) {
 }
 
 /// Says hello to whatever answers on the core's socket. Gives the state
-/// it reports and the process that wrote the answer.
+/// and the mode it reports and the process that wrote the answer.
 ///
 /// The kernel notes the writer of each message. What a socket says about
 /// its other end is something else: the process that made the listening
 /// socket, and for a core that the service manager starts on demand that
 /// is the service manager.
-fn answer(socket: &Path) -> io::Result<(StoreState, Option<u32>)> {
+fn answer(socket: &Path) -> io::Result<(StoreState, Mode, Option<u32>)> {
     let stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let told = frame::tell_senders(stream.as_fd()).is_ok();
@@ -174,7 +175,7 @@ fn answer(socket: &Path) -> io::Result<(StoreState, Option<u32>)> {
     let writer = reply.sender.as_ref().filter(|_| told).and_then(pid_of);
     let response: Response = frame::decode(&reply.payload)?;
     match response.outcome {
-        Outcome::Ok(Reply::Hello(hello)) => Ok((hello.state, writer)),
+        Outcome::Ok(Reply::Hello(hello)) => Ok((hello.state, hello.mode, writer)),
         Outcome::Ok(_) => Err(other("it answered something else than a greeting")),
         Outcome::Err(body) => Err(io::Error::other(body.msg)),
     }
@@ -303,22 +304,40 @@ fn capability(report: &mut Report) {
     }
 }
 
-fn core(report: &mut Report, socket: &Path) {
-    let start = "systemctl --user enable --now vaultd.socket";
+fn uid() -> u32 {
+    // SAFETY: getuid cannot fail and has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+/// The unit root enables to have the system keep a user's store.
+fn system_unit(uid: u32) -> String {
+    format!("vaultd@{uid}.socket")
+}
+
+/// Looks at the core. Says whether it is the system's, which it is asked
+/// itself; where nothing answers, what is on the disk has to do.
+fn core(report: &mut Report, socket: &Path) -> bool {
+    let kept = vaultd_proto::kept_by_system(uid());
+    let start = if kept {
+        format!("systemctl enable --now {} (as root)", system_unit(uid()))
+    } else {
+        "systemctl --user enable --now vaultd.socket".to_owned()
+    };
     if let Err(err) = UnixStream::connect(socket) {
         report.problem(
             format!("the core does not answer at {}: {err}", socket.display()),
-            start,
+            &start,
         );
-        return;
+        return kept;
     }
-    let (state, pid) = match answer(socket) {
+    let (state, mode, pid) = match answer(socket) {
         Ok(answer) => answer,
         Err(err) => {
-            report.problem(format!("the core does not answer properly: {err}"), start);
-            return;
+            report.problem(format!("the core does not answer properly: {err}"), &start);
+            return kept;
         }
     };
+    let system = mode == Mode::System;
     let who = pid.map_or(String::new(), |pid| format!(" (process {pid})"));
     match state {
         StoreState::Uninitialised => report.note(
@@ -328,28 +347,71 @@ fn core(report: &mut Report, socket: &Path) {
         StoreState::Locked => report.ok(format!("the core answers{who}; the store is locked")),
         _ => report.ok(format!("the core answers{who}; the store is open")),
     }
+    if system {
+        report.ok("the system keeps the store: the core runs as a user of its own (system mode)");
+        files(report);
+    } else {
+        report.ok("the core is one of your own programs (user mode)");
+    }
     let Some(pid) = pid else {
         report.note(
             "the kernel did not say which process answered: whether the core is \
              closed to other programs was not tried",
             "Linux 6.5 and later say it",
         );
-        return;
+        return system;
     };
     let ways = reachable(pid);
-    if ways.is_empty() {
-        report.ok(
+    match (ways.is_empty(), system) {
+        (true, true) => report.ok(
+            "the core is closed to your programs: its memory cannot be opened or \
+             read, and nothing can attach to it",
+        ),
+        (true, false) => report.ok(
             "the core is closed to other programs of yours: its memory cannot be \
              opened or read, and nothing can attach to it",
-        );
-    } else {
-        report.problem(
+        ),
+        (false, true) => report.problem(
+            format!(
+                "the core is open to every program of yours: {}",
+                ways.join(", ")
+            ),
+            &format!(
+                "the system's core runs as the user vaultd; systemctl status \
+                 vaultd@{}.service says what this one is",
+                uid()
+            ),
+        ),
+        (false, false) => report.problem(
             format!(
                 "the core is open to every program of yours: {}",
                 ways.join(", ")
             ),
             "a core closes itself when it starts; this one is not the vaultd of this install",
-        );
+        ),
+    }
+    system
+}
+
+/// The store's files, where the system keeps them: no program of the
+/// user's is to get at them.
+fn files(report: &mut Report) {
+    let store = vaultd_proto::system_store_path(uid());
+    match fs::read_dir(&store) {
+        Ok(_) => report.problem(
+            format!(
+                "the store's files in {} can be read by you",
+                store.display()
+            ),
+            "the directory belongs to the user vaultd with mode 0700; \
+             vaultd-system on sets it up (as root)",
+        ),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => report.ok(format!(
+            "the store's files are out of your programs' reach ({})",
+            store.display()
+        )),
+        // Kept somewhere else, by a core somebody started by hand.
+        Err(_) => {}
     }
 }
 
@@ -478,14 +540,21 @@ fn is_vault_session(exec: &str) -> bool {
         .is_some_and(|file| file == "vault-session")
 }
 
-/// What `systemctl --user is-enabled` says about each unit, or nothing
-/// where there is no systemctl or no user manager to ask.
-fn unit_states(units: &[&str]) -> Option<Vec<String>> {
-    let out = Command::new("systemctl")
-        .args(["--user", "is-enabled"])
-        .args(units)
-        .output()
-        .ok()?;
+/// Whose service manager a unit belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Manager {
+    User,
+    System,
+}
+
+/// What `systemctl is-enabled` says about each unit, or nothing where
+/// there is no systemctl or no manager to ask.
+fn unit_states(manager: Manager, units: &[&str]) -> Option<Vec<String>> {
+    let mut systemctl = Command::new("systemctl");
+    if manager == Manager::User {
+        systemctl.arg("--user");
+    }
+    let out = systemctl.arg("is-enabled").args(units).output().ok()?;
     let states: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|line| line.trim().to_owned())
@@ -493,39 +562,69 @@ fn unit_states(units: &[&str]) -> Option<Vec<String>> {
     (states.len() == units.len()).then_some(states)
 }
 
-const OURS: [&str; 2] = ["vaultd.socket", "vault-session.service"];
+const CORE: &str = "vaultd.socket";
+const FRONT: &str = "vault-session.service";
 const THEIRS: [&str; 3] = [
     "gnome-keyring-daemon.socket",
     "gnome-keyring-daemon.service",
     "oo7-daemon.service",
 ];
 
-fn units(report: &mut Report) {
-    let all: Vec<&str> = OURS.iter().chain(&THEIRS).copied().collect();
-    let Some(states) = unit_states(&all) else {
-        report.note(
+fn units(report: &mut Report, system: bool) {
+    // The user's own core does not start while the system keeps the
+    // store, enabled or not, so its unit says nothing then.
+    let ours: &[&str] = if system { &[FRONT] } else { &[CORE, FRONT] };
+    let all: Vec<&str> = ours.iter().chain(&THEIRS).copied().collect();
+    match unit_states(Manager::User, &all) {
+        Some(states) => judge_units(report, Manager::User, ours, &all, &states),
+        None => report.note(
             "the user's service manager could not be asked about the units",
             "",
-        );
+        ),
+    }
+    if !system {
         return;
-    };
-    judge_units(report, &all, &states);
+    }
+    let unit = system_unit(uid());
+    match unit_states(Manager::System, &[&unit]) {
+        Some(states) => judge_units(report, Manager::System, &[&unit], &[&unit], &states),
+        None => report.note(
+            "the system's service manager could not be asked about the units",
+            "",
+        ),
+    }
 }
 
-fn judge_units(report: &mut Report, units: &[&str], states: &[String]) {
+fn judge_units(
+    report: &mut Report,
+    manager: Manager,
+    ours: &[&str],
+    units: &[&str],
+    states: &[String],
+) {
     for (unit, state) in units.iter().zip(states) {
-        let ours = OURS.contains(unit);
+        let ours = ours.contains(unit);
         match (ours, state.as_str()) {
             (true, "enabled" | "enabled-runtime" | "static" | "linked" | "alias") => {
                 report.ok(format!("{unit} is enabled"));
             }
             (true, "not-found" | "") => report.problem(
                 format!("{unit} is not installed"),
-                "the units go into /usr/lib/systemd/user; the README has the list",
+                match manager {
+                    Manager::User => {
+                        "the units go into /usr/lib/systemd/user; the README has the list"
+                    }
+                    Manager::System => {
+                        "vaultd@.socket and vaultd@.service go into /usr/lib/systemd/system"
+                    }
+                },
             ),
             (true, state) => report.problem(
                 format!("{unit} is {state}"),
-                &format!("systemctl --user enable --now {unit}"),
+                &match manager {
+                    Manager::User => format!("systemctl --user enable --now {unit}"),
+                    Manager::System => format!("systemctl enable --now {unit} (as root)"),
+                },
             ),
             (false, "not-found" | "") => {}
             (false, "masked" | "masked-runtime") => {
@@ -729,10 +828,13 @@ pub fn run(socket: &Path, address: Option<&str>) -> Result<()> {
     let mut report = Report::default();
     kernel(&mut report);
     // Before anything that starts a thread: one check forks.
-    core(&mut report, socket);
-    capability(&mut report);
+    let system = core(&mut report, socket);
+    // What closes the system's core is that it is another user's.
+    if !system {
+        capability(&mut report);
+    }
     bus(&mut report, address);
-    units(&mut report);
+    units(&mut report, system);
     pam(&mut report);
     prompter(&mut report);
     portal(&mut report);
@@ -884,7 +986,13 @@ mod tests {
         ];
         let judge = |states: [&str; 5]| {
             let mut report = Report::default();
-            judge_units(&mut report, &units, &states.map(str::to_owned));
+            judge_units(
+                &mut report,
+                Manager::User,
+                &[CORE, FRONT],
+                &units,
+                &states.map(str::to_owned),
+            );
             report
                 .0
                 .iter()
@@ -912,6 +1020,21 @@ mod tests {
         );
         assert_eq!(mixed[0].1, "vaultd.socket is disabled");
         assert_eq!(mixed[1].1, "vault-session.service is not installed");
+    }
+
+    #[test]
+    fn the_systems_unit_is_roots_to_enable() {
+        let unit = system_unit(1000);
+        assert_eq!(unit, "vaultd@1000.socket");
+        let mut report = Report::default();
+        let states = ["disabled".to_owned()];
+        judge_units(&mut report, Manager::System, &[&unit], &[&unit], &states);
+        let finding = &report.0[0];
+        assert_eq!(finding.level, Level::Problem);
+        assert_eq!(
+            finding.hint.as_deref(),
+            Some("systemctl enable --now vaultd@1000.socket (as root)")
+        );
     }
 
     #[test]
