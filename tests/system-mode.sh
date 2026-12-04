@@ -121,6 +121,7 @@ check "it holds the store" test -f "$kept/store.db"
 refused "nothing is left in the owner's home" test -e "$own"
 has "the socket is the owner's to use" "600 $owner" stat -c '%a %U' "$socket"
 has "and root's to make" "755 root" stat -c '%a %U' /run/vaultd
+has "so is the socket it serves SSH keys on" "600 $owner" stat -c '%a %U' "/run/vaultd/$uid.ssh-agent.sock"
 has "root is told who is kept" "kept by the system" vaultd-system status "$owner"
 
 say "$owner uses it as before"
@@ -160,6 +161,16 @@ refused "put a socket where clients look" as "$owner" sh -c ": > /run/vaultd/x"
 systemctl stop "vaultd@$uid.socket" "vaultd@$uid.service"
 has "clients look nowhere else while the core is stopped" "$socket" as "$owner" vaultctl status
 systemctl start "vaultd@$uid.socket"
+
+say "the core signs with a key it made"
+made=$(with_password ssh generate --label system-mode) || made=
+has "a key is made in the store" "ssh-ed25519 " printf '%s\n' "$made"
+if command -v ssh-add > /dev/null; then
+    has "the agent socket offers it" "system-mode" \
+        as "$owner" env SSH_AUTH_SOCK="/run/vaultd/$uid.ssh-agent.sock" ssh-add -l
+    refused "another user is not answered there" \
+        as "$stranger" env SSH_AUTH_SOCK="/run/vaultd/$uid.ssh-agent.sock" ssh-add -l
+fi
 
 say "$stranger is not answered"
 refused "another user gets no word out of it" as "$stranger" vaultctl --socket "$socket" status
@@ -203,6 +214,7 @@ say "vaultd-system off $owner"
 check "it is turned off" vaultd-system off "$owner"
 refused "the system keeps nothing of theirs" test -e "$kept"
 refused "and listens for nobody" test -e "$socket"
+refused "on either socket" test -e "/run/vaultd/$uid.ssh-agent.sock"
 has "the store is the owner's again" "700 $owner" stat -c '%a %U' "$own"
 has "root is told so" "keeps their own store" vaultd-system status "$owner"
 refused "the core's user is gone" getent passwd "$core_user"

@@ -7,6 +7,9 @@ ConditionPathIsDirectory=!/var/lib/vaultd/%U
 
 [Socket]
 ListenStream=%t/vaultd/core.sock
+# Where the core answers as an SSH agent, for the keys it holds. The core
+# tells the two apart by their names.
+ListenStream=%t/vaultd/ssh-agent.sock
 SocketMode=0600
 DirectoryMode=0700
 # The core goes by who wrote each request, which the kernel notes from

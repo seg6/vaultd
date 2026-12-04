@@ -9,6 +9,9 @@ Documentation=https://github.com/seg6/vaultd
 # In a directory that is root's, so that nothing the user runs can put a
 # socket of its own where their programs and the PAM module look.
 ListenStream=/run/vaultd/%i.sock
+# Where the core answers as an SSH agent, for the keys it holds. The core
+# tells the two apart by their names.
+ListenStream=/run/vaultd/%i.ssh-agent.sock
 DirectoryMode=0755
 # The core answers nobody but the store's owner, and nobody else gets as
 # far as asking.
