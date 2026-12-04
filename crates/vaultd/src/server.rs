@@ -1,12 +1,12 @@
 //! The socket: one thread per connection, one request at a time on each,
 //! with events for the client sent in between.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use vaultd_proto::frame;
@@ -17,14 +17,54 @@ use crate::error::{Error, Result};
 use crate::events::{self, Sink};
 use crate::subject::{self, Subject};
 
+/// Connections at once: in all, and from one process. A program that
+/// leaks connections, or opens them in a loop, runs out of its own and
+/// leaves the rest to everyone else.
 const MAX_CONNECTIONS: usize = 128;
+const MAX_PER_PROCESS: usize = 32;
+
+/// How many connections are open, and whose they are.
+#[derive(Default)]
+struct Places {
+    taken: usize,
+    by_process: HashMap<u32, usize>,
+}
 
 /// One of the [`MAX_CONNECTIONS`] places, given back when dropped.
-struct Slot(Arc<AtomicUsize>);
+struct Slot {
+    places: Arc<Mutex<Places>>,
+    pid: u32,
+}
+
+impl Slot {
+    /// A place for a connection from process `pid`, or why there is none.
+    fn take(places: &Arc<Mutex<Places>>, pid: u32) -> std::result::Result<Slot, &'static str> {
+        let mut all = places.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.by_process.get(&pid).copied().unwrap_or(0) >= MAX_PER_PROCESS {
+            return Err("this process has too many connections open");
+        }
+        if all.taken >= MAX_CONNECTIONS {
+            return Err("too many connections are open");
+        }
+        all.taken += 1;
+        *all.by_process.entry(pid).or_default() += 1;
+        Ok(Slot {
+            places: Arc::clone(places),
+            pid,
+        })
+    }
+}
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut all = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        all.taken = all.taken.saturating_sub(1);
+        if let Some(own) = all.by_process.get_mut(&self.pid) {
+            *own = own.saturating_sub(1);
+            if *own == 0 {
+                all.by_process.remove(&self.pid);
+            }
+        }
     }
 }
 
@@ -41,17 +81,25 @@ pub fn serve(listener: UnixListener, core: Arc<Core>) -> io::Result<()> {
     // For a listener that was made elsewhere, such as one the service
     // manager passed in.
     frame::tell_senders(listener.as_fd())?;
-    let active = Arc::new(AtomicUsize::new(0));
+    let places = Arc::new(Mutex::new(Places::default()));
     loop {
         let (stream, _) = match listener.accept() {
             Ok(accepted) => accepted,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        let slot = Slot(Arc::clone(&active));
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+        // Counted by the process that called connect(). Who a connection
+        // speaks for is settled later and by other means.
+        let Ok(pid) = subject::peer_pid(stream.as_fd()) else {
             continue;
-        }
+        };
+        let slot = match Slot::take(&places, pid) {
+            Ok(slot) => slot,
+            Err(why) => {
+                let _ = turn_away(stream.as_fd(), ErrorCode::RateLimited, why);
+                continue;
+            }
+        };
         let core = Arc::clone(&core);
         // The slot travels with the closure, so it is freed when the thread
         // ends and also when the thread could not be started.

@@ -99,6 +99,13 @@ impl Client {
                 self.events.push_back(event);
                 continue;
             }
+            // Request numbers start at one. Number nought is the server
+            // speaking about the connection itself, before it ends it.
+            if incoming.id == Some(0)
+                && let Some(body) = incoming.err
+            {
+                return Err(ClientError::Server(body));
+            }
             if incoming.id != Some(id) {
                 return Err(ClientError::Protocol(format!(
                     "response {:?} does not answer request {id}",

@@ -150,6 +150,17 @@ impl Subject {
 
 /// The effective uid of the process that called `connect()` on `sock`.
 pub fn peer_uid(sock: BorrowedFd<'_>) -> io::Result<u32> {
+    Ok(peer_cred(sock)?.uid)
+}
+
+/// The process that called `connect()` on `sock`, by number. Good for
+/// counting a process's connections and for nothing else: a number says
+/// nothing about which program that is, or was.
+pub fn peer_pid(sock: BorrowedFd<'_>) -> io::Result<u32> {
+    Ok(peer_cred(sock)?.pid.cast_unsigned())
+}
+
+fn peer_cred(sock: BorrowedFd<'_>) -> io::Result<libc::ucred> {
     // SAFETY: ucred is plain data.
     let mut cred: libc::ucred = unsafe { mem::zeroed() };
     let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -166,7 +177,7 @@ pub fn peer_uid(sock: BorrowedFd<'_>) -> io::Result<u32> {
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(cred.uid)
+    Ok(cred)
 }
 
 /// A pidfd for `pid`. Only meaningful for a process the caller knows is
