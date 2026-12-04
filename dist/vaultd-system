@@ -71,10 +71,15 @@ owner_manager() {
     as_owner env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user "$@" 2> /dev/null || true
 }
 
-# The front end goes down with the core it was started for. It is noted
-# here whether it ran, to have it run again on the other one.
+# The front end stops when the user's own core socket stops. It is noted
+# here whether it should run (it runs now, or it is enabled), so it can be
+# started again once the other core is up.
 note_front_end() {
-    front_end=$(owner_manager is-active vault-session.service)
+    front_end=no
+    if [ "$(owner_manager is-active vault-session.service)" = active ] ||
+        [ "$(owner_manager is-enabled vault-session.service)" = enabled ]; then
+        front_end=yes
+    fi
 }
 
 restart_front_end() {
@@ -139,7 +144,10 @@ on() {
     else
         owner_manager stop vaultd.socket vaultd.service
         if running=$(pgrep -u "$uid" -x vaultd); then
-            die "a core of $user's own is still running (process $(echo "$running" | head -n 1)); stop it first"
+            # Nothing has moved yet: put back what was just stopped.
+            owner_manager start vaultd.socket
+            restart_front_end
+            die "$user's own vaultd is still running (pid $(echo "$running" | head -n 1)). Stop it and run this again."
         fi
         install -d -m 0755 "$state"
         rm -rf -- "$kept.new"
