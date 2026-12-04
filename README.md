@@ -86,6 +86,20 @@ program with a file of its own, such as `git-credential-libsecret` or a
 browser, reads back what it stored without a question, and is asked once
 when it wants something another program stored.
 
+## What it needs
+
+- Linux 6.9 or later. The core tells one process from the next by its
+  pidfd, which older kernels cannot do, and refuses to start on them.
+- A session bus that says which process a caller is: dbus 1.15.8 or later,
+  or dbus-broker 34 or later.
+- systemd for the user units and for locking before sleep and at logout.
+
+Debian 13 clears this; Debian 12 and Ubuntu 24.04 do not, their bus is too
+old. Programs are told apart by the package that installed them where the
+package manager is pacman, dpkg or rpm with its database in SQLite (Fedora
+and its relatives), by their Flatpak or snap, and otherwise by the digest of
+their executable. [docs/compat.md](docs/compat.md) has what was run where.
+
 ## Installing
 
 ```sh
@@ -209,8 +223,8 @@ is tested with a prompter that follows a script, and once with the real one
 where there is no display. The front end is tested on a message bus of its
 own, started with `dbus-daemon`, by a client in the test and by
 `secret-tool`, python-keyring and `git-credential-libsecret` where they are
-installed. They expect Linux 6.13 or later (`PIDFD_GET_INFO`), a mounted
-`/proc` and a bus that reports `ProcessFD` (dbus 1.15.8 or dbus-broker 34).
+installed. They expect Linux 6.9 or later, a mounted `/proc` and a bus
+that reports `ProcessFD` (dbus 1.15.8 or dbus-broker 34).
 The PAM module is loaded by the real libpam (one that has
 `pam_start_confdir`) from a service file in a temporary directory, with a
 module from this repository standing in for the one that asks for the

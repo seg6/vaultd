@@ -149,8 +149,11 @@ a pidfd. It never accepts a PID.
 
 1. Obtain the pidfd: `SO_PEERPIDFD` at accept (direct), or the descriptor
    attached to the request (relayed).
-2. `PIDFD_GET_INFO` for pid and credentials. The pidfs inode number is the
-   process instance id.
+2. `PIDFD_GET_INFO` for pid and credentials (Linux 6.13). On 6.9 to 6.12
+   the pid is read from the descriptor's `fdinfo`, and the user from the
+   process directory once step 3 has shown it to be the right one. The
+   pidfs inode number is the process instance id. Before 6.9 every pidfd
+   has the same number, so the core refuses to start on such a kernel.
 3. Open `/proc/<pid>` as a directory, then check the pidfd is still alive.
    From here every read uses `openat` on that directory.
 4. Read `exe` (path, device, inode, owner, mode, SHA-256), `status`,
@@ -161,7 +164,7 @@ a pidfd. It never accepts a PID.
 |---|---|---|
 | `package` | Executable and every parent directory are root-owned and not group- or world-writable, a package owns the file, and it is not a generic tool. | package name + path |
 | `system` | Root-owned chain, no owning package. | digest + path |
-| `sandboxed` | Runs inside a Flatpak instance. | engine + app id |
+| `sandboxed` | Runs inside a Flatpak instance, or in the unit snapd starts an installed snap's programs in. | engine + app id |
 | `user-binary` | Executable under a path the user can write. | digest + path |
 | `interpreter` | Interpreter, shell or generic secret/bus tool. | process instance |
 | `opaque` | Could not be inspected, is being traced, runs a deleted executable, or lives in a foreign mount or user namespace. | process instance |
@@ -173,7 +176,19 @@ Notes:
 - The generic-tool list ships with the core (`python*`, `node`, `bash`,
   `secret-tool`, `busctl`, `vaultctl`, ...). Anyone can drive these, so they
   never earn an identity of their own.
-- Package ownership comes from pacman's local database, which is root-owned.
+- Package ownership comes from the package manager's own database, which
+  is root-owned: pacman's, dpkg's, or rpm's where rpm keeps it in SQLite
+  (Fedora, RHEL 9 and later). The files are read directly; the core runs
+  no program to find out who a caller is. A package that names a file
+  under `/bin`, `/sbin` or `/lib` on a system where those are links into
+  `/usr` owns the file under either name. Where no database is understood
+  (openSUSE keeps rpm's in another format), an installed program is
+  `system` and its grants are tied to its digest.
+- A snap is known by the name of its control group
+  (`snap.<snap>.<app>-<uuid>.scope`), the way snapd itself tells them
+  apart, and only if snapd has a snap of that name installed. Any program
+  can ask the user's service manager for a scope of that name, so outside
+  system mode this says no more than a path does.
 - Everything except `sandboxed` and the `helper` channel is attribution: it
   is used for display, trust-on-first-use and audit, and can be defeated by a
   program that injects into or scripts the named executable.

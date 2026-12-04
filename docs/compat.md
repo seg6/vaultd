@@ -193,6 +193,55 @@ the bus started the program named in the user's. That is what the guide's
 step for the bus relies on. dbus-broker reads the same directories in the
 same order according to its source; it was not run for this.
 
+## Other distributions, kernels and desktops
+
+What could be run without another machine. The machines themselves, one
+per distribution and desktop, have not been run; they are listed under
+"Not run".
+
+### Debian 13 (its userland, on this machine's kernel)
+
+The core's unit tests, built here, were run inside the `debian:trixie-slim`
+image as an ordinary user with no network. 60 of 61 pass; the one that
+does not expects the test to have a parent process other than PID 1, which
+a container does not give it. Among those that pass, the lookup in the
+system's own package database, which there is dpkg's: the shell,
+`/usr/bin/dash`, belongs to `dash`. Packages that list a file under `/bin`
+where that is a link into `/usr`, as Debian 12's do, are covered by the
+test `dpkg_names_the_owning_package_under_either_name_of_a_merged_directory`.
+
+The same binaries do not start on Debian 12: they need glibc 2.39. Packages
+are built on the distribution they are for.
+
+### Kernels from 6.9 to 6.12
+
+Not run on such a kernel. The way the core goes there (no
+`PIDFD_GET_INFO`) is forced in the test
+`a_kernel_without_the_info_call_gives_the_same_answers`, which compares
+it with the way it goes here for this process and a child, and for a
+process that has exited.
+
+### rpm
+
+The lookup was run against a database that rpm 6.0.1 wrote for two
+packages made for the purpose (`crates/vaultd/tests/fixtures/pkgdb`), and
+against the same file with its headers cut short. Not run against the
+database of an installed Fedora.
+
+### Snap
+
+Not run: snapd is not installed here. The names snapd gives its units are
+taken from its source (`sandbox/cgroup`), and the test
+`a_snap_is_known_by_the_unit_snapd_runs_it_in` goes through them and
+through names that only look like them.
+
+### X11
+
+The prompt was shown on a bare X server (Xvfb 21.1.26, no window manager, no
+Wayland): it comes up in the middle of the screen at its own size and looks
+as it does on Wayland. Typing into it and how window managers place and
+focus it were not tried.
+
 ## Not run
 
 | Program | Why |
@@ -201,6 +250,8 @@ same order according to its source; it was not run for this.
 | nm-applet 1.36.0 | It would register as the secret agent of the NetworkManager that is running this machine. |
 | VS Code, Element, a mail client | Not installed here. |
 | A Snap app | snapd is not installed here. |
+| Debian 13, Fedora, Ubuntu and openSUSE as installed systems; GNOME, KDE Plasma, a second wlroots compositor, an X11 desktop | They need virtual machines, whose images have to be downloaded, and root inside them. |
+| SELinux and AppArmor | Neither is active on this machine. |
 | Import from GNOME Keyring, oo7, KWallet, KeePassXC | None of them is installed here. The importer was run against a second vaultd and against a stand-in keyring in the tests. |
 | Apps on `org.gnome.Platform` using libsecret's portal backend | The runtime is not installed here. |
 
