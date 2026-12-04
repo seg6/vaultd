@@ -638,6 +638,10 @@ fn owner_works(dir: &Path) {
     let (mut client, hello) = Client::connect(&socket(), "stage").unwrap();
     assert_eq!(hello.mode, Mode::System);
     init(&mut client);
+    match client.call(Call::Status).unwrap() {
+        Reply::Status(status) => assert_eq!(status.mode, Mode::System),
+        other => panic!("{other:?}"),
+    }
     let item = add(&mut client, "mail");
     assert_eq!(read(&mut client, item).unwrap(), SECRET);
 

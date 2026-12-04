@@ -388,11 +388,7 @@ impl Inner {
                 session.client = hello.client.chars().take(64).collect();
                 Ok(Reply::Hello(HelloReply {
                     version: PROTOCOL_VERSION,
-                    mode: if self.inspector.apart() {
-                        Mode::System
-                    } else {
-                        Mode::User
-                    },
+                    mode: self.mode(),
                     state: self.lock().vault.state(),
                 }))
             }
@@ -427,11 +423,24 @@ impl Inner {
             Call::Export(export) => self.export(session, caller, export),
             Call::Import(import) => self.import(session, caller, import),
             other => {
-                let reply = self.lock().handle(session, caller, other);
+                let mut reply = self.lock().handle(session, caller, other);
                 // The queue of consent requests may have changed.
                 self.wake.notify_all();
+                // The store does not know whose process keeps it.
+                if let Ok(Reply::Status(status)) = &mut reply {
+                    status.mode = self.mode();
+                }
                 reply
             }
+        }
+    }
+
+    /// Whether this core is the owner's own process or the system's.
+    fn mode(&self) -> Mode {
+        if self.inspector.apart() {
+            Mode::System
+        } else {
+            Mode::User
         }
     }
 
