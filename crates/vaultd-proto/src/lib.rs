@@ -6,6 +6,7 @@
 pub mod client;
 pub mod frame;
 mod id;
+pub mod prompt;
 mod secret;
 mod wire;
 
