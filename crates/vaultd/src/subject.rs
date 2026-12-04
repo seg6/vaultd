@@ -311,11 +311,36 @@ fn readlinkat(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// The inode number of an open file, which for a pidfd is the number of
+/// the process instance.
+fn inode(fd: BorrowedFd<'_>) -> io::Result<u64> {
+    // SAFETY: a zeroed stat is a valid one to have filled in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor and a struct that outlives the call.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat.st_ino)
+}
+
+/// Reads a short text file. The name can lead into the file system of the
+/// process being looked at, which that process arranges as it likes: what
+/// is there is opened without waiting and read only if it is a plain
+/// file, so a pipe nobody writes to does not hold the core up.
 fn read_small(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<String> {
+    let file = File::from(openat(
+        dir,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain file",
+        ));
+    }
     let mut text = String::new();
-    File::from(openat(dir, name, libc::O_RDONLY)?)
-        .take(64 * 1024)
-        .read_to_string(&mut text)?;
+    file.take(64 * 1024).read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -370,10 +395,7 @@ impl Inspector {
     /// `ask_kernel` is whether to try `PIDFD_GET_INFO`. The tests turn it
     /// off to go the way an older kernel makes this go.
     fn inspect_as(&self, pidfd: BorrowedFd<'_>, ask_kernel: bool) -> Subject {
-        let instance = File::from(pidfd.try_clone_to_owned().expect("dup pidfd"))
-            .metadata()
-            .map(|m| m.ino())
-            .unwrap_or(0);
+        let instance = inode(pidfd).unwrap_or(0);
 
         let mut subject = Subject {
             instance,

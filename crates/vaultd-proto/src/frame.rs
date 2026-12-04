@@ -248,8 +248,15 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// A growable buffer that wipes its old allocation whenever it moves.
+/// A growable buffer that wipes its old allocation whenever it moves, and
+/// what it still holds when serialising fails half way.
 struct WipingWriter(Vec<u8>);
+
+impl Drop for WipingWriter {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl io::Write for WipingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

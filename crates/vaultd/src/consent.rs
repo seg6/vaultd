@@ -418,10 +418,10 @@ fn launch_program(
                 libc::CLOSE_RANGE_CLOEXEC,
             );
             if all != 0 {
-                // A kernel without close_range.
-                for fd in 3..1024 {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
+                // Every kernel the core runs on has the call. Where it is
+                // refused all the same, no prompter is better than one
+                // that holds the core's descriptors.
+                return Err(io::Error::last_os_error());
             }
             if libc::fcntl(raw, libc::F_SETFD, 0) != 0 {
                 return Err(io::Error::last_os_error());

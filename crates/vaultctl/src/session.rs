@@ -6,6 +6,8 @@ use std::mem::ManuallyDrop;
 use std::os::fd::{BorrowedFd, FromRawFd};
 use std::path::Path;
 
+use zeroize::Zeroize;
+
 use vaultd_proto::{
     Authenticate, Call, Client, ClientError, Credential, ErrorCode, HelloReply, Level, Reply,
     Secret, Unlock,
@@ -50,14 +52,27 @@ fn copy(secret: &Secret) -> Secret {
     Secret::new(secret.expose().to_vec())
 }
 
+/// The longest line taken as a password. Room for it is set aside before
+/// the first byte is read, so the line is never moved and left behind.
+const LONGEST_LINE: usize = 4096;
+
 /// Reads one line from a descriptor without consuming anything after it.
+/// `fd` was open when this program started: [`Session::connect`] checks.
 fn read_line(fd: i32) -> io::Result<Vec<u8>> {
-    // SAFETY: the descriptor belongs to whoever started this process; it is
-    // borrowed for the read and never closed here.
+    // SAFETY: an open descriptor that came with the process and belongs to
+    // whoever started it; it is borrowed for the read and never closed
+    // here.
     let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(LONGEST_LINE);
     let mut byte = [0u8];
     while file.read(&mut byte)? == 1 && byte[0] != b'\n' {
+        if line.len() == LONGEST_LINE {
+            line.zeroize();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the line is longer than a password",
+            ));
+        }
         line.push(byte[0]);
     }
     if line.last() == Some(&b'\r') {
@@ -68,6 +83,14 @@ fn read_line(fd: i32) -> io::Result<Vec<u8>> {
 
 impl Session {
     pub fn connect(socket: &Path, password_fd: Option<i32>) -> Result<Session> {
+        // Before anything is opened here: a number that is not open now
+        // would later be a descriptor of this program's own.
+        if let Some(fd) = password_fd {
+            // SAFETY: F_GETFD only reports whether the descriptor is open.
+            if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                return Err(Failure(format!("descriptor {fd} is not open")));
+            }
+        }
         let (client, hello) = Client::connect(socket, "vaultctl").map_err(|err| match err {
             ClientError::Io(io) => {
                 Failure(format!("cannot reach vaultd at {}: {io}", socket.display()))
@@ -125,8 +148,23 @@ impl Session {
                 .map_err(|err| Failure(format!("cannot read the secret: {err}")))?;
             return Ok(Secret::new(typed.into_bytes()));
         }
-        let mut bytes = Vec::new();
-        io::stdin().lock().read_to_end(&mut bytes)?;
+        // Room for the largest secret and one byte more, set aside at
+        // once: a buffer that grew would leave the secret behind in what
+        // it grew out of.
+        let mut bytes = vec![0u8; vaultd_proto::MAX_SECRET.saturating_add(2)];
+        let mut len = 0;
+        let mut input = io::stdin().lock();
+        while len < bytes.len() {
+            match input.read(&mut bytes[len..])? {
+                0 => break,
+                more => len += more,
+            }
+        }
+        if len == bytes.len() {
+            bytes.zeroize();
+            return Err(Failure("the secret is larger than the store takes".into()));
+        }
+        bytes.truncate(len);
         if bytes.last() == Some(&b'\n') {
             bytes.pop();
         }

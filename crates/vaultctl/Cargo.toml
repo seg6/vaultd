@@ -17,6 +17,7 @@ serde_json.workspace = true
 toml.workspace = true
 vault-session = { path = "../vault-session" }
 vaultd-proto = { path = "../vaultd-proto" }
+zeroize.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

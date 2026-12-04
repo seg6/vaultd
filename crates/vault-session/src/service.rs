@@ -1689,13 +1689,16 @@ fn clone_collection(new: &CreateCollection) -> CreateCollection {
 }
 
 /// Writes a key to the descriptor a caller passed, without ever waiting on
-/// it: a pipe nobody reads must not hold up every other client.
+/// it: a pipe nobody reads must not hold up every other client. Not
+/// waiting is a property of the open file, which the caller shares; it
+/// asked for the key to be written there and gets it written this way.
 fn write_out(out: &OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
     // SAFETY: fcntl on a descriptor this process owns.
     let flags = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-    {
+    // SAFETY: as above.
+    let set = flags >= 0
+        && unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0;
+    if !set {
         return Err(std::io::Error::last_os_error());
     }
     let mut file = std::fs::File::from(out.try_clone()?);

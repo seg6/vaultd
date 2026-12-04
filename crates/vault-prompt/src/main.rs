@@ -66,8 +66,12 @@ fn run() -> Result<ExitCode, String> {
                 return Err(format!("descriptor {fd} is not open"));
             }
             // SAFETY: the core passed this descriptor for the prompter to
-            // own, and nothing else in this process uses it.
-            (unsafe { OwnedFd::from_raw_fd(fd) }, None)
+            // own, and nothing else in this process uses it. It came
+            // through exec open, and goes no further than this process.
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                (OwnedFd::from_raw_fd(fd), None)
+            }
         }
         Some("--demo") => {
             let spec = args.next().ok_or("--demo needs a kind")?;
@@ -161,9 +165,12 @@ fn run() -> Result<ExitCode, String> {
 
 /// Keeps the typed password out of core dumps and away from debuggers.
 fn harden() {
-    // SAFETY: both calls only change limits of this process.
+    // SAFETY: two settings of this process: whether it can be dumped and
+    // attached to, and how large a dump may be. Neither takes a pointer
+    // beyond the limit struct, which lives on this stack.
     unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let no: libc::c_ulong = 0;
+        libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no);
         let none = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,

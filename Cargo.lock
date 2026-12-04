@@ -3617,6 +3617,7 @@ dependencies = [
  "vaultd",
  "vaultd-proto",
  "zbus",
+ "zeroize",
 ]
 
 [[package]]

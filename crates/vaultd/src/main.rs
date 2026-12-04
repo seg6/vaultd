@@ -92,7 +92,14 @@ fn harden() -> bool {
     // the rlimit structs, which live on this stack.
     unsafe {
         libc::umask(0o077);
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let no: libc::c_ulong = 0;
+        libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no);
+        // Everything after this assumes it took.
+        assert_eq!(
+            libc::prctl(libc::PR_GET_DUMPABLE, no, no, no, no),
+            0,
+            "the process could not be made undumpable"
+        );
         let none = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -158,7 +165,20 @@ fn inherited_listener() -> Option<UnixListener> {
     if pid != std::process::id() || count != 1 {
         return None;
     }
-    // SAFETY: by the socket-activation protocol descriptor 3 is ours.
+    // The environment says descriptor 3 was passed in. It is taken only
+    // if it is a socket: whoever set the variables may not have passed
+    // one, and 3 would then be whatever this process opens next.
+    // SAFETY: a zeroed stat is a valid one to have filled in.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on a number; it fails if nothing is open there.
+    let is_socket =
+        unsafe { libc::fstat(3, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFSOCK;
+    if !is_socket {
+        return None;
+    }
+    // SAFETY: an open socket that, by the socket-activation protocol, was
+    // passed for this process to own. This runs before anything else is
+    // opened, so nothing else in the process has the number.
     unsafe {
         libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC);
         Some(UnixListener::from_raw_fd(3))
@@ -187,6 +207,8 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
 }
 
 fn run(options: Options, secure_exec: bool) -> Result<(), String> {
+    // First of all, while descriptor 3 can only be what was passed in.
+    let inherited = inherited_listener();
     if options.require_secure_exec && !secure_exec {
         return Err(
             "not started in secure-execution mode; the binary needs a file capability \
@@ -229,7 +251,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
     )
     .map_err(|err| format!("cannot open the store in {}: {err}", data_dir.display()))?;
 
-    let (listener, origin) = match inherited_listener() {
+    let (listener, origin) = match inherited {
         Some(listener) => (
             listener,
             "the socket passed by the service manager".to_owned(),
@@ -251,8 +273,15 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             "vaultd: not in secure-execution mode; same-user debuggers had a window at startup"
         );
     }
-    if !secmem::is_secret_memory() {
-        eprintln!("vaultd: memfd_secret is unavailable; keys are in locked anonymous memory");
+    match secmem::memory() {
+        secmem::Memory::Secret => {}
+        secmem::Memory::Locked => {
+            eprintln!("vaultd: memfd_secret is unavailable; keys are in locked anonymous memory");
+        }
+        secmem::Memory::Unlocked => eprintln!(
+            "vaultd: memfd_secret is unavailable and memory could not be locked; \
+             keys are in ordinary memory, which can be written to swap"
+        ),
     }
 
     server::serve(listener, Arc::new(core)).map_err(|err| format!("accept failed: {err}"))

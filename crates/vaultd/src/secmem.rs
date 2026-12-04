@@ -13,37 +13,55 @@ use zeroize::Zeroize;
 
 pub const KEY_LEN: usize = 32;
 
-/// 4096 key slots. Collections each hold one; everything else is transient.
+/// 4096 key slots. Each collection holds one while the store is open, and
+/// a store has `MAX_COLLECTIONS` of them at most; a request holds a handful
+/// for as long as it takes, and the server limits how many requests there
+/// are at once. Running out is therefore a bug, and treated as one.
 const ARENA_BYTES: usize = 128 * 1024;
 
 struct Arena {
     base: *mut u8,
     free: Mutex<Vec<u32>>,
-    secret: bool,
+    kind: Memory,
+}
+
+/// What kind of memory the keys are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    /// `memfd_secret`: out of the kernel's direct map, never swapped or
+    /// dumped, closed to ptrace.
+    Secret,
+    /// Ordinary memory that is locked and kept out of dumps.
+    Locked,
+    /// Ordinary memory that could not be locked and may reach swap.
+    Unlocked,
 }
 
 // SAFETY: `base` points at a mapping that lives for the whole process. Slots
 // are handed out through the mutex-protected free list, so two keys never
 // alias, and a slot is only written before its `Key` is shared.
 unsafe impl Send for Arena {}
+// SAFETY: as above; nothing is reached through a shared reference but the
+// free list, behind its mutex, and slots nobody else holds.
 unsafe impl Sync for Arena {}
 
 static ARENA: OnceLock<Arena> = OnceLock::new();
 
 fn arena() -> &'static Arena {
     ARENA.get_or_init(|| {
-        let (base, secret) = match map_secret() {
-            Some(base) => (base, true),
-            None => (map_locked(), false),
+        let (base, kind) = match map_secret() {
+            Some(base) => (base, Memory::Secret),
+            None => map_locked(),
         };
         // A forked child (the prompter, before it execs) must not inherit keys.
         // SAFETY: `base` is a live mapping of ARENA_BYTES.
-        unsafe { libc::madvise(base.cast(), ARENA_BYTES, libc::MADV_DONTFORK) };
+        let kept = unsafe { libc::madvise(base.cast(), ARENA_BYTES, libc::MADV_DONTFORK) };
+        assert_eq!(kept, 0, "cannot keep keys out of child processes");
         let slots = (ARENA_BYTES / KEY_LEN) as u32;
         Arena {
             base,
             free: Mutex::new((0..slots).rev().collect()),
-            secret,
+            kind,
         }
     })
 }
@@ -73,8 +91,9 @@ fn map_secret() -> Option<*mut u8> {
     }
 }
 
-fn map_locked() -> *mut u8 {
-    // SAFETY: an anonymous private mapping with no address hint.
+fn map_locked() -> (*mut u8, Memory) {
+    // SAFETY: an anonymous private mapping with no address hint, and two
+    // calls on the mapping that was just made.
     unsafe {
         let mapped = libc::mmap(
             ptr::null_mut(),
@@ -85,16 +104,27 @@ fn map_locked() -> *mut u8 {
             0,
         );
         assert!(mapped != libc::MAP_FAILED, "cannot map memory for keys");
-        // Best effort: either call can fail under a tight RLIMIT_MEMLOCK.
-        libc::mlock(mapped, ARENA_BYTES);
+        // Locking can fail under a tight RLIMIT_MEMLOCK; whoever asks is
+        // told which it was.
+        let locked = libc::mlock(mapped, ARENA_BYTES) == 0;
         libc::madvise(mapped, ARENA_BYTES, libc::MADV_DONTDUMP);
-        mapped.cast()
+        let kind = if locked {
+            Memory::Locked
+        } else {
+            Memory::Unlocked
+        };
+        (mapped.cast(), kind)
     }
+}
+
+/// What kind of memory keys are held in.
+pub fn memory() -> Memory {
+    arena().kind
 }
 
 /// Whether keys are held in `memfd_secret` memory.
 pub fn is_secret_memory() -> bool {
-    arena().secret
+    memory() == Memory::Secret
 }
 
 /// A 256-bit key living in the arena. Wiped when dropped.
