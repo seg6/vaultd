@@ -1,15 +1,23 @@
 # vaultd
 
-A secret store for the Linux desktop. It replaces GNOME Keyring, oo7 or
-KWallet as the keyring your programs already use.
+vaultd is a secret store for the Linux desktop. It takes the place of
+GNOME Keyring, KWallet or oo7, so your browser, git, mail client and
+other programs keep saving their passwords and tokens exactly as they do
+now.
 
-- It signs with your SSH keys and gives the keys to no program.
-- It logs every secret it hands out, and to which program.
-- It asks you before a program reads a secret it did not store.
+What changes is who gets to read them. When a program asks for a secret
+that another program saved, vaultd shows a prompt with the name and path
+of the program asking, and the secret is only handed over if you allow
+it. Every secret that is handed out is recorded in an audit log together
+with the program that received it. SSH keys never leave vaultd at all: it
+signs for `ssh` the way an agent does, and no program ever sees the key
+itself.
 
-The last point slows malware down. Malware written with vaultd in mind
-can get around it. [Security model](#security-model) says what holds and
-what does not.
+These checks stop ordinary programs and opportunistic scripts from
+quietly collecting your secrets. They are not a wall against malware
+written specifically to get around vaultd, which can, for example, pose
+as another program on the session bus. The [security
+model](#security-model) lists exactly what holds and what doesn't.
 
 ```sh
 vaultctl init                        # create the store
@@ -19,80 +27,89 @@ vaultctl audit tail                  # which program read what, and why it was a
 
 ## Features
 
-- **Works with existing programs.** vaultd serves the freedesktop.org
-  Secret Service API and the secret portal. Browsers, git, `gh`, mail
-  clients and Flatpak apps use it unmodified. It can also answer programs
-  that talk to KWallet directly.
-- **SSH agent.** The core holds Ed25519 keys and signs with them. No
-  program is ever given the key.
-- **Audit log.** Every decision is recorded. A record that was changed or
-  removed from the middle shows up in `vaultctl audit verify`.
-- **Attribution.** vaultd knows which program asks. A program reads what
-  it stored without being asked. For anything else you get a prompt that
-  names the program, and you choose how long the permission lasts. This
-  stops programs that ask the keyring for everything. A program that sets
-  out to borrow another program's permission can do so, so permissions
-  do not separate your programs from each other.
-- **Rules that ask every time.** A policy rule can make vaultd ask for
-  every read of a collection, whatever permissions exist.
-- **git credential helper**, and `vaultctl run` to start a command with
-  secrets in its environment.
-- **Unlock at login** through a PAM module. The store locks before sleep
-  and at logout.
-- **Backups**, a consistency check and a plain-text export.
-- **Import** from any keyring that speaks the Secret Service.
-- **System mode.** Root can run the core for your store as a separate
-  system user. Your own programs can then no longer copy the store, stop
-  the core, or erase the log. A backup, a permission given by path and a
-  policy change then take root as well as the store password. This is
-  the setup with the strongest guarantees.
+vaultd serves the freedesktop.org Secret Service API and the secret
+portal. Those are what browsers, git, `gh`, mail clients and Flatpak apps
+already talk to, so they use vaultd unmodified. vaultd can also answer
+programs that talk to KWallet directly.
+
+Each request is attributed to the program that made it. A program reads
+what it stored itself without being asked. For anything else you get a
+prompt that names the program, and you choose how long the permission
+lasts. That stops programs that simply ask the keyring for everything.
+It does not keep your programs apart from each other, because a program
+that sets out to borrow another program's permission can do so. Where
+that matters, a policy rule can make vaultd ask for every read of a
+collection, whatever permissions exist.
+
+Every decision goes into the audit log. If a record is changed, or
+removed from the middle of the log, `vaultctl audit verify` shows it.
+
+The core is also an SSH agent. It holds Ed25519 keys and signs with
+them, and no program is ever given a key.
+
+Around these, vaultd comes with:
+
+- a git credential helper, and `vaultctl run`, which starts a command
+  with secrets in its environment
+- unlocking at login through a PAM module, and locking before sleep and
+  at logout
+- backups, a consistency check and a plain-text export
+- import from any keyring that speaks the Secret Service
+
+Finally there is system mode, the setup with the strongest guarantees.
+In it, root runs the core for your store as a separate system user. Your own
+programs can then no longer copy the store, stop the core or erase the
+log, and a backup, a permission given by path or a policy change needs
+root as well as the store password.
 
 ## Status
 
-Early and unreleased. Everything above is implemented and tested, but
-vaultd has had no external security audit and little use outside its
-tests. Keep a backup of what you put in it.
+vaultd is early and unreleased. Everything above is implemented and
+tested, but it has had no external security audit and little use outside
+its tests, so keep a backup of what you put in it.
 
 Hardware keys (FIDO2, TPM) are not supported yet.
-[docs/roadmap.md](docs/roadmap.md) has what is planned.
+[docs/roadmap.md](docs/roadmap.md) lists what is planned.
 
 ## Security model
 
-Read this before you rely on vaultd. [docs/design.md](docs/design.md) has
-the full threat model.
+Read this before you rely on vaultd. It covers what vaultd promises and
+what a program running as you can still do. [docs/design.md](docs/design.md)
+has the full threat model.
 
 vaultd gives you four things:
 
-- Attribution. It knows which program asked for a secret.
-- An audit log of every release.
-- In system mode, a store that is out of reach of your programs.
-- SSH keys that are used without being handed out.
+- attribution: it knows which program asked for a secret
+- an audit log of every release
+- in system mode, a store that is out of reach of your programs
+- SSH keys that are used without being handed out
 
-Permissions are built on attribution. They do not wall your programs off
-from each other.
+Permissions are built on attribution, and they do not wall your programs
+off from each other.
 
 ### What vaultd guarantees
 
-Each guarantee has a test named after it in
+Each of these guarantees has a test named after it in
 [crates/vaultd/tests/claims.rs](crates/vaultd/tests/claims.rs).
 
 1. A program that asks for every secret gets nothing without the store
    password.
 2. Every release of a secret is attributed to a program and logged before
-   the secret leaves the core. No record, no secret.
+   the secret leaves the core. If the record cannot be written, the
+   secret is not released.
 3. Permissions and policy cannot be forged, altered or moved in from
    another store without the store's master key.
 
 ### What it does not protect against
 
 By default the core runs as your user, and so do the programs it guards
-against. You give consent by typing the store password into a window, and
-any program running as you can draw a window that looks the same. vaultd
-cannot stop you from typing the password into the wrong one.
+against. You give consent by typing the store password into a window,
+and any program running as you can draw a window that looks the same.
+vaultd cannot stop you from typing the password into the wrong one.
 
 The table lists what else a program running as you can do. The last
-column shows what changes in system mode, where the core runs as a
-separate system user (`sudo vaultd-system on "$USER"`).
+column is for system mode, where the core runs as a separate system user
+(`sudo vaultd-system on "$USER"`).
 
 | A program running as you can | User mode | System mode |
 |---|---|---|
@@ -111,53 +128,65 @@ separate system user (`sudo vaultd-system on "$USER"`).
 | stop the core | yes | no |
 | read the core's memory | only if the core lacks its file capability | no |
 
-Notes on the rows:
+Some rows need more explanation than fits in a table.
 
-- **Fake prompt.** On X11 a program can also read the keys you type into
-  the real prompt.
-- **Look-alike core.** In user mode a program can change the units and the
-  bus service file in your home directory, or stop `vault-session` and take
-  its bus name. Programs then hand their secrets to whatever answers.
-- **Passing for another program.** On vaultd's own socket the kernel ties
-  every request to the process that wrote it. Over the message bus, which
-  most programs use, the bus names the process that opened the connection.
-  A program can open a connection and then exec an installed program while
-  a child keeps talking. A Flatpak or Snap app is identified by its
-  sandbox, and any program can build a sandbox that claims any name. The
-  prompt marks such names. Either way the program gets only what the other
-  program was already allowed, never anything that still needs your
-  password. Anything that arrives over the message bus is therefore
-  attribution only, in both modes.
-- **Acting through a permitted program.** A program can attach to another
-  one, start it with different settings, or run as its extension. vaultd
-  asks shells, Python and Node every time for this reason. It does not do
-  that for browsers or Electron apps. A packaged program that has a
-  library from a directory you can write to loaded into it, as with
-  `LD_PRELOAD`, loses its identity and is asked every time. Code put into
-  a running program by other means is not seen. `vault-session` on a
-  private bus speaks for any program it is told to.
-- **Old database.** Restoring an older copy undoes a revocation or a policy
-  change. Deleting the stored policy restores the default rules, which
-  allow nothing without the password.
-- **The store password.** A look-alike of the prompt collects it. In
-  system mode `vaultctl export`, `vaultctl import`, `vaultctl grant add`
-  and `vaultctl policy set` take root as well, so the password alone
-  gives no copy of the store. In both modes the password alone reads the
-  secrets the store holds, through a direct connection, while the store
-  is unlocked. It also answers a prompt in your place. In user mode that
-  can leave a permission that lasts. In system mode it lasts until the
-  store locks, and anything longer is given at the prompt or by root.
-- **Offline guessing** runs at the speed Argon2id allows. With the database
-  and `service.key`, a program can also test guesses of an item's
-  attributes. That reveals nothing about secrets.
-- **Audit log.** The key that chains the records is a file you can read.
-  The copy in the systemd journal is the one such a program cannot change.
-- **Core memory.** `vaultctl doctor` tests whether another program can
-  read the core's memory and reports the result.
+On X11, a program does not even need a fake prompt: it can read the keys
+you type into the real one.
 
-Also out of scope: attacks by root or the kernel, and telling apart two
-programs inside one sandbox or one interpreter. When a secret is released
-the record is marked, but no desktop notification appears yet.
+A look-alike core is easy to set up in user mode. A program can change
+the units and the bus service file in your home directory, or stop
+`vault-session` and take its bus name. Programs then hand their secrets
+to whatever answers.
+
+Passing for another program depends on how the request arrives. On
+vaultd's own socket the kernel ties every request to the process that
+wrote it. Over the message bus, which most programs use, the bus names
+the process that opened the connection, so a program can open a
+connection and then exec an installed program while a child keeps
+talking. A Flatpak or Snap app is identified by its sandbox, and any
+program can build a sandbox that claims any name; the prompt marks such
+names. In both cases the program gets only what the other program was
+already allowed, never anything that still needs your password. This is
+why anything that arrives over the message bus counts as attribution
+only, in both modes.
+
+Acting through a program that has permission takes several forms. A
+program can attach to it, start it with different settings, or run as
+its extension. For this reason vaultd asks shells, Python and Node every
+time. It does not do that for browsers or Electron apps. When a packaged
+program has a library from a directory you can write to loaded into it,
+as with `LD_PRELOAD`, it loses its identity and is asked every time. Code
+put into a running program by other means is not seen. And `vault-session`
+on a private bus speaks for any program it is told to.
+
+Putting back an older copy of the database undoes a revocation or a
+policy change. Deleting the stored policy brings back the default rules,
+which allow nothing without the password.
+
+The store password is what a look-alike of the prompt collects, so it
+matters what the password alone allows. In system mode,
+`vaultctl export`, `vaultctl import`, `vaultctl grant add` and
+`vaultctl policy set` take root as well, so the password alone gives no
+copy of the store. In both modes, the password alone reads the secrets
+the store holds through a direct connection while the store is unlocked,
+and it can answer a prompt in your place. In user mode that answer can
+leave a permission that lasts. In system mode the permission lasts until
+the store locks, and anything longer is given at the prompt or by root.
+
+Offline guessing runs at the speed Argon2id allows. A program with the
+database and `service.key` can also test guesses of an item's
+attributes, which reveals nothing about secrets.
+
+The key that chains the audit records is a file you can read. The copy
+of the log in the systemd journal is the one such a program cannot
+change.
+
+`vaultctl doctor` tests whether another program can read the core's
+memory, and reports the result.
+
+Also out of scope are attacks by root or the kernel, and telling apart
+two programs inside one sandbox or one interpreter. When a secret is
+released the record is marked, but no desktop notification appears yet.
 
 ### Secrets that matter
 
@@ -184,7 +213,7 @@ The cost is a prompt for every read. The guide shows how to
 | To build | Rust 1.97, and the headers of PAM and libxkbcommon. |
 
 Debian 13, Ubuntu 26.04, Fedora 45 and current Arch meet these. Debian 12
-and Ubuntu 24.04 do not: their bus is too old.
+and Ubuntu 24.04 do not, because their bus is too old.
 
 vaultd identifies a program by the package that installed it (pacman,
 dpkg, rpm), by its Flatpak or Snap, and otherwise by the digest of its
@@ -204,8 +233,9 @@ on the distribution it is for.
 | Fedora | `dist/fedora/vaultd.spec` | `rpmbuild -ba` |
 | Debian, Ubuntu | `dist/debian/` | link it to `debian/` in the source tree, then `dpkg-buildpackage` |
 
-The packages build from a release tag. Until the first release, install
-from source, or on Arch build a package from your checkout:
+The packages build from a release tag. Until the first release there is
+none, so install from source, or on Arch build a package from your
+checkout:
 
 ```sh
 cd dist/arch/git && makepkg -si
@@ -224,13 +254,13 @@ sudo setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
 ```
 
 `dist/cargo.sh` runs cargo and keeps the build machine's paths out of the
-binaries. `dist/install.sh` takes `DESTDIR`, `PREFIX` and `PAMDIR`. The
-top of the script explains them. Ubuntu 26.04 ships Rust as `cargo-1.97`.
-Debian 13 needs rustup.
+binaries. `dist/install.sh` takes `DESTDIR`, `PREFIX` and `PAMDIR`, which
+the top of the script explains. Ubuntu 26.04 ships Rust as `cargo-1.97`,
+and Debian 13 needs rustup.
 
 The file capability makes the kernel start the core closed to debuggers
-and memory reads from your other programs. The user unit passes
-`--require-secure-exec`, and the core refuses to start without the
+and to memory reads from your other programs. The user unit passes
+`--require-secure-exec`, so the core refuses to start without the
 capability.
 
 ### Turn it on
@@ -242,8 +272,9 @@ vaultctl doctor
 ```
 
 If another keyring is installed, follow
-[docs/switching.md](docs/switching.md). It imports what the old keyring
-holds before vaultd takes over. On a system without a keyring:
+[docs/switching.md](docs/switching.md), which imports what the old
+keyring holds before vaultd takes over. On a system without a keyring,
+run:
 
 ```sh
 install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
@@ -253,8 +284,8 @@ vaultctl init
 ```
 
 `vaultctl init` sets the store password and prints the recovery code
-once. Write the code down. From here on, programs that use "the keyring"
-use vaultd.
+once, so write the code down. From here on, programs that use "the
+keyring" use vaultd.
 
 ### Optional setup
 
@@ -267,19 +298,19 @@ use vaultd.
 | Answers for programs that use KWallet | Copy three files from `/usr/share/vaultd/`. |
 | System mode | `sudo vaultd-system on "$USER"`, and `off` to undo it. The store moves to `/var/lib/vaultd/<uid>` unchanged and comes back locked. A store password different from your login password is recommended there. |
 
-[docs/guide.md](docs/guide.md) covers each of these. `vaultd-system(8)`
-covers system mode.
+[docs/guide.md](docs/guide.md) covers each of these, and
+`vaultd-system(8)` covers system mode.
 
 The PAM module cannot fail or delay a login. If anything goes wrong, the
 store stays locked and vaultd asks on first use. Once the module is set
 up, changing your login password with `passwd` changes the store password
 too.
 
-In system mode the recommended setup is a store password that differs
-from your login password. Programs that steal passwords ask for the
-login password, and it then opens nothing in the store. The cost is that
-the store is not unlocked at login, so the first use after login asks.
-The guide has the
+The separate store password recommended for system mode is there because
+programs that steal passwords ask for the login password, and with a
+separate store password that opens nothing in the store. The cost is
+that the store is not unlocked at login, so the first use after login
+asks. The guide has the
 [steps](docs/guide.md#use-a-separate-store-password). In user mode
 nothing changes.
 
@@ -319,8 +350,8 @@ vaultctl consent list
 vaultctl consent allow --for session
 ```
 
-To try the Secret Service front end, give it a message bus of its own.
-That keeps it away from your real keyring.
+To try the Secret Service front end, give it a message bus of its own so
+that it stays away from your real keyring:
 
 ```sh
 dbus-run-session -- sh -c '
@@ -345,6 +376,8 @@ dbus-run-session -- sh -c '
 | `man/` | `vaultd(1)`, `vaultctl(1)`, `vault-session(1)`, `vault-prompt(1)`, `git-credential-vaultd(1)`, `pam_vaultd(8)`, `vaultd-system(8)` |
 
 ## Stability
+
+This is what stays compatible from one release to the next.
 
 | What | Promise |
 |---|---|
@@ -384,8 +417,8 @@ keyring. A test that needs a program you do not have (sway, OpenSSH, git,
 | `crates/pam-vaultd/tests/` | The PAM module loaded by the real libpam, without root |
 | `tests/system-mode.sh` | The system units and `vaultd-system`. Needs root. CI runs it |
 
-The fuzz targets in `fuzz/` are separate.
-[docs/releasing.md](docs/releasing.md) says how to run them.
+The fuzz targets in `fuzz/` are run separately, as
+[docs/releasing.md](docs/releasing.md#fuzzing) describes.
 
 ### Layout
 

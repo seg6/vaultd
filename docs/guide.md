@@ -1,11 +1,11 @@
 # Using vaultd
 
-This guide covers day-to-day use of vaultd once it is installed and
-running as your keyring. To install it, see the
-[README](../README.md#install). If another keyring was there first,
-see [switching.md](switching.md).
+This guide is for day-to-day use, once vaultd is installed and running
+as your keyring. To install it, see the [README](../README.md#install).
+If another keyring ran before vaultd, read [switching.md](switching.md)
+first.
 
-What you will do here:
+What you can do here:
 
 - [Check the install](#check-the-install)
 - [Unlock the store](#unlock-the-store), at login or by hand
@@ -25,37 +25,41 @@ What you will do here:
 
 ## Check the install
 
-`vaultctl doctor` checks the installation and reports what needs
-attention. It changes nothing. Run it at any time.
+`vaultctl doctor` looks over the installation and reports anything that
+needs attention. It only looks and changes nothing, so you can run it
+whenever you like.
 
 ```sh
 vaultctl doctor
 ```
 
-It prints one line for each problem and each note, then a count:
+It prints a line for each problem and each note it finds, followed by a
+count:
 
 ```
 problem  vaultd  exits at startup: /usr/bin/vaultd has no file capabilities
                  fix: sudo setcap ...
-note     login   logging in does not unlock the store
+note     login   login does not unlock the store
 
-1 problem, 1 note, 10 checks passed. `vaultctl doctor -v` shows everything.
+1 problem, 1 note, 10 ok. All checks: vaultctl doctor -v
 ```
 
-A `fix:` line is a command to run. `vaultctl doctor -v` lists every
-check, including those that passed, and explains each finding. The
-command fails when it finds a problem.
+A `fix:` line gives the command to run. `vaultctl doctor -v` lists every
+check, including the ones that passed, and explains each finding. When
+`doctor` finds a problem, it exits with a failure.
 
 ## Unlock the store
 
-The store has one password. While the store is locked, nothing can be
-read. The first program that needs a secret brings up a prompt for the
+The store has a single password, and while the store is locked nothing
+in it can be read. You don't have to unlock it ahead of time: the first
+program that needs a secret brings up a prompt that asks for the
 password.
 
 ### Unlock at login
 
-If the store password is the same as your login password, the PAM module
-`pam_vaultd.so` opens the store as you log in. You are not asked again.
+If your store password is the same as your login password, the PAM
+module `pam_vaultd.so` can open the store while you log in, and you are
+not asked for it again. Setting this up takes five steps.
 
 1. Set the store password to your login password.
 
@@ -63,17 +67,18 @@ If the store password is the same as your login password, the PAM module
    vaultctl passwd
    ```
 
-2. Read the example file. It says which line goes into which PAM file.
+2. Read the example file, which says which line goes into which PAM
+   file.
 
    ```sh
    less /usr/share/vaultd/vaultd.example
    ```
 
 3. As root, add these three lines to the PAM file of your login manager
-   (`/etc/pam.d/gdm-password`, `sddm`, `ly`, `login` and so on). Put each
-   line after the lines of its kind that are already there. The
-   `password` line goes after the module that changes the login password
-   (`pam_unix.so`, often through an `include`).
+   (`/etc/pam.d/gdm-password`, `sddm`, `ly`, `login` and so on). Put
+   each line after the lines of its kind that are already there. The
+   `password` line goes after the module that changes the login
+   password, which is `pam_unix.so`, often reached through an `include`.
 
    ```
    -auth      optional  pam_vaultd.so
@@ -83,31 +88,31 @@ If the store password is the same as your login password, the PAM module
 
 4. As root, add the `auth` line to the PAM file of your screen locker
    (`/etc/pam.d/swaylock`, `hyprlock` and so on), after the lines that
-   are there.
+   are already there.
 
    ```
    -auth      optional  pam_vaultd.so
    ```
 
-5. Log out and in, then check.
+5. Log out and back in, then check the result. The `state` line should
+   say that the store is unlocked.
 
    ```sh
    vaultctl status
    ```
 
-   The `state` line says the store is unlocked.
+The module can neither fail a login nor hold one up. If anything goes
+wrong, the store stays locked and vaultd asks for the password the first
+time a program needs it. Once the lines are in place, changing your
+login password with `passwd` changes the store password along with it.
 
-The module cannot fail a login or hold one up. When anything goes wrong,
-the store stays locked and vaultd asks for the password on first use.
+In system mode the recommended setup is a store password that differs
+from your login password, and with it the store stays locked at login.
+[Use a separate store password](#use-a-separate-store-password) explains
+this.
 
-After this, changing your login password with `passwd` changes the store
-password with it.
-
-In system mode a store password that differs from your login password
-is the recommended setup, and the store then stays locked at login. See
-[Use a separate store password](#use-a-separate-store-password).
-
-Some distributions need an extra step:
+Some distributions lay out their PAM files differently and need an
+extra step:
 
 | Where | What to do |
 |---|---|
@@ -125,23 +130,24 @@ vaultctl lock
 vaultctl status
 ```
 
-`unlock` asks for the store password. `status` prints the state of the
-store, the mode, and how many collections and items the store holds.
+`unlock` asks for the store password. `status` shows the state of the
+store, the mode vaultd runs in, and how many collections and items the
+store holds.
 
 ### When the store locks by itself
 
-The store locks:
+The store also locks without being told to, at these times:
 
 - before the machine suspends or hibernates,
 - when you log out,
 - when `vault-session` is stopped.
 
-Unlocking the screen opens the store again if the screen locker's PAM
-file has the `auth` line.
+If your screen locker's PAM file has the `auth` line, unlocking the
+screen opens the store again.
 
-You can turn off the first two. Run `systemctl --user edit
-vault-session.service` and give `vault-session` the options
-`--keep-open-on-sleep`, `--keep-open-on-exit` or both.
+You can turn off locking on suspend and on logout. Run `systemctl --user
+edit vault-session.service` and give `vault-session` the option
+`--keep-open-on-sleep`, `--keep-open-on-exit` or both:
 
 ```ini
 [Service]
@@ -150,7 +156,7 @@ ExecStart=/usr/bin/vault-session --keep-open-on-sleep --keep-open-on-exit
 ```
 
 If you also run the front end with `--kwallet`, keep that option on the
-line. Then restart the service.
+same line. Then restart the service:
 
 ```sh
 systemctl --user restart vault-session.service
@@ -158,39 +164,42 @@ systemctl --user restart vault-session.service
 
 ## Recover from a lost password
 
-`vaultctl init` printed a recovery code, once. The code opens the store
-and lets you set a new password.
+When you ran `vaultctl init`, it printed a recovery code, and that was
+the only time it showed it. With the code you can open the store and
+set a new password:
 
 ```sh
 vaultctl unlock --recovery
 vaultctl passwd --recovery
 ```
 
-The first command prints `Unlocked.` and tells you to run the second.
+The first command unlocks the store and prints nothing on standard
+output. On standard error it reminds you to run the second one, which
+sets the new password.
 
-Without the password and without the code, nobody can open the store.
-Keep the code somewhere other than this machine.
+Without either the password or the code, nobody can open the store, so
+keep the code somewhere other than this machine.
 
 ## Decide who may read what
 
-A program reads the items it stored without a question, for as long as
-it is the same program. "The same program" means the same package, the
-same Flatpak or snap, or the same file for a program outside all of
-these.
+A program can read the items it stored itself without being asked, for
+as long as it is still the same program. vaultd counts it as the same
+program when it comes from the same package or the same Flatpak or
+snap, or, for a program outside all of these, when it is the same file.
+To read anything else, a program has to ask, and you see a prompt.
 
-For anything else the program has to ask, and you see a prompt.
-
-A permission records which program vaultd took a request to come from.
-It does not wall your programs off from each other. A request that
-arrives over the message bus carries the name the bus gives it, and a
-program can borrow that name. For secrets that matter, have vaultd
-[ask every time](#ask-every-time).
+A permission only records which program vaultd took a request to come
+from. It does not wall your programs off from each other. A request
+that arrives over the message bus carries the name the bus gives it,
+and another program can borrow that name. For secrets that matter, have
+vaultd [ask every time](#ask-every-time).
 
 ### Answer a prompt
 
-The prompt names the program, by the name and path the system has for
-it, and the items. You answer with the store password and choose how
-long the answer holds.
+The prompt names the program that is asking, by the name and path the
+system has for it, and lists the items it wants. You answer with the
+store password and choose how long the answer holds. The last column is
+the matching value for `vaultctl consent allow --for`.
 
 | Choice in the prompt | The answer holds | `--for` value |
 |---|---|---|
@@ -199,31 +208,32 @@ long the answer holds.
 | Until locked | until the store next locks | `session` |
 | Always | until you revoke it | `persistent` |
 
-Some programs are offered fewer choices:
+Two kinds of program are offered fewer choices:
 
 - A script gets "While it runs" at most, and vaultd asks again the next
-  time the script starts. A script is run by an interpreter, and any
-  program can run an interpreter.
-- A program that vaultd could not identify properly gets "Once". This is
-  a program that is being debugged, whose executable was deleted, or that
-  runs in a container it made itself.
+  time the script starts. That is because a script is run by an
+  interpreter, and any program can run an interpreter.
+- A program that vaultd could not identify properly gets only "Once".
+  This is a program that is being debugged, one whose executable was
+  deleted, or one that runs in a container it made itself.
 
 ### Type the password only into the prompt
 
-A program running as you can draw a window that looks like the prompt.
-vaultd cannot stop you from typing the password into the wrong window.
-When a prompt appears, ask yourself whether you were doing something
-that needs a secret.
+Any program running as you can draw a window that looks like the
+prompt, and vaultd cannot stop you from typing the password into the
+wrong window. So when a prompt appears, ask yourself whether you were
+just doing something that needs a secret.
 
-How much the prompt is protected depends on the desktop:
+How well the prompt itself is protected depends on the desktop:
 
 | Desktop | How the prompt is shown |
 |---|---|
 | sway, Hyprland, KDE Plasma and other Wayland desktops with the layer-shell protocol | Above everything. The prompt keeps the keyboard until you answer it or press Escape. A window that opens in the meantime waits behind the prompt and gets nothing you type. |
 | GNOME, and any desktop on X11 | As an ordinary window. A window that opens after the prompt can take the keyboard. Look where the cursor is before you type. |
 
-If the overlay is in your way, you can have an ordinary window
-everywhere. Run `systemctl --user edit vaultd.service` and add:
+If the overlay gets in your way, you can have the prompt as an ordinary
+window on every desktop. Run `systemctl --user edit vaultd.service` and
+add:
 
 ```ini
 [Service]
@@ -232,7 +242,8 @@ Environment=VAULT_PROMPT_WINDOW=1
 
 ### Answer without a display
 
-Without a display, requests wait. Answer them from a terminal.
+When there is no display, requests wait until you answer them from a
+terminal:
 
 ```sh
 vaultctl consent list
@@ -240,12 +251,12 @@ vaultctl consent allow --for session
 vaultctl consent deny
 ```
 
-`allow` asks for the store password. Without `--for` it gives the
+`allow` asks for the store password, and without `--for` it gives the
 shortest lifetime on offer. While more than one request is waiting,
 `allow` and `deny` need the request id that `consent list` prints.
 
-In system mode an answer from a terminal lasts until the store locks at
-most. For a longer one, answer as root.
+In system mode an answer given from a terminal lasts at most until the
+store locks. For a longer one, answer as root:
 
 ```sh
 sudo vaultctl --owner "$USER" consent allow --for persistent
@@ -258,28 +269,30 @@ vaultctl grant list
 vaultctl grant revoke 3f9a…
 ```
 
-`grant revoke` takes any unique start of the id.
+`grant list` shows the permissions in force, and `grant revoke` takes
+one back. It accepts any unique start of the id.
 
 ### Let a program in beforehand
 
-A program with a permission never has to ask.
+A program that has a permission never has to ask, and you can give it
+one before it first asks:
 
 ```sh
 vaultctl grant add --exe /usr/lib/chromium/chromium --item 788a1596…
 vaultctl grant add --exe /usr/bin/gh --collection default --ops read
 ```
 
-`--exe` takes the program's executable. A launcher script does not work.
-Give `--item` an item id, or `--collection` an alias or id. Without
-`--ops` the program may read, write and delete.
+`--exe` takes the program's executable; a launcher script does not
+work. Give `--item` an item id, or `--collection` an alias or id.
+Without `--ops` the program may read, write and delete.
 
-In system mode `grant add` is done as root. See
+In system mode `grant add` has to be run as root. See
 [What takes root](#what-takes-root).
 
 ### Read the audit log
 
-vaultd writes every decision to the audit log. The log shows when a
-record was removed from it.
+vaultd writes every decision to the audit log. These commands show the
+latest records and check the log:
 
 ```sh
 vaultctl audit tail -n 50
@@ -287,34 +300,36 @@ vaultctl audit verify
 ```
 
 `audit verify` prints the number of records and `chain intact` when no
-record was changed or taken out of the middle. Records removed from the
-end do not show there. The journal has a copy of each record
-(`journalctl --user -t vaultd`).
+record was changed or taken out of the middle of the log. It cannot see
+records that were removed from the end. The journal keeps a copy of
+each record, which `journalctl --user -t vaultd` shows.
 
 ## Keep SSH keys in the store
 
 vaultd can hold your SSH keys and act as the agent that `ssh` and `git`
-talk to. The core uses a key in the store and never hands it out. A
-program you allow gets signatures and does not get the key. While the
-store is locked, a program gets neither.
+talk to. The core uses a key in the store to sign and never hands the
+key out, so a program you allow gets signatures but never the key
+itself. While the store is locked, a program gets neither.
 
 Only Ed25519 keys are accepted.
 
 ### Add a key
 
-Make a new key in the store. The command prints the public half.
+You can make a new key inside the store. The command prints its public
+half.
 
 ```sh
 vaultctl ssh generate --label laptop
 ```
 
-Or hand over a key you have.
+Or hand over a key you already have:
 
 ```sh
 vaultctl ssh add ~/.ssh/id_ed25519
 ```
 
-Print the public keys, as lines for `authorized_keys`, GitHub and so on.
+To print the public keys as lines for `authorized_keys`, GitHub and so
+on:
 
 ```sh
 vaultctl ssh list --public
@@ -322,17 +337,15 @@ vaultctl ssh list --public
 
 ### Point SSH at the agent
 
-Print the path of the agent's socket for your machine.
+Next, print the path of the agent's socket on your machine:
 
 ```sh
 vaultctl ssh socket
 ```
 
-In user mode this prints a path like
-`/run/user/1000/vaultd/ssh-agent.sock`. In system mode the socket is
-under `/run/vaultd/`.
-
-Put that path into `~/.ssh/config`.
+In user mode this is a path like `/run/user/1000/vaultd/ssh-agent.sock`.
+In system mode the socket is under `/run/vaultd/`. Put that path into
+`~/.ssh/config`:
 
 ```
 Host *
@@ -344,12 +357,12 @@ to the same path in your shell's start-up file.
 
 ### The first signature
 
-The first time `ssh` wants a signature, vaultd asks you. The request
-says what the signature is for, for example "ssh wants to log in as git
-with an SSH key". "Until locked" is the usual answer.
+The first time `ssh` wants a signature, vaultd asks you. The prompt
+says what the signature is for, in a line such as "ssh wants to log in
+as git with it". "Until locked" is the usual answer.
 
-Once a key works from the store, delete its file. As long as the file is
-there, every program can still read it.
+Once a key works from the store, delete its file. As long as the file
+is there, every program can still read the key from it.
 
 ### Sign git commits
 
@@ -362,18 +375,18 @@ git config --global commit.gpgsign true
 The second command uses the first key that `ssh list --public` prints.
 
 git runs `ssh-keygen` to sign, and `ssh-keygen` finds the agent through
-`SSH_AUTH_SOCK`. Set that variable where git runs. If `gpg.ssh.program`
-points at another agent's signing program, unset it.
+`SSH_AUTH_SOCK`, so that variable has to be set wherever git runs. If
+`gpg.ssh.program` points at another agent's signing program, unset it.
 
 ### Coming from another agent
 
-An agent you used before (1Password's, `ssh-agent`, GNOME Keyring's)
-keeps working for as long as `ssh` is pointed at it. Pointing `ssh` at
-vaultd's agent is the switch.
+An agent you used before, such as 1Password's, `ssh-agent` or GNOME
+Keyring's, keeps working for as long as `ssh` is pointed at it.
+Switching to vaultd means pointing `ssh` at vaultd's agent instead.
 
 A key that exists only inside another agent cannot be copied out of it.
-Make a new key in vaultd and add its public half wherever the old one is
-registered.
+For such a key, make a new one in vaultd and add its public half
+wherever the old one is registered.
 
 ## Keep git's HTTPS passwords in the store
 
@@ -381,28 +394,32 @@ registered.
 git config --global credential.helper vaultd
 ```
 
-git then keeps the passwords and tokens of HTTPS remotes in the store,
-through `git-credential-vaultd`. git asks you once, the helper stores
-the answer, and later reads need no prompt.
+With this setting git keeps the passwords and tokens of HTTPS remotes
+in the store, through `git-credential-vaultd`. git asks you for a
+password once, the helper stores the answer, and later reads need no
+prompt.
 
-Where a remote accepts an SSH key, the key is the stronger choice. Any
-program can ask git for a token that git can read.
+Where a remote accepts an SSH key, the key is the stronger choice,
+because any program can ask git for a token that git can read.
 
 ## Run a command with a secret
 
-`vaultctl run` starts a command with a secret in its environment. The
-secret is in no argument, no file and no shell history.
+`vaultctl run` starts a command with a secret in its environment, so
+the secret never appears in an argument, in a file or in your shell
+history.
 
 ```sh
 vaultctl run -e GITHUB_TOKEN=service=github,user=ada -- gh release list
 ```
 
-`-e` takes `NAME=ITEM`. `ITEM` is an item id, or attributes as
-`key=value,key=value`. The exit status is the command's.
+`-e` takes `NAME=ITEM`, where `ITEM` is an item id or attributes
+written as `key=value,key=value`. `vaultctl run` exits with the
+command's exit status.
 
 `vaultctl run` asks for the store password every time. For a job that
-runs with nobody there, give the job's program a permission instead
-(`vaultctl grant add --exe ...`) and have it read the item itself.
+runs while nobody is there, give the job's program a permission instead
+(`vaultctl grant add --exe ...`) and have the program read the item
+itself.
 
 ## Store and read secrets by hand
 
@@ -414,13 +431,13 @@ vaultctl item list
 vaultctl collection list
 ```
 
-`item add` reads the secret from standard input, or asks for it on a
-terminal, and prints the id of the new item. `item get` prints the
-secret.
+`item add` reads the secret from standard input, or asks for it when
+run on a terminal, and prints the id of the new item. `item get` prints
+the secret.
 
 `vaultctl` asks for the store password whenever it reads a secret.
-vaultd never gives `vaultctl` a standing permission, because any program
-can run it.
+vaultd never gives `vaultctl` a standing permission, because any
+program can run it.
 
 ## Back up the store
 
@@ -436,17 +453,17 @@ vaultctl check
 | `vaultctl import backup.vaultd` | Adds what the backup holds and the store does not. |
 | `vaultctl check` | Reads everything back and reports what does not hold up. |
 
-A backup holds every item, the permissions and the policy. Restored into
-a new store, it brings back every item. Restored into a store that has
-changed since, it undoes nothing.
+A backup holds every item, along with the permissions and the policy.
+Restored into a new store, it brings back every item. Restored into a
+store that has changed since, it undoes nothing.
 
 Make a backup before an upgrade, and keep one off this machine.
 
-In system mode `export` and `import` are done as root. See
+In system mode `export` and `import` have to be run as root. See
 [Backups in system mode](#backups-in-system-mode).
 
-To write every secret in the clear, for leaving vaultd or for looking at
-what the store holds:
+If you are leaving vaultd, or want to look at what the store holds, you
+can write every secret out in the clear:
 
 ```sh
 vaultctl export --plain everything.json
@@ -456,38 +473,39 @@ vaultctl export --plain everything.json
 
 ## Write policy
 
-Permissions say what a program may do. Policy says what happens when a
-program has no permission: vaultd asks you, refuses, or lets the program
-in. Policy also limits how long an answer may hold.
+Permissions say what a particular program may do. Policy decides what
+happens when a program has no permission: vaultd asks you, refuses, or
+lets the program in. Policy also limits how long an answer may hold.
 
 ### Show and replace the policy
+
+To change the policy, first write the current one to a file:
 
 ```sh
 vaultctl policy show > policy.toml
 ```
 
-Edit `policy.toml`, then:
+Edit `policy.toml`, then load it:
 
 ```sh
 vaultctl policy set policy.toml
 ```
 
-`policy set` prints the number of rules that now apply. It replaces the whole
-list. Start from what `policy show` printed and put new rules above the
-existing ones.
+`policy set` replaces the whole list of rules, so start from what
+`policy show` printed and put new rules above the existing ones.
 
 A file with a mistake in it changes nothing. A file without rules is
 refused unless you pass `--allow-empty`. With no rules, only the
-built-in fallback is left: vaultd asks for the password every time and
+built-in fallback is left, and it asks for the password every time and
 remembers nothing.
 
-In system mode `policy set` is done as root. See
+In system mode `policy set` has to be run as root. See
 [What takes root](#what-takes-root).
 
 ### How vaultd applies the rules
 
-Policy is an ordered list of rules. For each request the core decides in
-this order:
+Policy is an ordered list of rules. For each request the core goes
+through these steps in order:
 
 1. If any matching rule has `action = "deny"`, the core refuses. This
    comes before any permission.
@@ -501,8 +519,8 @@ this order:
 
 ### Rule fields
 
-A rule matches when every match field it has matches. A field that is
-left out matches everything. An empty list is an error.
+A rule matches a request when every match field it has matches. A field
+that is left out matches everything, and an empty list is an error.
 
 | Match field | Value | Matches |
 |---|---|---|
@@ -525,7 +543,8 @@ left out matches everything. An empty list is an error.
 
 ### Examples
 
-Programs that vaultd cannot identify get nothing, without a prompt:
+This rule gives programs that vaultd cannot identify nothing, without a
+prompt:
 
 ```toml
 [[rule]]
@@ -533,8 +552,8 @@ subject.class = ["opaque"]
 action = "deny"
 ```
 
-Scripts and unidentified programs never read from the collection with
-the alias `work`:
+This one keeps scripts and unidentified programs from ever reading the
+collection with the alias `work`:
 
 ```toml
 [[rule]]
@@ -543,13 +562,14 @@ object.collection = ["work"]
 action = "deny"
 ```
 
-To make a collection with that alias:
+A collection with that alias is made like this:
 
 ```sh
 vaultctl collection create Work --alias work
 ```
 
-One package reads the default collection without being asked:
+This rule lets one package read the default collection without being
+asked:
 
 ```toml
 [[rule]]
@@ -559,12 +579,12 @@ op = ["read"]
 action = "allow"
 ```
 
-This rule is wider than `grant add`. `grant add` names one item or one
-collection for one program. The rule holds for every program the package
-installs.
+Such a rule is wider than `grant add`. `grant add` names one item or
+one collection for one program, while the rule holds for every program
+the package installs.
 
-No answer holds for longer than until the store locks. In the first rule
-that `policy show` prints, change
+To make sure no answer holds for longer than until the store locks,
+change this line in the first rule that `policy show` prints
 
 ```toml
 max_lifetime = "persistent"
@@ -578,22 +598,23 @@ max_lifetime = "session"
 
 ### Ask every time
 
-Put secrets that matter in a collection with an `ask-always` rule.
-vaultd then asks for every read of an item in it.
+Put secrets that matter in a collection with an `ask-always` rule, and
+vaultd asks for every read of an item in it.
 
-A permission that stands can be borrowed. A request that arrives over
-the message bus is attributed to the program the bus names, and another
-program can take that name. Under `ask-always` no standing permission
-counts, including the permission of the program that stored the item. A
-borrowed permission releases nothing until you answer a prompt.
+This matters because a standing permission can be borrowed. A request
+that arrives over the message bus is attributed to the program the bus
+names, and another program can take that name. Under `ask-always` no
+standing permission counts, not even the permission of the program that
+stored the item, so a borrowed permission releases nothing until you
+answer a prompt.
 
-Make the collection:
+First make the collection:
 
 ```sh
 vaultctl collection create Bank --alias bank
 ```
 
-Everything in it asks every time:
+Then have everything in it ask every time:
 
 ```toml
 [[rule]]
@@ -601,8 +622,9 @@ object.collection = ["bank"]
 action = "ask-always"
 ```
 
-Or only requests that come through the front end ask every time. A
-program that talks to the core itself keeps its permissions:
+Or have only the requests that come through the front end ask every
+time, so that a program that talks to the core itself keeps its
+permissions:
 
 ```toml
 [[rule]]
@@ -611,14 +633,15 @@ channel = ["relayed"]
 action = "ask-always"
 ```
 
-An `ask-always` rule holds wherever it stands in the list. An `allow`
-rule above it does not get around it.
+An `ask-always` rule holds wherever it stands in the list, and an
+`allow` rule above it does not get around it.
 
-What to expect:
+What to expect from such a collection:
 
 - The prompt offers "Once" and nothing longer.
-- Every read costs a prompt. A program that reads its secret at every
-  start, such as a browser or a mail client, prompts at every start.
+- Every read costs a prompt. A program that reads its secret every time
+  it starts, such as a browser or a mail client, prompts every time it
+  starts.
 - `vaultctl` reads such an item as it reads any other, with the store
   password.
 - Anyone who has the store password can answer the prompt. See
@@ -627,15 +650,15 @@ What to expect:
 ### Before you write a rule that names a program
 
 - Refuse by class or by collection, never by name. A rule on a package,
-  a path or an app id only matches a program that vaultd could identify.
-  A program it could not identify (class `opaque`) is not matched. A
-  `deny` on `subject.exe` therefore does not keep out a copy of that
-  program that is run in a way that hides what it is. The first two
-  examples above are the kind that holds.
+  a path or an app id only matches a program that vaultd could
+  identify, and a program it could not identify (class `opaque`) is not
+  matched. A `deny` on `subject.exe` therefore does not keep out a copy
+  of that program that is run in a way that hides what it is. The first
+  two examples above are the kind of rule that holds.
 - An `allow` on an app id lets in any program that claims to be that
-  app. A Flatpak or Snap program is whatever its sandbox says it is, and
-  any program can build a sandbox. To let a sandboxed app in, the safer
-  way is to be asked once and say yes. Use an `allow` rule on
+  app. A Flatpak or Snap program is whatever its sandbox says it is,
+  and any program can build a sandbox. The safer way to let a sandboxed
+  app in is to be asked once and say yes. Use an `allow` rule on
   `subject.app_id` only for a collection you would not mind any program
   reading.
 - `subject.package` and `subject.exe` are for programs outside a
@@ -643,8 +666,8 @@ What to expect:
 
 ## Know what your programs will do
 
-[compat.md](compat.md) describes particular programs, with the versions
-that were tested. In short:
+[compat.md](compat.md) describes particular programs, together with the
+versions that were tested. In short:
 
 | Kind of program | What happens |
 |---|---|
@@ -657,26 +680,29 @@ that were tested. In short:
 | AppImages | vaultd asks every time they start. |
 | A packaged program started with `LD_PRELOAD` or `LD_LIBRARY_PATH` at a library in your home directory | vaultd asks every time. `vaultctl whoami`, run the same way, shows the flag `injected-file`. Start the program without the library, or install the library where only root can write. |
 
-For a Flatpak app, the prompt says that the name is the sandbox's own
-claim.
+For a Flatpak app, the prompt names the app id and says that it comes
+from the app's sandbox and is not verified.
 
-An AppImage runs from a mount that the AppImage's launcher serves. The file
-vaultd could look at proves nothing about what is running.
+AppImages are asked every time because an AppImage runs from a mount
+that the AppImage's launcher serves, so the file vaultd could look at
+proves nothing about what is running.
 
 ### Chromium, Chrome and Brave
 
 These browsers keep one key in the keyring and do not wait for an
-answer. If the browser is refused or left waiting, it starts without the
-key and drops the cookies and passwords it can no longer read.
+answer when they ask for it. If the browser is refused or left waiting,
+it starts without the key and drops the cookies and passwords it can no
+longer read.
 
-- A browser that stored its key in vaultd itself is never asked.
-- A browser whose key was brought over from another keyring needs the
-  permission that `vaultctl import` offers. See
-  [switching.md](switching.md#let-browsers-and-the-portal-read-their-keys).
+A browser that stored its key in vaultd itself is never asked. A
+browser whose key was brought over from another keyring needs the
+permission that `vaultctl import` offers; see
+[switching.md](switching.md#let-browsers-and-the-portal-read-their-keys).
 
 ### Answer for KWallet
 
-Copy the two bus files and the drop-in for the front end:
+For vaultd to answer programs that speak to KWallet directly, copy the
+two bus files and the drop-in for the front end:
 
 ```sh
 install -Dm644 -t ~/.local/share/dbus-1/services \
@@ -686,17 +712,17 @@ install -Dm644 -t ~/.config/systemd/user/vault-session.service.d \
     /usr/share/vaultd/vault-session-kwallet.conf
 ```
 
-Then log out and in.
+Then log out and back in.
 
 Where KDE's own daemon runs, it keeps its names. `vaultctl doctor` says
 which program has them.
 
 ## Have the system keep the store
 
-By default the core is one of your own programs. This is user mode. The
-kernel closes the core to your other programs, but the store's files
-belong to you, and so does the unit that starts the core. In user mode a
-program running as you can:
+By default the core is one of your own programs, which is called user
+mode. The kernel closes the core to your other programs, but the
+store's files belong to you, and so does the unit that starts the core.
+That leaves any program running as you able to:
 
 - copy the encrypted store and guess at its password elsewhere,
 - put an older copy of the store back,
@@ -710,20 +736,20 @@ System mode takes these away.
 sudo vaultd-system on "$USER"
 ```
 
-This moves the store to `/var/lib/vaultd/<uid>`. From then on a core
-that runs as a system user made for this store (`vaultd-<uid>`) keeps
-it, for you alone. Nothing you run can then:
+This moves the store to `/var/lib/vaultd/<uid>`. From then on the store
+is kept, for you alone, by a core that runs as a system user made for
+this store (`vaultd-<uid>`). After that, nothing you run can:
 
 - read or change the store's files,
 - stop or trace the core,
 - listen where your programs and the login look for the core.
 
-The password, the items, the permissions and the audit log are the
-same. Four commands now take root as well as the store password. See
-[What takes root](#what-takes-root).
+The password, the items, the permissions and the audit log stay the
+same. Four commands now take root as well as the store password; they
+are listed under [What takes root](#what-takes-root).
 
-The store comes over locked. Log in again or run `vaultctl unlock`. A
-session that is running carries on.
+The store comes over locked, so log in again or run `vaultctl unlock`.
+A session that is already running carries on.
 
 ### Check it, and turn it off
 
@@ -760,39 +786,38 @@ sudo vaultctl --owner "$USER" policy set policy.toml
 sudo vaultctl --owner "$USER" grant add --exe /usr/bin/gh --collection default --ops read
 ```
 
-`vaultctl` still asks for the store password. Root and the password are
-both needed.
-
-Without `sudo` the core answers:
+`vaultctl` still asks for the store password, so both root and the
+password are needed. Without `sudo` the core answers:
 
 ```
 this store is in system mode, so this must be run as root: sudo vaultctl --owner USER ...
 ```
 
-The store password is what a look-alike of the prompt collects. With
-this rule the password alone gives no copy of the store, no permission
-by path and no changed policy.
+The reason for this rule is that the store password is exactly what a
+look-alike of the prompt collects. With the rule in place, the password
+alone gives no copy of the store, no permission by path and no changed
+policy.
 
-To bring over another keyring with `vaultctl import
+If you want to bring over another keyring with `vaultctl import
 --from-secret-service`, do it before you turn system mode on.
 
 ### Use a separate store password
 
-In system mode, the recommended setup is a store password that differs
+In system mode the recommended setup is a store password that differs
 from your login password. Programs that steal passwords ask for the
-login password. With a separate store password that gets them nothing
-from the store.
+login password, and with a separate store password that gets them
+nothing from the store.
 
 ```sh
 vaultctl passwd
 ```
 
 The PAM module unlocks with the login password, so the store is no
-longer unlocked at login. The first use after login asks for the store
-password.
+longer unlocked at login, and the first use after login asks for the
+store password.
 
 Leave the `pam_vaultd.so` lines out of your PAM files, or take them out
-again. With them, every login tries the login password on a locked
+again. If they stay, every login tries the login password on a locked
 store, and the core counts that as a wrong password.
 
 You can also keep one password for both and have the store unlock at
@@ -800,11 +825,12 @@ login. In user mode nothing changes.
 
 ### What system mode does not change
 
-- The password alone still does two things. It unlocks the store and
-  reads the secrets it holds through a direct connection, as `vaultctl`
-  does. It answers a prompt in your place. An answer given that way
-  lasts until the store locks at most. If you type the password into a
-  window that only looks like the prompt, that program can do both.
+- The password alone can still do two things. It unlocks the store and
+  reads the secrets it holds over a direct connection, as `vaultctl`
+  does. It also answers a prompt in your place, though an answer given
+  that way lasts at most until the store locks. If you type the
+  password into a window that only looks like the prompt, the program
+  behind that window can do both.
 - A program that already has a permission can still be used by another
   program of yours.
 - A request that arrives over the message bus still carries a name that
@@ -814,20 +840,20 @@ The [README](../README.md#security-model) lists what each mode gives.
 
 ### Backups in system mode
 
-In system mode root takes the backup. The store password is still
-asked.
+In system mode root takes the backup, and the store password is still
+asked for:
 
 ```sh
 sudo vaultctl --owner "$USER" export /root/backup.vaultd
 sudo vaultctl --owner "$USER" import /root/backup.vaultd
 ```
 
-The file belongs to root. Only root can copy the store's files
+The file belongs to root, and only root can copy the store's files
 themselves.
 
 ## Troubleshoot
 
-Start with these.
+When something does not work, start with these commands:
 
 | Command | What it looks at |
 |---|---|

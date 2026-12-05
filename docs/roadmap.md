@@ -1,11 +1,12 @@
 # Roadmap
 
-Where vaultd is, what comes next, and what has to be true before 1.0.
-Nothing here has a date.
+This page shows how far vaultd has come, what is planned before 1.0 and
+after it, and what vaultd will not do. Nothing here has a date.
 
 ## Now
 
-vaultd is unreleased. Everything in this table is built and tested.
+vaultd has not been released yet. Everything in this table is built and
+tested.
 
 | Area | State |
 |---|---|
@@ -23,12 +24,12 @@ vaultd is unreleased. Everything in this table is built and tested.
 | KWallet's own D-Bus interface | done |
 | Hardware keys | not started |
 
-[compat.md](compat.md) lists what was run with which program, desktop
-and distribution.
+For what was run with which program, desktop and distribution, see
+[compat.md](compat.md).
 
 ## Next: before 1.0
 
-The target for 1.0:
+1.0 is meant to support these:
 
 | | |
 |---|---|
@@ -37,10 +38,10 @@ The target for 1.0:
 | Login managers | GDM, SDDM, greetd, ly, console login |
 | Migrating from | GNOME Keyring, oo7, KWallet, KeePassXC |
 
-Open work:
+Getting there leaves this work open:
 
-- [ ] The overlay prompt on labwc, Hyprland, niri and KDE Plasma. It is
-      tested on sway.
+- [ ] The overlay prompt on labwc, Hyprland, niri and KDE Plasma. So far
+      it is tested on sway.
 - [ ] The prompt with dead keys, at fractional scale and with a screen
       reader.
 - [ ] Login with autologin and with a fingerprint.
@@ -52,15 +53,19 @@ Open work:
 
 ## Later
 
-- **FIDO2 keyslots and touch as a consent level.** A touch on a hardware
-  key cannot be faked by a look-alike window, which removes the largest
-  weakness vaultd has today.
-- **A TPM-bound keyslot** for machines that log in without a password.
-- **Desktop notifications** when a secret is released under a rule that
-  asks for one.
-- **RSA and ECDSA keys** in the SSH agent, if there is demand.
-- **A stable core protocol**, so that other programs can talk to the core
-  without going through the Secret Service.
+The largest weakness vaultd has today is the look-alike prompt: a
+program running as you can draw a window that looks like the real one.
+FIDO2 keyslots, with a touch on a hardware key as a consent level, would
+remove that weakness, because a look-alike window cannot fake a touch.
+
+Also planned for after 1.0:
+
+- a TPM-bound keyslot, for machines that log in without a password
+- desktop notifications when a secret is released under a rule that asks
+  for one
+- RSA and ECDSA keys in the SSH agent, if there is demand
+- a stable core protocol, so that other programs can talk to the core
+  without going through the Secret Service
 
 ## Not planned
 
