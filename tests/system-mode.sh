@@ -82,12 +82,13 @@ has() {
     fi
 }
 
-# quiet WHAT COMMAND...: the command has to succeed and say nothing but
-# where a store went.
+# quiet WHAT COMMAND...: the command has to succeed, and vaultd-system
+# must say nothing of its own but where a store went. What systemctl and
+# useradd print is theirs.
 quiet() {
     local what=$1 out
     shift
-    if out=$("$@" 2>&1) && ! printf '%s\n' "$out" | grep -v -e '^$' -e '^vaultd-system: moved ' > /dev/null; then
+    if out=$("$@" 2>&1) && ! printf '%s\n' "$out" | grep '^vaultd-system: ' | grep -v '^vaultd-system: moved ' > /dev/null; then
         echo "ok    $what"
     else
         echo "FAIL  $what:"
@@ -230,9 +231,9 @@ say "doctor, as $owner"
 report=$(as "$owner" vaultctl doctor -v 2>&1)
 printf '%s\n' "$report" | sed 's/^/    /'
 for line in \
-    "system mode: vaultd runs as a separate system user" \
-    "your programs cannot read the store files" \
-    "your programs cannot read vaultd's memory" \
+    "system mode, vaultd runs as vaultd-$uid" \
+    "store files closed to other processes of uid $uid" \
+    "memory and debugging closed to other processes of uid $uid" \
     "vaultd@$uid.socket is enabled"; do
     has "doctor: $line" "$line" printf '%s\n' "$report"
 done
