@@ -565,7 +565,7 @@ fn unlock(
         if done {
             "store unlocked"
         } else {
-            "could not unlock the store, vaultd will prompt on first use"
+            "store not unlocked, vaultd prompts on first use"
         },
     );
 }
@@ -593,7 +593,7 @@ pub unsafe extern "C" fn pam_sm_authenticate(
             log(
                 pamh,
                 &options,
-                "no password available, not unlocking the store",
+                "no password from the PAM stack, store not unlocked",
             );
             return;
         };
@@ -701,7 +701,7 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             log(
                 pamh,
                 &options,
-                "old or new password not available, the store password is unchanged",
+                "old or new password missing from the PAM stack, store password unchanged",
             );
             return;
         };
@@ -725,7 +725,7 @@ pub unsafe extern "C" fn pam_sm_chauthtok(
             if done {
                 "store password changed to the new login password"
             } else {
-                "could not change the store password. Run `vaultctl passwd` to change it."
+                "store password unchanged. Run `vaultctl passwd` to change it."
             },
         );
     })
