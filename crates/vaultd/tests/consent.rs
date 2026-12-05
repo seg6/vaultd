@@ -326,6 +326,16 @@ fn pending(client: &mut Client) -> Vec<ConsentInfo> {
     }
 }
 
+fn records(admin: &mut Client) -> Vec<AuditRecord> {
+    let Reply::Audit(entries) = admin
+        .call(Call::AuditTail(AuditTail { count: 100 }))
+        .unwrap()
+    else {
+        panic!("not an audit log");
+    };
+    entries.into_iter().map(|entry| entry.record).collect()
+}
+
 /// Detail lines of the consent records in the audit log.
 fn consent_log(admin: &mut Client) -> Vec<String> {
     let Reply::Audit(entries) = admin
@@ -442,10 +452,7 @@ fn a_prompt_turns_a_request_into_a_grant_of_the_chosen_lifetime() {
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].lifetime, Lifetime::Session);
     assert_eq!(grants[0].origin, Origin::Consent);
-    assert_eq!(
-        consent_log(&mut admin),
-        ["granted: answered at the prompt; lifetime session"]
-    );
+    assert_eq!(consent_log(&mut admin), ["granted: at prompt; session"]);
 }
 
 #[test]
@@ -531,10 +538,7 @@ fn a_wrong_password_can_be_tried_again_but_not_forever() {
     client
         .call(Call::CancelConsent(ById { id: again.id }))
         .unwrap();
-    assert!(
-        consent_log(&mut admin)
-            .contains(&"dismissed: too many wrong passwords at the prompt".to_owned())
-    );
+    assert!(consent_log(&mut admin).contains(&"dismissed: wrong passwords at prompt".to_owned()));
 }
 
 #[test]
@@ -550,7 +554,7 @@ fn saying_no_dismisses_the_request() {
         ConsentState::Dismissed
     );
     assert_eq!(read(&mut client, item), Err(ErrorCode::NeedsConsent));
-    assert_eq!(consent_log(&mut admin), ["denied: denied at the prompt"]);
+    assert_eq!(consent_log(&mut admin), ["denied: at prompt"]);
 }
 
 #[test]
@@ -565,12 +569,12 @@ fn a_prompt_nobody_answers_times_out() {
     let mut client = daemon.connect();
 
     let ticket = consent(client.call(access(&[item])));
-    assert_eq!(
-        outcome(&mut client, &ticket.id).state,
-        ConsentState::Dismissed
-    );
+    assert_eq!(ticket.item_ids, [item]);
+    let ended = outcome(&mut client, &ticket.id);
+    assert_eq!(ended.state, ConsentState::Dismissed);
+    assert_eq!(ended.closed, Some(ConsentClose::TimedOut));
     stub.await_verdict(PromptVerdict::Closed);
-    assert_eq!(consent_log(&mut admin), ["dismissed: not answered in time"]);
+    assert_eq!(consent_log(&mut admin), ["dismissed: no answer"]);
 }
 
 #[test]
@@ -581,14 +585,10 @@ fn a_prompter_that_crashes_dismisses_the_request() {
     let mut client = daemon.connect();
 
     let ticket = consent(client.call(access(&[item])));
-    assert_eq!(
-        outcome(&mut client, &ticket.id).state,
-        ConsentState::Dismissed
-    );
-    assert_eq!(
-        consent_log(&mut admin),
-        ["dismissed: the prompt exited without an answer"]
-    );
+    let ended = outcome(&mut client, &ticket.id);
+    assert_eq!(ended.state, ConsentState::Dismissed);
+    assert_eq!(ended.closed, Some(ConsentClose::PrompterFailed));
+    assert_eq!(consent_log(&mut admin), ["dismissed: prompt exited"]);
 }
 
 #[test]
@@ -668,6 +668,7 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
         lifetime: None,
     })));
     assert_eq!(declined.state, ConsentState::Dismissed);
+    assert_eq!(declined.closed, Some(ConsentClose::Denied));
     assert_eq!(
         outcome(&mut client, &ticket.id).state,
         ConsentState::Dismissed
@@ -683,11 +684,11 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
     assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
     let log = consent_log(&mut admin);
     assert!(
-        log[0].starts_with("denied: denied from a terminal by "),
+        log[0].starts_with("denied: ") && log[0].ends_with(" consent"),
         "{log:?}"
     );
     assert!(
-        log[1].starts_with("granted: answered from a terminal by "),
+        log[1].starts_with("granted: ") && log[1].contains(" consent; "),
         "{log:?}"
     );
 }
@@ -793,6 +794,17 @@ fn a_locked_store_is_opened_through_the_prompt() {
     assert_eq!(seen.requests.len(), 1);
     assert_eq!(seen.requests[0].what, PromptWhat::Unlock);
     assert!(seen.requests[0].lifetimes.is_empty());
+
+    // The Unlock record says it: no Consent record repeats it.
+    assert_eq!(consent_log(&mut admin), Vec::<String>::new());
+    let opened = records(&mut admin)
+        .into_iter()
+        .rfind(|record| record.event == "Unlock")
+        .unwrap();
+    assert_eq!(
+        (opened.outcome.as_str(), opened.detail.as_deref()),
+        ("ok", Some("at prompt"))
+    );
 }
 
 #[test]
@@ -825,6 +837,20 @@ fn one_prompt_both_opens_the_store_and_grants_access() {
     // A locked store has no names to show.
     assert!(what.locked && what.labels.is_empty() && what.collection.is_none());
     assert_eq!(what.count, 1);
+
+    // The record of a consent names what was asked.
+    let asked: Vec<_> = records(&mut admin)
+        .into_iter()
+        .filter(|record| record.event == "Consent")
+        .map(|record| (record.op, record.detail.unwrap_or_default()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            (None, "unlock; store unlocked".to_owned()),
+            (Some(Op::Read), "at prompt; process".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -844,10 +870,7 @@ fn a_request_can_be_withdrawn_only_by_whoever_made_it() {
     );
     stub.await_verdict(PromptVerdict::Closed);
     assert_eq!(code(client.call(withdraw())), ErrorCode::NotFound);
-    assert_eq!(
-        consent_log(&mut admin),
-        ["dismissed: cancelled by the requester"]
-    );
+    assert_eq!(consent_log(&mut admin), ["dismissed: requester left"]);
 }
 
 #[test]
@@ -884,14 +907,8 @@ fn a_requester_that_disconnects_or_exits_takes_its_request_along() {
     );
 
     let log = consent_log(&mut admin);
-    assert!(
-        log[0].starts_with("dismissed: the requester disconnected"),
-        "{log:?}"
-    );
-    assert!(
-        log[1].starts_with("dismissed: the requester exited"),
-        "{log:?}"
-    );
+    assert!(log[0].starts_with("dismissed: requester left"), "{log:?}");
+    assert!(log[1].starts_with("dismissed: requester left"), "{log:?}");
 }
 
 #[test]
@@ -961,10 +978,10 @@ fn only_a_person_saying_no_makes_a_program_wait_to_ask_again() {
 
     let log = consent_log(&mut admin);
     assert_eq!(log.len(), 4, "{log:?}");
-    assert!(log[0].starts_with("dismissed: the requester disconnected"));
-    assert!(log[1].starts_with("dismissed: the requester exited"));
-    assert!(log[2].starts_with("dismissed: cancelled by the requester"));
-    assert!(log[3].starts_with("denied: denied at the prompt"));
+    assert!(log[0].starts_with("dismissed: requester left"));
+    assert!(log[1].starts_with("dismissed: requester left"));
+    assert!(log[2].starts_with("dismissed: requester left"));
+    assert!(log[3].starts_with("denied: at prompt"));
 }
 
 /// Waits until a child that was just started runs its own program. For a

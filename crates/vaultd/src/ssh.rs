@@ -342,7 +342,11 @@ impl State {
                 None => {
                     state
                         .vault
-                        .create_collection("SSH keys", MetadataMode::Private, Some(SSH_COLLECTION))?
+                        .create_collection(
+                            SSH_COLLECTION,
+                            MetadataMode::Private,
+                            Some(SSH_COLLECTION),
+                        )?
                         .id
                 }
             };

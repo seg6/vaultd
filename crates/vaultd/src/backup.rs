@@ -181,8 +181,8 @@ impl Inner {
             note(
                 &mut record,
                 match export.passphrase {
-                    Some(_) => "encrypted backup",
-                    None => "unencrypted backup",
+                    Some(_) => "encrypted",
+                    None => "plain",
                 },
             );
             note(&mut record, format!("{} items", exported.items));

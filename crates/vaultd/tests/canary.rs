@@ -306,7 +306,14 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
         panic!("no log");
     };
     assert!(log.len() >= 15, "{} records", log.len());
-    clean("the audit log", format!("{log:?}").as_bytes());
+    // The reply puts the current labels next to the records, for the
+    // caller who may see them. The records themselves hold ids alone.
+    assert!(
+        log.iter()
+            .any(|entry| entry.labels.values().any(|label| label == LABEL))
+    );
+    let records: Vec<_> = log.iter().map(|entry| &entry.record).collect();
+    clean("the audit log", format!("{records:?}").as_bytes());
 
     // A core dump: the kernel must not be willing to write one. A process
     // that may not be dumped has its files in /proc given to root, and

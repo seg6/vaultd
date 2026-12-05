@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::frame;
 use crate::{
-    Call, Channel, Confirm, ConsentInfo, ErrorBody, Event, Hello, HelloReply, Id, Incoming,
-    PROTOCOL_VERSION, Reply, Request,
+    Call, Channel, Confirm, ConsentInfo, Envelope, ErrorBody, Event, Hello, HelloReply, Id,
+    Incoming, PROTOCOL_VERSION, Reply, Request,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -101,9 +101,36 @@ impl Client {
     ) -> Result<Reply, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
-
         let payload = frame::encode(&Request { id, call })?;
-        if let Err(err) = frame::send(self.sock.as_fd(), &payload, fd) {
+        self.exchange(id, &payload, fd)
+    }
+
+    /// Like [`Client::call_with_fd`], for a request that xdg-desktop-portal
+    /// relays for the Flatpak or snap app `app`. The core takes the app id
+    /// only from the session front end installed with it.
+    pub fn call_for_portal_app(
+        &mut self,
+        call: Call,
+        fd: Option<BorrowedFd<'_>>,
+        app: &str,
+    ) -> Result<Reply, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = frame::encode(&Envelope {
+            id,
+            portal_app: Some(app.to_owned()),
+            call,
+        })?;
+        self.exchange(id, &payload, fd)
+    }
+
+    fn exchange(
+        &mut self,
+        id: u64,
+        payload: &[u8],
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<Reply, ClientError> {
+        if let Err(err) = frame::send(self.sock.as_fd(), payload, fd) {
             // A core that turns a connection away says why and hangs up.
             // The request then fails to go out, and the reason is still
             // there to be read.

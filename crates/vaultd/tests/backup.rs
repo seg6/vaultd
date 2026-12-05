@@ -583,7 +583,7 @@ fn everything_in_the_clear_is_written_only_when_asked_for_by_name() {
         record
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("unencrypted backup")),
+            .is_some_and(|detail| detail.contains("plain")),
         "{:?}",
         record.detail
     );

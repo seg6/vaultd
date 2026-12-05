@@ -11,7 +11,7 @@ use std::thread;
 
 use vaultd_proto::frame;
 use vaultd_proto::{
-    Call, Channel, ErrorBody, ErrorCode, EventFrame, MAX_REPLY, Outcome, Request, Response,
+    Call, Channel, Envelope, ErrorBody, ErrorCode, EventFrame, MAX_REPLY, Outcome, Response,
 };
 
 use crate::core::{Caller, Core, Session};
@@ -279,7 +279,12 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
         let Some(peer) = owner.as_ref().map(AsFd::as_fd) else {
             return Ok(());
         };
-        let Ok(Request { id, call }) = frame::decode::<Request>(&request.payload) else {
+        let Ok(Envelope {
+            id,
+            portal_app,
+            call,
+        }) = frame::decode::<Envelope>(&request.payload)
+        else {
             return turn_away(sock, ErrorCode::Invalid, "malformed request");
         };
         let method = call.name();
@@ -319,6 +324,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 pidfd: fd.as_fd(),
                 relayer: Some(&peer_subject),
                 file: None,
+                portal_app: portal_app.as_deref(),
             },
             None => Caller {
                 subject: &peer_subject,
@@ -328,6 +334,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                     Channel::Direct => request.fd.as_ref().map(|fd| fd.as_fd()),
                     Channel::Relayed => None,
                 },
+                portal_app: portal_app.as_deref(),
             },
         };
 

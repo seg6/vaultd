@@ -9,6 +9,7 @@ pub mod frame;
 mod id;
 pub mod prompt;
 mod secret;
+pub mod shown;
 mod wire;
 
 pub use backup::*;
@@ -176,5 +177,26 @@ pub fn random_bytes(buf: &mut [u8]) {
             panic!("getrandom failed: {err}");
         }
         filled += n as usize;
+    }
+}
+
+/// What a system call failed with, without the error number:
+/// `no such file`, not `No such file or directory (os error 2)`.
+pub fn os_error(err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => return "no such file".to_owned(),
+        ErrorKind::PermissionDenied => return "permission denied".to_owned(),
+        _ => {}
+    }
+    let text = err.to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) if text.ends_with(')') => &text[..at],
+        _ => &text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
     }
 }

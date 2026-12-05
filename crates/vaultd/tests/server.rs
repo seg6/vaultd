@@ -748,7 +748,114 @@ fn a_relay_is_answered_for_the_process_it_names() {
         refused.record.subject.as_ref().unwrap().class,
         Class::Interpreter
     );
-    assert!(refused.record.detail.as_ref().unwrap().contains("notify"));
+    assert!(refused.record.notify);
+}
+
+#[test]
+fn a_lock_from_the_front_end_says_why() {
+    let (_daemon, mut admin, _init) = Daemon::initialised("lock-reason");
+    admin
+        .call(Call::LockWith(LockWith {
+            reason: LockReason::SystemSleep,
+        }))
+        .unwrap();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+    admin.call(Call::Lock).unwrap();
+    let locks: Vec<_> = audit(&mut admin)
+        .into_iter()
+        .filter(|entry| entry.record.event == "Lock")
+        .map(|entry| entry.record.detail)
+        .collect();
+    assert_eq!(locks, [Some("system sleep".to_owned()), None]);
+}
+
+#[test]
+fn a_portal_app_id_names_the_program_in_the_log_and_decides_nothing() {
+    const APP: &str = "org.example.App";
+    let (daemon, mut admin, _init) = Daemon::initialised("portal");
+    let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
+    let (_sleep, sleep) = Sleeper::spawn("/usr/bin/sleep", &["30"]);
+    let (_shell, shell) = Sleeper::spawn("/bin/sh", &["-c", "read line"]);
+
+    let Reply::Item(item) = relay
+        .call_for_portal_app(
+            Call::CreateItem(CreateItem {
+                collection: CollectionRef::Alias("default".into()),
+                label: "Portal key".into(),
+                attrs: attrs(&[("app_id", APP)]),
+                secret: Secret::from("zzz"),
+                content_type: "text/plain".into(),
+                replace: false,
+            }),
+            Some(sleep.as_fd()),
+            APP,
+        )
+        .unwrap()
+    else {
+        panic!("not an item");
+    };
+
+    // The grant the item came with is for the program that made it, by
+    // what that program is, not for the app the portal named.
+    let Reply::Grants(grants) = admin.call(Call::ListGrants).unwrap() else {
+        panic!("not grants");
+    };
+    let creator = grants
+        .iter()
+        .find(|grant| grant.object == ObjectMatch::Item(item.id))
+        .unwrap();
+    assert!(
+        !matches!(creator.subject, SubjectMatch::Sandbox { .. }),
+        "{:?}",
+        creator.subject
+    );
+
+    // Another process the portal names the same app for gets nothing
+    // from the name.
+    let get = || Call::GetSecret(ById { id: item.id });
+    assert_eq!(
+        code(relay.call_for_portal_app(get(), Some(shell.as_fd()), APP)),
+        ErrorCode::NeedsConsent
+    );
+    assert!(matches!(
+        relay
+            .call_for_portal_app(get(), Some(sleep.as_fd()), APP)
+            .unwrap(),
+        Reply::Secret(_)
+    ));
+
+    // Only a relaying front end may name an app, and only by an app id.
+    let mut direct = daemon.connect();
+    assert_eq!(
+        code(direct.call_for_portal_app(get(), None, APP)),
+        ErrorCode::Denied
+    );
+    assert_eq!(
+        code(relay.call_for_portal_app(get(), Some(sleep.as_fd()), "a b")),
+        ErrorCode::Invalid
+    );
+
+    let log = audit(&mut admin);
+    let release = log
+        .iter()
+        .find(|entry| entry.record.outcome == "released")
+        .unwrap();
+    let subject = release.record.subject.as_ref().unwrap();
+    assert_eq!(subject.exe, sleep_file());
+    assert_eq!(subject.app_id.as_deref(), Some(APP));
+    assert!(
+        release
+            .record
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("via portal; relayed by ")
+    );
+    assert_eq!(shown::program(Some(subject)), APP);
 }
 
 #[test]
@@ -962,7 +1069,7 @@ fn audit_records_older_than_they_are_kept_for_are_dropped() {
     assert_eq!(first.seq, written as u64 + 1);
     assert_eq!(
         first.record.detail.as_deref(),
-        Some(format!("removed {written} records up to record {written}").as_str())
+        Some(format!("records 1 to {written}").as_str())
     );
     assert_eq!(left.len(), 2, "{left:?}");
     assert_eq!(left[1].record.event, "Unlock");

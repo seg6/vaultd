@@ -4,12 +4,13 @@
 //! store being unlocked, so refusals while locked are logged too. Each record
 //! is also sent to the journal, which the user cannot rewrite.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 
 use vaultd_proto::frame::{decode, encode};
-use vaultd_proto::{AuditEntry, AuditRecord, AuditVerifyReply};
+use vaultd_proto::{AuditEntry, AuditRecord, AuditVerifyReply, shown};
 
 use crate::crypto;
 use crate::db::AuditRow;
@@ -97,6 +98,7 @@ impl Audit {
                     seq: row.seq,
                     ts: row.ts,
                     record: decode(&row.record).ok()?,
+                    labels: BTreeMap::new(),
                 })
             })
             .collect())
@@ -159,9 +161,11 @@ impl Audit {
             level: None,
             grant: None,
             detail: None,
+            notify: false,
         };
         record.detail = Some(format!(
-            "removed {removed} records up to record {}",
+            "records {} to {}",
+            last_old.seq.saturating_sub(removed) + 1,
             last_old.seq
         ));
         self.append(vault, &record)?;
@@ -173,23 +177,10 @@ impl Audit {
             return;
         };
         let quiet = matches!(record.outcome.as_str(), "ok" | "released" | "granted");
-        let loud = record
-            .detail
-            .as_deref()
-            .is_some_and(|d| d.contains("notify"));
-        let priority = if quiet && !loud { 6 } else { 4 };
-
-        let mut message = format!("{} {}", record.event, record.outcome);
-        if let Some(subject) = &record.subject {
-            let _ = write!(
-                message,
-                " for {} ({}, pid {})",
-                subject.exe, subject.class, subject.pid
-            );
-        }
-        if let Some(detail) = &record.detail {
-            let _ = write!(message, ": {detail}");
-        }
+        let priority = if quiet && !record.notify { 6 } else { 4 };
+        // The words of `vaultctl audit tail`, with ids alone. The whole
+        // path, the pid and the rest are in the fields below.
+        let message = shown::journal(record);
 
         let mut datagram = String::new();
         let mut field = |name: &str, value: &str| {
@@ -249,6 +240,7 @@ mod tests {
             level: None,
             grant: None,
             detail: None,
+            notify: false,
         }
     }
 
@@ -274,6 +266,37 @@ mod tests {
         let finished = waited.recv_timeout(std::time::Duration::from_secs(20));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(finished.is_ok(), "sending to a full journal waited");
+    }
+
+    #[test]
+    fn the_journal_gets_the_table_words_and_a_warning_when_policy_asks() {
+        let dir = std::env::temp_dir().join(format!("vaultd-journal-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal");
+        let _ = std::fs::remove_file(&path);
+        let journal = UnixDatagram::bind(&path).unwrap();
+        let audit = Audit::new(Some(path));
+        let fields = |record: &AuditRecord| {
+            audit.to_journal(record);
+            let mut buf = [0u8; 4096];
+            let n = journal.recv(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+
+        let mut read = record("GetSecret");
+        read.items = vec![Id([0x26; 16])];
+        // A tag that only reads like the old marker decides nothing.
+        read.detail = Some("run notify-send".into());
+        let quiet = fields(&read);
+        assert!(
+            quiet.contains("MESSAGE=read ok vaultd: 262626262626, run notify-send\n"),
+            "{quiet}"
+        );
+        assert!(quiet.contains("PRIORITY=6\n"), "{quiet}");
+
+        read.notify = true;
+        assert!(fields(&read).contains("PRIORITY=4\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

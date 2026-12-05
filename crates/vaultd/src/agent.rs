@@ -154,6 +154,7 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
             pidfd: peer,
             relayer: None,
             file: None,
+            portal_app: None,
         };
         let asker = Asker {
             core,

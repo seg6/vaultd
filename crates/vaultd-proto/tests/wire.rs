@@ -141,6 +141,7 @@ fn grants_and_audit_records_round_trip() {
         level: None,
         grant: Some(grant.id),
         detail: None,
+        notify: true,
     };
     let back: AuditRecord = decode(&encode(&record).unwrap()).unwrap();
     assert_eq!(back, record);
@@ -155,4 +156,48 @@ fn lifetimes_order_from_shortest_to_longest() {
         Lifetime::Persistent.min(Lifetime::Process),
         Lifetime::Process
     );
+}
+
+#[test]
+fn a_plain_request_reads_as_an_envelope_without_an_app() {
+    let bytes = encode(&Request {
+        id: 3,
+        call: Call::GetSecret(ById { id: Id([7; 16]) }),
+    })
+    .unwrap();
+    let envelope: Envelope = decode(&bytes).unwrap();
+    assert_eq!(envelope.id, 3);
+    assert_eq!(envelope.portal_app, None);
+    assert_eq!(envelope.call.name(), "GetSecret");
+}
+
+#[test]
+fn a_portal_request_carries_the_app_id() {
+    let bytes = encode(&Envelope {
+        id: 4,
+        portal_app: Some("org.example.App".into()),
+        call: Call::Search(Search {
+            attrs: BTreeMap::new(),
+            collection: None,
+        }),
+    })
+    .unwrap();
+    let envelope: Envelope = decode(&bytes).unwrap();
+    assert_eq!(envelope.portal_app.as_deref(), Some("org.example.App"));
+    assert_eq!(envelope.call.name(), "Search");
+    // A core that knows only `Request` still reads it.
+    let request: Request = decode(&bytes).unwrap();
+    assert_eq!(request.call.name(), "Search");
+}
+
+#[test]
+fn a_lock_says_why() {
+    let back = round_trip_request(Call::LockWith(LockWith {
+        reason: LockReason::SystemSleep,
+    }));
+    match back.call {
+        Call::LockWith(lock) => assert_eq!(lock.reason, LockReason::SystemSleep),
+        other => panic!("wrong call: {other:?}"),
+    }
+    assert_eq!(LockReason::SystemSleep.tag(), "system sleep");
 }

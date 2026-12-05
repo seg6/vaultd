@@ -1,6 +1,6 @@
 //! Request handling: who may do what, and the record of it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Access, AccessReply, Action, AddGrant, AuditRecord, ById, Call, Channel, Class, CreateItem,
-    Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level, Lifetime,
-    MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION, Policy, Reply,
-    RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply, StoreState, SubjectMatch,
-    UpdateItem,
+    Access, AccessReply, Action, AddGrant, AuditEntry, AuditRecord, ById, Call, Channel, Class,
+    CreateItem, Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level,
+    Lifetime, LockReason, MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION,
+    Policy, Reply, RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply, StoreState,
+    SubjectMatch, UpdateItem,
 };
 
 use crate::audit::Audit;
@@ -126,6 +126,10 @@ pub struct Caller<'a> {
     /// A descriptor that came with the request on the direct channel: the
     /// file a backup is written to or read from.
     pub file: Option<BorrowedFd<'a>>,
+    /// The Flatpak or snap app that xdg-desktop-portal asked for, as the
+    /// relaying front end passed it on. The portal's word, and the front
+    /// end's: it names the app in the log and gives it nothing.
+    pub portal_app: Option<&'a str>,
 }
 
 pub struct Core {
@@ -234,6 +238,17 @@ pub(crate) fn said(text: &str) -> String {
     format!("{shown:?}")
 }
 
+/// Words a program supplied, as one tag of a record: [`said`] without
+/// the quotes, and with nothing in it that reads as the end of the tag.
+pub(crate) fn bare(text: &str) -> String {
+    let quoted = said(text);
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(&quoted);
+    inner.replace(';', "?").replace("\\\"", "\"")
+}
+
 pub(crate) fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
     match &mut record.detail {
         Some(detail) => {
@@ -265,7 +280,14 @@ impl Cx<'_> {
             level: None,
             grant: None,
             detail: None,
+            notify: false,
         };
+        if let Some(app) = self.caller.portal_app {
+            if let Some(subject) = &mut record.subject {
+                subject.app_id = Some(app.to_owned());
+            }
+            note(&mut record, "via portal");
+        }
         if let Some(relayer) = self.caller.relayer {
             note(&mut record, relayed_by(&relayer.exe));
         }
@@ -439,6 +461,18 @@ impl Inner {
                     .into(),
             ));
         }
+        if let Some(app) = caller.portal_app {
+            if caller.relayer.is_none() {
+                return Err(Error::Denied(
+                    "only the session front end installed with this vaultd may name a portal app"
+                        .into(),
+                ));
+            }
+            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+            if app.is_empty() || app.len() > 255 || !app.chars().all(plain) {
+                return Err(Error::invalid("the portal app id is not an app id"));
+            }
+        }
         match call {
             Call::Hello(hello) => {
                 if session.hello {
@@ -527,12 +561,18 @@ impl Inner {
             Ok(Some(subject)) => subject,
             Ok(None) => {
                 return Err(Error::invalid(format!(
-                    "{} is an interpreter or a general-purpose tool, so a grant for it \
-                     would cover every script it runs. Such programs are asked each time.",
-                    new.exe
+                    "{} runs whatever script it is given, so it cannot have a grant and is \
+                     asked each time",
+                    vaultd_proto::shown::file_name(&new.exe)
                 )));
             }
-            Err(err) => return Err(Error::invalid(format!("{}: {err}", new.exe))),
+            Err(err) => {
+                return Err(Error::invalid(format!(
+                    "{}: {}",
+                    new.exe,
+                    vaultd_proto::os_error(&err)
+                )));
+            }
         };
         let mut state = self.lock();
         let cx = state.cx(session, caller);
@@ -593,7 +633,11 @@ impl Inner {
         };
         if !accepted {
             state.failures.push_back(Instant::now());
-            state.log(cx.record(event, "failed"));
+            let mut record = cx.record(event, "failed");
+            if matches!(credential, Credential::Recovery(_)) {
+                note(&mut record, "recovery code");
+            }
+            state.log(record);
             return Err(Error::Denied(
                 match credential {
                     Credential::Password(_) => "wrong password",
@@ -738,7 +782,7 @@ impl State {
         self.policy = policy::default_policy();
         self.epoch += 1;
         // A lock ends everything that was waiting on the user.
-        self.dismiss_all("the store was locked");
+        self.dismiss_all("store locked", consent::Close::Withdrawn);
         self.emit(Event::Locked);
     }
 
@@ -831,11 +875,12 @@ impl State {
                 }))
             }
             Call::Whoami => Ok(Reply::Whoami(caller.subject.summary())),
-            Call::Lock => {
-                if self.vault.state() == StoreState::Unlocked {
-                    self.relock();
-                    self.log(cx.record("Lock", "ok"));
-                }
+            Call::Lock | Call::LockWith(_) => {
+                let reason = match call {
+                    Call::LockWith(lock) => Some(lock.reason),
+                    _ => None,
+                };
+                self.lock_store(&cx, reason);
                 session.authenticated = None;
                 Ok(Reply::Done)
             }
@@ -995,7 +1040,11 @@ impl State {
                 self.policy = new.policy;
                 Ok(Reply::Done)
             }
-            Call::AuditTail(tail) => Ok(Reply::Audit(self.audit.tail(&self.vault, tail.count)?)),
+            Call::AuditTail(tail) => {
+                let mut entries = self.audit.tail(&self.vault, tail.count)?;
+                self.label_entries(&cx, &mut entries);
+                Ok(Reply::Audit(entries))
+            }
             Call::AuditVerify => Ok(Reply::AuditVerify(self.audit.verify(&self.vault)?)),
             Call::Check => self.check(&cx).map(Reply::Check),
 
@@ -1180,7 +1229,7 @@ impl State {
             record.items.push(*id);
             record.collection = Some(collection);
             record.op = Some(Op::Read);
-            note(&mut record, "SSH private key");
+            note(&mut record, "SSH key");
             self.log(record);
             return Err(Error::Denied(
                 "this is an SSH private key. vaultd signs with it and never releases it.".into(),
@@ -1198,7 +1247,7 @@ impl State {
             &verdict,
         );
         if let Some(command) = command {
-            note(&mut record, format!("to run {}", said(command)));
+            note(&mut record, format!("run {}", bare(command)));
         }
         // No record, no secret.
         self.audit.append(&self.vault, &record)?;
@@ -1244,10 +1293,63 @@ impl State {
         } else if verdict.outcome == Outcome::Allow && verdict.grant.is_none() {
             note(&mut record, "allowed by policy");
         }
-        if verdict.decision.notify {
-            note(&mut record, "notify");
-        }
+        record.notify = verdict.decision.notify;
         record
+    }
+
+    /// Locks the store, noting why when the front end said.
+    fn lock_store(&mut self, cx: &Cx<'_>, reason: Option<LockReason>) {
+        if self.vault.state() == StoreState::Unlocked {
+            self.relock();
+            let mut record = cx.record("Lock", "ok");
+            if let Some(reason) = reason {
+                note(&mut record, reason.tag());
+            }
+            self.log(record);
+        }
+    }
+
+    /// Puts the current labels next to audit records, of the items whose
+    /// metadata the caller may see and of their collections. Only while
+    /// the store is unlocked, and never into the records themselves.
+    fn label_entries(&self, cx: &Cx<'_>, entries: &mut [AuditEntry]) {
+        if self.vault.state() != StoreState::Unlocked {
+            return;
+        }
+        let mut known: BTreeMap<Id, Option<String>> = BTreeMap::new();
+        for entry in entries {
+            let record = &entry.record;
+            for id in &record.items {
+                let label = known
+                    .entry(*id)
+                    .or_insert_with(|| self.item_label(cx, id))
+                    .clone();
+                if let Some(label) = label {
+                    entry.labels.insert(*id, label);
+                }
+            }
+            if let Some(id) = &record.collection {
+                let label = known
+                    .entry(*id)
+                    .or_insert_with(|| {
+                        self.vault
+                            .collection_info(id)
+                            .ok()
+                            .and_then(|info| info.label)
+                    })
+                    .clone();
+                if let Some(label) = label {
+                    entry.labels.insert(*id, label);
+                }
+            }
+        }
+    }
+
+    /// The label of an item that still exists, if the caller may see it.
+    fn item_label(&self, cx: &Cx<'_>, id: &Id) -> Option<String> {
+        let collection = self.vault.item_collection(id).ok()?;
+        let item = self.item_ref(cx, *id, collection).ok()?;
+        item.meta.map(|meta| meta.label)
     }
 
     fn item_refs(&self, cx: &Cx<'_>, items: Vec<(Id, Id)>) -> Result<Reply> {
@@ -1547,7 +1649,9 @@ impl State {
             }
             record.items = granted.clone();
             record.level = Some(Level::Password);
-            note(&mut record, format!("lifetime {shortest:?}").to_lowercase());
+            if shortest != Lifetime::Once {
+                note(&mut record, consent::lifetime_word(shortest));
+            }
             if !refused.is_empty() {
                 note(&mut record, format!("{} denied by policy", refused.len()));
             }

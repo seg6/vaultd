@@ -32,9 +32,9 @@ use vaultd_proto::prompt::{
     PromptWhat,
 };
 use vaultd_proto::{
-    AnswerConsent, AuditRecord, Channel, Class, ConsentInfo, ConsentState, ConsentWhat, Credential,
-    Event, Id, KeyUse, Level, Lifetime, ObjectMatch, Ops, Origin, Reply, RequestAccess, Secret,
-    StartConsent, StoreState, SubjectMatch,
+    AnswerConsent, AuditRecord, Channel, Class, ConsentClose, ConsentInfo, ConsentState,
+    ConsentWhat, Credential, Event, Id, KeyUse, Level, Lifetime, ObjectMatch, Ops, Origin, Reply,
+    RequestAccess, Secret, StartConsent, StoreState, SubjectMatch,
 };
 
 use crate::core::{Caller, Cx, Inner, Session, State, Who, note, relayed_by};
@@ -127,6 +127,40 @@ enum What {
     Access(RequestAccess),
 }
 
+/// How a request came to an end, besides what came of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Close {
+    /// Someone gave the password for it, at the prompt or a terminal.
+    Answered,
+    /// A person said no. Makes the requester wait before it asks again,
+    /// if a prompt was shown.
+    Declined,
+    /// The prompt took too many wrong passwords.
+    WrongPasswords,
+    TimedOut,
+    /// The requester exited, hung up or withdrew the request.
+    RequesterLeft,
+    /// The request no longer applies, or failed.
+    Withdrawn,
+    PrompterFailed,
+    /// Someone else opened the store, which was all it asked for.
+    Settled,
+}
+
+impl Close {
+    /// What the requester hears of an ending that was not a grant.
+    fn told(self) -> Option<ConsentClose> {
+        match self {
+            Close::Answered | Close::Declined | Close::WrongPasswords => Some(ConsentClose::Denied),
+            Close::TimedOut => Some(ConsentClose::TimedOut),
+            Close::RequesterLeft => Some(ConsentClose::RequesterExited),
+            Close::Withdrawn => Some(ConsentClose::Withdrawn),
+            Close::PrompterFailed => Some(ConsentClose::PrompterFailed),
+            Close::Settled => None,
+        }
+    }
+}
+
 /// A request waiting for the user.
 pub(crate) struct Pending {
     id: Id,
@@ -197,6 +231,11 @@ fn program_name(subject: &Subject) -> String {
     }
 }
 
+/// A lifetime as a record names it.
+pub(crate) fn lifetime_word(lifetime: Lifetime) -> String {
+    format!("{lifetime:?}").to_lowercase()
+}
+
 /// The last part of a path, fit to show.
 fn file_name(path: &str) -> String {
     shown(path.rsplit('/').next().unwrap_or(path), MAX_LABEL_CHARS)
@@ -240,9 +279,13 @@ impl Pending {
         granted: Vec<Id>,
         lifetime: Option<Lifetime>,
     ) -> ConsentInfo {
-        let (items, ops) = match &self.what {
-            What::Unlock => (0, Ops::default()),
-            What::Access(request) => (request.items.len() as u32, request.ops),
+        let (items, ops, item_ids) = match &self.what {
+            What::Unlock => (0, Ops::default(), Vec::new()),
+            What::Access(request) => (
+                request.items.len() as u32,
+                request.ops,
+                request.items.clone(),
+            ),
         };
         ConsentInfo {
             id: self.id,
@@ -251,13 +294,44 @@ impl Pending {
             subject: Box::new(self.subject.summary()),
             relayer: self.relayer.clone(),
             items,
+            item_ids,
             ops,
             lifetimes: self.lifetimes.clone(),
             granted,
             lifetime,
             age: self.created.elapsed().as_secs().min(u64::from(u32::MAX)) as u32,
             key_use: self.key_use.clone(),
+            closed: None,
         }
+    }
+
+    /// A record about this request, naming what it asked for: the
+    /// operation, or the unlock.
+    fn record(&self, outcome: &str, items: Vec<Id>) -> AuditRecord {
+        let mut record = AuditRecord {
+            event: "Consent".into(),
+            outcome: outcome.into(),
+            subject: Some(self.subject.summary()),
+            channel: Some(self.channel),
+            items,
+            collection: None,
+            op: None,
+            level: Some(Level::Password),
+            grant: None,
+            detail: None,
+            notify: false,
+        };
+        match &self.what {
+            What::Unlock => note(&mut record, "unlock"),
+            What::Access(request) => {
+                let mut ops = request.ops.list().into_iter();
+                record.op = ops.next();
+                for op in ops {
+                    note(&mut record, vaultd_proto::shown::op_word(op));
+                }
+            }
+        }
+        record
     }
 
     fn cooldown_key(&self) -> (Class, String) {
@@ -567,7 +641,11 @@ impl State {
                                     Vec::new(),
                                     BTreeMap::new(),
                                 )?;
-                                let info = done.info(state, reply.granted, Some(reply.lifetime));
+                                let mut info =
+                                    done.info(state, reply.granted, Some(reply.lifetime));
+                                if state == ConsentState::Denied {
+                                    info.closed = Some(ConsentClose::Denied);
+                                }
                                 self.consents.finished.push_back((now, info.clone()));
                                 return Ok(Reply::Consent(info));
                             }
@@ -700,8 +778,9 @@ impl State {
         granted: Vec<Id>,
         lifetime: Option<Lifetime>,
         how: &str,
-        declined: bool,
+        close: Close,
     ) -> ConsentInfo {
+        let declined = close == Close::Declined;
         let now = Instant::now();
         if let Some((showing, sock)) = &self.consents.showing
             && *showing == pending.id
@@ -715,43 +794,43 @@ impl State {
                 .cool(pending.cooldown_key(), self.consents_cooldown, now);
         }
 
-        let mut record = AuditRecord {
-            event: "Consent".into(),
-            outcome: match outcome {
-                ConsentState::Granted => "granted",
-                ConsentState::Denied => "denied",
-                // What people read in the log: a no is a denial, though
-                // the requester hears of it as a dismissal.
-                ConsentState::Dismissed if declined => "denied",
-                ConsentState::Dismissed | ConsentState::Pending => "dismissed",
-            }
-            .into(),
-            subject: Some(pending.subject.summary()),
-            channel: Some(pending.channel),
-            items: match &pending.what {
-                What::Access(_) if !granted.is_empty() => granted.clone(),
-                What::Access(request) => request.items.clone(),
-                What::Unlock => Vec::new(),
-            },
-            collection: None,
-            op: None,
-            level: Some(Level::Password),
-            grant: None,
-            detail: None,
+        let shown = match outcome {
+            ConsentState::Granted => "granted",
+            ConsentState::Denied => "denied",
+            // What people read in the log: a no is a denial, though
+            // the requester hears of it as a dismissal.
+            ConsentState::Dismissed if declined => "denied",
+            ConsentState::Dismissed | ConsentState::Pending => "dismissed",
         };
-        if pending.what == What::Unlock {
-            note(&mut record, "unlock");
-        }
+        let items = match &pending.what {
+            What::Access(_) if !granted.is_empty() => granted.clone(),
+            What::Access(request) => request.items.clone(),
+            What::Unlock => Vec::new(),
+        };
+        let mut record = pending.record(shown, items);
         note(&mut record, how);
-        if let Some(lifetime) = lifetime {
-            note(&mut record, format!("lifetime {lifetime:?}").to_lowercase());
+        if let Some(lifetime) = lifetime.filter(|lifetime| *lifetime != Lifetime::Once) {
+            note(&mut record, lifetime_word(lifetime));
         }
         if let Some(relayer) = &pending.relayer {
             note(&mut record, relayed_by(relayer));
         }
-        self.log(record);
+        // An unlock that was answered is in the log already, as the
+        // Unlock record written when the store opened.
+        let said = pending.what == What::Unlock
+            && outcome == ConsentState::Granted
+            && close == Close::Answered;
+        if !said {
+            self.log(record);
+        }
 
-        let info = pending.info(outcome, granted, lifetime);
+        let mut info = pending.info(outcome, granted, lifetime);
+        if outcome != ConsentState::Granted {
+            info.closed = match outcome {
+                ConsentState::Denied => Some(ConsentClose::Denied),
+                _ => close.told(),
+            };
+        }
         self.consents.finished.push_back((now, info.clone()));
         self.consents.prune(now);
         pending.sink.push(Event::ConsentCompleted(info.clone()));
@@ -759,7 +838,7 @@ impl State {
     }
 
     /// Everything waiting ends unanswered.
-    pub(crate) fn dismiss_all(&mut self, how: &str) {
+    pub(crate) fn dismiss_all(&mut self, how: &str, close: Close) {
         for pending in self.take_pending_where(|_| true) {
             self.finish(
                 pending,
@@ -767,7 +846,7 @@ impl State {
                 Vec::new(),
                 None,
                 how,
-                false,
+                close,
             );
         }
     }
@@ -780,8 +859,8 @@ impl State {
                 ConsentState::Granted,
                 Vec::new(),
                 None,
-                "the store was unlocked",
-                false,
+                "store unlocked",
+                Close::Settled,
             );
         }
     }
@@ -794,8 +873,8 @@ impl State {
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                "the requester disconnected",
-                false,
+                "requester left",
+                Close::RequesterLeft,
             );
         }
     }
@@ -815,8 +894,8 @@ impl State {
             ConsentState::Dismissed,
             Vec::new(),
             None,
-            "cancelled by the requester",
-            false,
+            "requester left",
+            Close::RequesterLeft,
         );
         Ok(Reply::Consent(info))
     }
@@ -852,8 +931,8 @@ impl State {
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                "the requester exited",
-                false,
+                "requester left",
+                Close::RequesterLeft,
             );
         }
         for pending in self
@@ -864,8 +943,8 @@ impl State {
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                "not answered in time",
-                false,
+                "no answer",
+                Close::TimedOut,
             );
         }
     }
@@ -1055,8 +1134,8 @@ impl Inner {
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                &format!("denied from a terminal by {by}"),
-                true,
+                &format!("{by} consent"),
+                Close::Declined,
             );
             return Ok(Reply::Consent(info));
         };
@@ -1071,7 +1150,7 @@ impl Inner {
                 )));
             }
         }
-        let how = format!("answered from a terminal by {by}");
+        let how = format!("{by} consent");
         // Where the system keeps the store, an answer typed anywhere but
         // at root's socket gives nothing that outlasts the open store.
         // The password is what a look-alike of the prompt collects, and
@@ -1127,18 +1206,8 @@ impl Inner {
         let Some(pending) = state.consents.get(id) else {
             return Ok(Checked::Gone);
         };
-        let mut record = AuditRecord {
-            event: "Consent".into(),
-            outcome: "failed".into(),
-            subject: Some(pending.subject.summary()),
-            channel: Some(pending.channel),
-            items: Vec::new(),
-            collection: None,
-            op: None,
-            level: Some(Level::Password),
-            grant: None,
-            detail: Some(format!("wrong password, {how}")),
-        };
+        let mut record = pending.record("failed", Vec::new());
+        note(&mut record, how);
         let was_locked = state.vault.state() == StoreState::Locked;
         let accepted = match master {
             None => false,
@@ -1160,9 +1229,13 @@ impl Inner {
         state.failures.clear();
         let pending = state.take_pending(id).expect("found above");
         if was_locked {
+            let mut record = pending.record("ok", Vec::new());
             record.event = "Unlock".into();
-            record.outcome = "ok".into();
+            record.op = None;
             record.detail = Some(how.to_owned());
+            if let Some(relayer) = &pending.relayer {
+                note(&mut record, relayed_by(relayer));
+            }
             state.log(record);
             state.emit(Event::Unlocked);
             state.settle_unlocks();
@@ -1170,8 +1243,14 @@ impl Inner {
 
         let request = match &pending.what {
             What::Unlock => {
-                let info =
-                    state.finish(pending, ConsentState::Granted, Vec::new(), None, how, false);
+                let info = state.finish(
+                    pending,
+                    ConsentState::Granted,
+                    Vec::new(),
+                    None,
+                    how,
+                    Close::Answered,
+                );
                 return Ok(Checked::Done(info));
             }
             What::Access(request) => request.clone(),
@@ -1189,8 +1268,8 @@ impl Inner {
                 ConsentState::Denied,
                 Vec::new(),
                 None,
-                "the requesting process changed before the request was answered",
-                false,
+                "requester changed",
+                Close::Answered,
             );
             return Ok(Checked::Done(info));
         }
@@ -1247,7 +1326,7 @@ impl Inner {
                     ConsentState::Dismissed
                 };
                 let lifetime = (outcome == ConsentState::Granted).then_some(shortest);
-                let info = state.finish(pending, outcome, granted, lifetime, how, false);
+                let info = state.finish(pending, outcome, granted, lifetime, how, Close::Answered);
                 Ok(Checked::Done(info))
             }
             Err(err) => {
@@ -1256,8 +1335,8 @@ impl Inner {
                     ConsentState::Dismissed,
                     Vec::new(),
                     None,
-                    "the request failed",
-                    false,
+                    "request failed",
+                    Close::Withdrawn,
                 );
                 Err(err)
             }
@@ -1405,14 +1484,18 @@ fn show(inner: &Inner, job: Job) {
         if status == Some(i32::from(EXIT_NO_DISPLAY)) {
             state.cannot_show(&job.id);
         } else if let Some(pending) = state.take_pending(&job.id) {
-            eprintln!("vaultd: the prompter exited without an answer (status {status:?})");
+            let status = match status {
+                Some(code) => format!("exit status {code}"),
+                None => "killed by a signal".to_owned(),
+            };
+            eprintln!("vaultd: the prompter exited without an answer ({status})");
             state.finish(
                 pending,
                 ConsentState::Dismissed,
                 Vec::new(),
                 None,
-                "the prompt exited without an answer",
-                false,
+                "prompt exited",
+                Close::PrompterFailed,
             );
         }
     }
@@ -1426,9 +1509,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             let _ = frame::send(sock.as_fd(), &payload, None);
         }
     };
-    // `declined` is for the person saying no, the one ending that makes
-    // the requester wait.
-    let dismiss = |how: &str, declined: bool| {
+    let dismiss = |how: &str, close: Close| {
         let mut state = inner.lock();
         if let Some(pending) = state.take_pending(&job.id) {
             state.finish(
@@ -1437,7 +1518,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                 Vec::new(),
                 None,
                 how,
-                declined,
+                close,
             );
         }
     };
@@ -1476,7 +1557,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
         let (password, lifetime) = match answer {
             Ok(PromptAnswer::Password { password, lifetime }) => (password, lifetime),
             Ok(PromptAnswer::Cancel) => {
-                dismiss("denied at the prompt", true);
+                dismiss("at prompt", Close::Declined);
                 return End::Settled;
             }
             Ok(PromptAnswer::NoDisplay) => return End::Unshown,
@@ -1488,7 +1569,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             });
             continue;
         }
-        match inner.settle(&job.id, password, Some(lifetime), "answered at the prompt") {
+        match inner.settle(&job.id, password, Some(lifetime), "at prompt") {
             Ok(Checked::Done(info)) if info.state == ConsentState::Granted => {
                 tell(PromptVerdict::Accepted);
                 return End::Settled;
@@ -1503,7 +1584,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             Ok(Checked::Wrong) => {
                 wrong += 1;
                 if wrong >= MAX_WRONG {
-                    dismiss("too many wrong passwords at the prompt", false);
+                    dismiss("wrong passwords at prompt", Close::WrongPasswords);
                     tell(PromptVerdict::Closed);
                     return End::Settled;
                 }
@@ -1511,7 +1592,7 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             }
             Err(err) => {
                 eprintln!("vaultd: a consent request failed: {err}");
-                dismiss("the request failed", false);
+                dismiss("request failed", Close::Withdrawn);
                 tell(PromptVerdict::Closed);
                 return End::Settled;
             }

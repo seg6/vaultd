@@ -341,7 +341,7 @@ fn a_process_that_simply_asks_for_every_secret_gets_nothing_without_the_store_pa
 }
 
 /// "Every release of a secret is attributed, logged and optionally
-/// notified."
+/// marked for notification."
 ///
 /// The notice is a mark on the record, which the journal carries at a
 /// higher priority; nothing is shown on the desktop yet.
@@ -383,7 +383,7 @@ fn every_release_of_a_secret_is_attributed_logged_and_optionally_notified() {
     let record = last(&mut owner, "GetSecret", "released");
     about_the_item(&record);
     assert_eq!(record.grant, Some(grants(&mut owner)[0].id));
-    assert!(!detail(&record).contains("notify"));
+    assert!(!record.notify);
 
     // A refusal is logged the same way.
     revoke_all(&mut owner);
@@ -409,14 +409,14 @@ fn every_release_of_a_secret_is_attributed_logged_and_optionally_notified() {
     about_the_item(&record);
     assert_eq!(record.grant, None);
     assert!(detail(&record).contains("allowed by policy"), "{record:?}");
-    assert!(detail(&record).contains("notify"), "{record:?}");
+    assert!(record.notify, "{record:?}");
 
     // Everything at once, in the clear.
     let dump = daemon.file("dump");
     export(&mut owner, &dump).unwrap();
     assert!(dump.metadata().unwrap().len() > 0);
     let record = last(&mut owner, "Export", "ok");
-    assert!(detail(&record).contains("unencrypted backup"), "{record:?}");
+    assert!(detail(&record).contains("plain"), "{record:?}");
     assert!(detail(&record).contains("1 items"), "{record:?}");
 
     // No record, no secret: while the log cannot be written to, nothing is

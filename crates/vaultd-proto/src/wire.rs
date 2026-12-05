@@ -19,6 +19,20 @@ pub struct Request {
     pub call: Call,
 }
 
+/// A request as the core reads it: [`Request`] and what the session front
+/// end may add to it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Envelope {
+    pub id: u64,
+    /// The app id of a Flatpak or snap app that xdg-desktop-portal relays
+    /// this request for. The portal claims it, and only the front end
+    /// installed with vaultd may pass it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_app: Option<String>,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Response {
     pub id: u64,
@@ -44,6 +58,8 @@ pub enum Call {
     Init(Init),
     Unlock(Unlock),
     Lock,
+    /// Lock, and say why. Sent by the session front end.
+    LockWith(LockWith),
     Authenticate(Authenticate),
     SetPassword(SetPassword),
     ListCollections,
@@ -96,6 +112,7 @@ impl Call {
             Call::Init(_) => "Init",
             Call::Unlock(_) => "Unlock",
             Call::Lock => "Lock",
+            Call::LockWith(_) => "LockWith",
             Call::Authenticate(_) => "Authenticate",
             Call::SetPassword(_) => "SetPassword",
             Call::ListCollections => "ListCollections",
@@ -328,6 +345,31 @@ pub enum Credential {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Unlock {
     pub credential: Credential,
+}
+
+/// Why the session front end locks the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LockReason {
+    SystemSleep,
+    Logout,
+    Exit,
+}
+
+impl LockReason {
+    /// The tag the audit log shows.
+    pub fn tag(self) -> &'static str {
+        match self {
+            LockReason::SystemSleep => "system sleep",
+            LockReason::Logout => "logout",
+            LockReason::Exit => "exit",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LockWith {
+    pub reason: LockReason,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -707,6 +749,22 @@ pub enum ConsentState {
     Denied,
 }
 
+/// Why a consent request ended without the access it asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConsentClose {
+    /// Declined at the prompt or from a terminal, or refused by policy.
+    Denied,
+    /// Nobody answered in time.
+    TimedOut,
+    /// The program that asked went away or withdrew.
+    RequesterExited,
+    /// The request no longer applies, as when the store was locked.
+    Withdrawn,
+    /// The prompt could not be shown.
+    PrompterFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentInfo {
     pub id: Id,
@@ -719,6 +777,10 @@ pub struct ConsentInfo {
     pub relayer: Option<String>,
     /// How many items were asked for.
     pub items: u32,
+    /// The items asked for. Empty for an unlock, and when the asker may
+    /// not see them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_ids: Vec<Id>,
     pub ops: Ops,
     /// Lifetimes the user may choose from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -734,6 +796,9 @@ pub struct ConsentInfo {
     /// The request is to sign with a key, and this is what for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_use: Option<KeyUse>,
+    /// Set once the request has ended without being granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ConsentClose>,
 }
 
 /// Answers a pending request from a terminal.
@@ -961,6 +1026,10 @@ pub struct AuditRecord {
     pub grant: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Policy asks for the user to be told of it. The journal copy is a
+    /// warning then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notify: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -968,6 +1037,10 @@ pub struct AuditEntry {
     pub seq: u64,
     pub ts: i64,
     pub record: AuditRecord,
+    /// Current labels of the record's items, those the caller may see
+    /// while the store is unlocked. Never stored with the record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<Id, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

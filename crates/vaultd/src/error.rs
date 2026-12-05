@@ -8,10 +8,10 @@ pub enum Error {
     Uninitialised,
     #[error("the store is locked")]
     Locked,
-    #[error("consent is required")]
+    #[error("consent required. Answer the prompt, or run `vaultctl consent`.")]
     NeedsConsent(Level),
     /// Like [`Error::NeedsConsent`], naming the one item it is about.
-    #[error("consent is required")]
+    #[error("consent required. Answer the prompt, or run `vaultctl consent`.")]
     NeedsConsentFor(Level, Id),
     #[error("{0}")]
     Denied(String),

@@ -233,7 +233,13 @@ fn is_journal_stream(stream: &std::ffi::OsStr, fd: i32) -> bool {
 /// long as the returned file is open. Two cores on one store would each
 /// have a lock state and an audit chain of their own.
 fn lock_store(dir: &Path) -> Result<fs::File, String> {
-    let cannot = |err: io::Error| format!("cannot lock the store in {}: {err}", dir.display());
+    let cannot = |err: io::Error| {
+        format!(
+            "cannot lock the store in {}: {}",
+            dir.display(),
+            vaultd_proto::os_error(&err)
+        )
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -538,7 +544,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Prompter::Attached { program, .. } => {
             format!("prompter {} (started by the front end)", program.display())
         }
-        _ => "no prompter (answer consent requests with `vaultctl consent`)".to_owned(),
+        _ => "no prompter (vaultctl consent)".to_owned(),
     };
     let core = Core::open_with(
         &data_dir,
@@ -581,7 +587,13 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             bind(&socket, options.owner.is_some(), |path| {
                 server::listen(path)
             })
-            .map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?,
+            .map_err(|err| {
+                format!(
+                    "cannot listen on {}: {}",
+                    socket.display(),
+                    vaultd_proto::os_error(&err)
+                )
+            })?,
             None,
             None,
             socket.display().to_string(),
@@ -598,8 +610,9 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Some(Ok(listener)) => Some(listener),
         Some(Err(err)) => {
             eprintln!(
-                "vaultd: operations that require root are unavailable: cannot listen on {}: {err}",
-                admin_socket.display()
+                "vaultd: operations that require root are unavailable: cannot listen on {}: {}",
+                admin_socket.display(),
+                vaultd_proto::os_error(&err)
             );
             None
         }
@@ -618,8 +631,9 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         Some(Ok(listener)) => Some(listener),
         Some(Err(err)) => {
             eprintln!(
-                "vaultd: SSH agent disabled: cannot listen on {}: {err}",
-                agent_socket.display()
+                "vaultd: SSH agent disabled: cannot listen on {}: {}",
+                agent_socket.display(),
+                vaultd_proto::os_error(&err)
             );
             None
         }
@@ -632,7 +646,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
         format!("{:?}", core.store_state()).to_lowercase()
     );
     if let Some(owner) = options.owner {
-        eprintln!("vaultd: running in system mode for UID {owner} with all capabilities dropped");
+        eprintln!("vaultd: system mode for uid {owner}, all capabilities dropped");
     } else if !secure_exec {
         eprintln!(
             "vaultd: not started in secure-execution mode. A process of the same user could \
