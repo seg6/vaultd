@@ -19,8 +19,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use vaultd_proto::{
-    Access, Attrs, ById, Call, Client, ClientError, CollectionRef, ConsentState, ConsentWhat,
-    CreateItem, ItemRef, Reply, Search, Secret, StartConsent, StoreState,
+    Access, Attrs, ById, Call, Client, ClientError, CollectionRef, ConsentClose, ConsentState,
+    ConsentWhat, CreateItem, ItemRef, Reply, Search, Secret, StartConsent, StoreState,
 };
 use zeroize::Zeroize;
 
@@ -134,7 +134,7 @@ impl Asked {
 
     fn label(&self) -> String {
         let part = |text: &Option<String>| text.clone().unwrap_or_default();
-        let mut label = format!("git: {}://", part(&self.protocol));
+        let mut label = format!("{}://", part(&self.protocol));
         if let Some(username) = &self.username {
             label.push_str(username);
             label.push('@');
@@ -203,40 +203,57 @@ fn opened(client: &mut Client) -> Result<bool, ClientError> {
     let Reply::Consent(info) = reply else {
         return Err(vaultd_proto::client::unexpected(&reply));
     };
-    let state = if info.state != ConsentState::Pending {
-        info.state
+    let info = if info.state != ConsentState::Pending {
+        info
     } else {
         let done = match client.wait_consent(&info.id, Some(QUIET))? {
             Some(done) => Some(done),
             None => {
                 // git shows what a helper writes on standard error.
-                eprintln!("git-credential-vaultd: waiting for approval in the vaultd prompt");
+                eprintln!("git-credential-vaultd: waiting for the store to be unlocked");
                 client.wait_consent(&info.id, Some(PATIENCE.saturating_sub(QUIET)))?
             }
         };
         match done {
-            Some(done) => done.state,
+            Some(done) => done,
             None => {
                 let _ = client.call(Call::CancelConsent(ById { id: info.id }));
                 eprintln!(
-                    "git-credential-vaultd: timed out after {} s waiting for the store to be \
-                     unlocked. Answer the request at the vaultd prompt, or with `vaultctl \
-                     consent list` and `vaultctl consent allow`.",
+                    "git-credential-vaultd: store not unlocked within {} s. Answer at the \
+                     prompt or with `vaultctl consent allow`.",
                     PATIENCE.as_secs()
                 );
                 return Ok(false);
             }
         }
     };
-    match state {
-        ConsentState::Granted => return Ok(true),
-        ConsentState::Denied => eprintln!(
-            "git-credential-vaultd: vaultd refused to unlock the store for this program: \
-             the policy forbids it"
-        ),
-        _ => eprintln!("git-credential-vaultd: unlocking the store was declined"),
+    if info.state == ConsentState::Granted {
+        return Ok(true);
     }
+    eprintln!(
+        "git-credential-vaultd: {}",
+        not_unlocked(info.state, info.closed)
+    );
     Ok(false)
+}
+
+/// Why the store was not unlocked, as far as vaultd said.
+fn not_unlocked(state: ConsentState, closed: Option<ConsentClose>) -> &'static str {
+    if state == ConsentState::Denied {
+        return "policy denies unlocking the store for git-credential-vaultd";
+    }
+    match closed {
+        Some(ConsentClose::Denied) => "store not unlocked, the request was denied",
+        Some(ConsentClose::TimedOut) => "store not unlocked, no answer",
+        Some(ConsentClose::RequesterExited | ConsentClose::Withdrawn) => {
+            "store not unlocked, the request was withdrawn"
+        }
+        Some(ConsentClose::PrompterFailed) => {
+            "store not unlocked, the prompt failed. Run `vaultctl doctor` for details."
+        }
+        // A vaultd that does not say why.
+        None => "store not unlocked, the request was closed",
+    }
 }
 
 fn get(client: &mut Client, state: StoreState, asked: &Asked) -> Result<(), ClientError> {
@@ -279,8 +296,8 @@ fn store(client: &mut Client, state: StoreState, asked: &Asked) -> Result<(), Cl
     };
     if state != StoreState::Unlocked {
         eprintln!(
-            "git-credential-vaultd: the password was not saved because the vaultd store is \
-             locked. It is saved the next time git uses it while the store is unlocked."
+            "git-credential-vaultd: password not saved, the store is locked. git saves it on \
+             the next use while the store is unlocked."
         );
         return Ok(());
     }
@@ -416,7 +433,7 @@ mod tests {
         .unwrap();
         assert_eq!(asked.host.as_deref(), Some("example.org:8443"));
         assert_eq!(asked.password.as_ref().unwrap().expose(), b"p=w d");
-        assert_eq!(asked.label(), "git: https://me@example.org:8443/a/b.git");
+        assert_eq!(asked.label(), "https://me@example.org:8443/a/b.git");
         let attrs = asked.attrs().unwrap();
         assert_eq!(attrs.len(), 5);
         assert_eq!(attrs["service"], "git");
@@ -441,5 +458,32 @@ mod tests {
         assert!(Asked::parse(b"host=a\0b\n").is_err());
         assert!(Asked::parse(b"host=\xff\n").is_err());
         assert!(Asked::read(&vec![b'a'; MOST_INPUT + 1][..]).is_err());
+    }
+
+    #[test]
+    fn a_store_left_locked_is_told_apart_by_why() {
+        assert_eq!(
+            not_unlocked(ConsentState::Denied, None),
+            "policy denies unlocking the store for git-credential-vaultd"
+        );
+        let dismissed = |closed| not_unlocked(ConsentState::Dismissed, Some(closed));
+        assert_eq!(
+            dismissed(ConsentClose::Denied),
+            "store not unlocked, the request was denied"
+        );
+        assert_eq!(
+            dismissed(ConsentClose::TimedOut),
+            "store not unlocked, no answer"
+        );
+        assert_eq!(
+            dismissed(ConsentClose::RequesterExited),
+            "store not unlocked, the request was withdrawn"
+        );
+        assert!(dismissed(ConsentClose::PrompterFailed).contains("prompt failed"));
+        // An older vaultd says nothing of why.
+        assert_eq!(
+            not_unlocked(ConsentState::Dismissed, None),
+            "store not unlocked, the request was closed"
+        );
     }
 }

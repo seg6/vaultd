@@ -312,7 +312,7 @@ fn git_stores_reads_and_erases_a_password_through_the_helper() {
     assert_eq!(meta.attrs["username"], "me");
     assert!(meta.attrs["host"].starts_with("127.0.0.1:"));
     assert!(
-        meta.label.starts_with("git: http://me@127.0.0.1:"),
+        meta.label.starts_with("http://me@127.0.0.1:"),
         "{}",
         meta.label
     );
@@ -407,7 +407,7 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
     // nothing, and says so.
     let (_, said) = rig.helper_says("store", &format!("{remote}username=other\npassword=x\n"));
     assert!(
-        said.contains("was not saved because the vaultd store is locked"),
+        said.contains("password not saved, the store is locked"),
         "{said}"
     );
     assert!(
@@ -438,7 +438,10 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
         answer_with(&mut client, None);
         let (out, said) = asking.join().unwrap();
         assert_eq!(out, "");
-        assert!(said.contains("unlocking the store was declined"), "{said}");
+        assert!(
+            said.contains("store not unlocked, the request was denied"),
+            "{said}"
+        );
     });
     // A request that waits says what it waits for.
     std::thread::scope(|scope| {
@@ -447,7 +450,7 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
         answer_with(&mut client, None);
         let (_, said) = asking.join().unwrap();
         assert!(
-            said.contains("waiting for approval in the vaultd prompt"),
+            said.contains("waiting for the store to be unlocked"),
             "{said}"
         );
     });
