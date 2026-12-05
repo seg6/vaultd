@@ -199,7 +199,7 @@ where
 }
 
 fn unexpected(reply: Reply) -> Fault {
-    eprintln!("vault-session: unexpected reply from vaultd: {reply:?}");
+    eprintln!("vault-session: unexpected reply from vaultd ({reply:?})");
     Fault::Failed("unexpected reply from vaultd".into())
 }
 
@@ -212,8 +212,8 @@ fn odd(reply: Reply) -> LinkError {
     ))
 }
 
-/// The program behind a pidfd, as the log names it: its path and its
-/// process. The pidfd is only read here, to say who, never to decide.
+/// The program behind a pidfd, as the log names it: the file name of its
+/// executable. The pidfd is only read here, to say who, never to decide.
 fn program(pidfd: &OwnedFd) -> String {
     let fdinfo = format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd());
     let pid = std::fs::read_to_string(fdinfo).ok().and_then(|info| {
@@ -223,16 +223,26 @@ fn program(pidfd: &OwnedFd) -> String {
             .filter(|pid| *pid > 0)
     });
     let Some(pid) = pid else {
-        return "a program that has exited".to_owned();
+        return "exited process".to_owned();
     };
     match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(exe) => format!("{} (pid {pid})", exe.display()),
+        Ok(exe) => file_name(&exe.to_string_lossy()).to_owned(),
         Err(_) => format!("pid {pid}"),
     }
 }
 
-/// What a request is for, as the log says it: "read \"npm\"", "unlock
-/// the store".
+/// The last part of a path.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The first 12 hex digits of an id, as people are shown it.
+fn short(id: &Id) -> String {
+    id.to_string().chars().take(12).collect()
+}
+
+/// What a request is for, as the log says it: "read npm (fcffa38467e7)",
+/// "unlock the store".
 fn wanted(what: &ConsentWhat, names: &[String]) -> String {
     let ConsentWhat::Access(access) = what else {
         return "unlock the store".to_owned();
@@ -465,14 +475,32 @@ impl Service {
 
     /// A request to the core for the client that sent the call.
     fn ask(&mut self, sender: &str, call: Call) -> Result<Reply, LinkError> {
+        self.ask_as(sender, None, call)
+    }
+
+    /// Like [`Service::ask`], for a request the portal `sender` makes for
+    /// the Flatpak or snap app `app`. The core records it under the app id.
+    fn ask_for_portal_app(
+        &mut self,
+        sender: &str,
+        app: &str,
+        call: Call,
+    ) -> Result<Reply, LinkError> {
+        self.ask_as(sender, Some(app), call)
+    }
+
+    fn ask_as(&mut self, sender: &str, app: Option<&str>, call: Call) -> Result<Reply, LinkError> {
         if let Err(fault) = self.know(sender) {
             return Err(LinkError::Refused(vaultd_proto::ErrorBody::new(
                 ErrorCode::Denied,
                 fault.message(),
             )));
         }
-        let peer = &self.peers[sender];
-        self.link.call(call, Some(peer.pidfd.as_fd()))
+        let pidfd = self.peers[sender].pidfd.as_fd();
+        match app {
+            Some(app) => self.link.call_for_portal_app(call, pidfd, app),
+            None => self.link.call(call, Some(pidfd)),
+        }
     }
 
     /// Remembers what a client was told about an item's lock state.
@@ -1322,7 +1350,7 @@ impl Service {
             // Policy has already said no.
             ConsentState::Denied | ConsentState::Dismissed => {
                 if let Some(asking) = self.asking.get(name) {
-                    self.say_refused(asking, "vaultd's policy does not allow it");
+                    self.say_refused(asking, "policy denies this request");
                 }
                 self.complete(name, false);
             }
@@ -1335,11 +1363,9 @@ impl Service {
         let who = self
             .peers
             .get(&asking.owner)
-            .map_or("a program that has left the bus", |peer| {
-                peer.program.as_str()
-            });
+            .map_or("exited process", |peer| peer.program.as_str());
         let what = wanted(&asking.what, &self.names(asking));
-        eprintln!("vault-session: vaultd refused to let {who} {what}: {why}");
+        eprintln!("vault-session: {who}: {what} refused: {why}");
     }
 
     /// One line in the log for a request that waits for an answer. Without
@@ -1348,12 +1374,14 @@ impl Service {
         let Some(asking) = self.asking.get(name) else {
             return;
         };
-        let id: String = info.id.to_string().chars().take(12).collect();
+        let who = match &info.subject.app_id {
+            Some(app_id) => app_id.as_str(),
+            None => file_name(&info.subject.exe),
+        };
         eprintln!(
-            "vault-session: waiting for consent: {} wants to {}. Answer with `vaultctl consent \
-             allow {id}` or `vaultctl consent deny {id}`.",
-            info.subject.exe,
+            "vault-session: {who}: {} waits for consent, request {} (vaultctl consent)",
             wanted(&asking.what, &self.names(asking)),
+            short(&info.id),
         );
     }
 
@@ -1373,10 +1401,10 @@ impl Service {
                 _ => None,
             },
         };
-        let short: String = id.to_string().chars().take(12).collect();
+        let short = short(id);
         vec![match given.filter(|label| !label.is_empty()) {
-            Some(label) => format!("{label:?}"),
-            None => format!("item {short}"),
+            Some(label) => format!("{label} ({short})"),
+            None => short,
         }]
     }
 
@@ -1419,7 +1447,8 @@ impl Service {
                         Ok(_) => true,
                         Err(err) => {
                             eprintln!(
-                                "vault-session: cannot delete item {id} after it was allowed: {}",
+                                "vault-session: cannot delete {} after it was allowed: {}",
+                                short(&id),
                                 Fault::from(err).message()
                             );
                             false
@@ -1516,7 +1545,8 @@ impl Service {
         if !named {
             // A program outside a sandbox has the Secret Service itself.
             return Err(Fault::InvalidArgs(
-                "the portal only provides keys to sandboxed programs with an app ID".into(),
+                "the portal only provides keys to Flatpak and snap apps, which have an app id"
+                    .into(),
             ));
         }
         let retrieval = Retrieval {
@@ -1561,11 +1591,13 @@ impl Service {
         let key = match self.app_key(sender, &retrieval.app) {
             Ok(key) => key,
             Err(err) => {
-                let fault = Fault::from(err);
+                let why = match Fault::from(err) {
+                    Fault::IsLocked => "the store is locked".to_owned(),
+                    fault => fault.message(),
+                };
                 eprintln!(
-                    "vault-session: cannot get a key for the sandboxed program {}: {}",
-                    retrieval.app,
-                    fault.message()
+                    "vault-session: cannot get the key of {}: {why}",
+                    retrieval.app
                 );
                 return PORTAL_FAILED;
             }
@@ -1574,8 +1606,9 @@ impl Service {
             Ok(()) => PORTAL_DONE,
             Err(err) => {
                 eprintln!(
-                    "vault-session: cannot pass the key to {}: {err}",
-                    retrieval.app
+                    "vault-session: cannot pass the key to {}: {}",
+                    retrieval.app,
+                    io_text(&err)
                 );
                 PORTAL_FAILED
             }
@@ -1592,7 +1625,7 @@ impl Service {
             attrs: attrs.clone(),
             collection: None,
         };
-        let found = match self.ask(sender, Call::Search(search))? {
+        let found = match self.ask_for_portal_app(sender, app, Call::Search(search))? {
             Reply::Items(items) => items,
             other => return Err(odd(other)),
         };
@@ -1605,7 +1638,11 @@ impl Service {
             .filter(|item| item.access == Access::Granted)
             .min_by_key(|item| item.meta.as_ref().map_or(i64::MAX, |meta| meta.created));
         if let Some(item) = own {
-            return match self.ask(sender, Call::GetSecret(ById { id: item.id }))? {
+            return match self.ask_for_portal_app(
+                sender,
+                app,
+                Call::GetSecret(ById { id: item.id }),
+            )? {
                 Reply::Secret(reply) => Ok(reply.secret),
                 other => Err(odd(other)),
             };
@@ -1621,7 +1658,7 @@ impl Service {
             content_type: "application/octet-stream".into(),
             replace: false,
         };
-        self.ask(sender, Call::CreateItem(new))?;
+        self.ask_for_portal_app(sender, app, Call::CreateItem(new))?;
         Ok(key)
     }
 
@@ -1971,6 +2008,21 @@ fn clone_collection(new: &CreateCollection) -> CreateCollection {
 /// it: a pipe nobody reads must not hold up every other client. Not
 /// waiting is a property of the open file, which the caller shares; it
 /// asked for the key to be written there and gets it written this way.
+/// An I/O error as the log says it: the system's words in lower case,
+/// without the error number.
+fn io_text(err: &std::io::Error) -> String {
+    let text = err.to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) if text.ends_with(')') => &text[..at],
+        _ => text.as_str(),
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn write_out(out: &OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
     // SAFETY: fcntl on a descriptor this process owns.
     let flags = unsafe { libc::fcntl(out.as_raw_fd(), libc::F_GETFL) };
@@ -1982,4 +2034,23 @@ fn write_out(out: &OwnedFd, bytes: &[u8]) -> std::io::Result<()> {
     }
     let mut file = std::fs::File::from(out.try_clone()?);
     file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{file_name, io_text};
+
+    #[test]
+    fn io_errors_are_said_without_the_number() {
+        let err = std::io::Error::from_raw_os_error(libc::EPIPE);
+        assert_eq!(io_text(&err), "broken pipe");
+        let err = std::io::Error::other("Something else");
+        assert_eq!(io_text(&err), "something else");
+    }
+
+    #[test]
+    fn programs_go_by_file_name() {
+        assert_eq!(file_name("/usr/bin/secret-tool"), "secret-tool");
+        assert_eq!(file_name("helium"), "helium");
+    }
 }

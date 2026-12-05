@@ -45,8 +45,8 @@ pub fn own_name(bus: &Connection, replace: bool) -> Result<(), String> {
     match bus.request_name_with_flags(NAME, flags) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(()),
         Ok(_) | Err(zbus::Error::NameTaken) => Err(format!(
-            "another program provides {NAME}{}. Stop it and run this again.",
-            owner(bus, NAME).map_or(String::new(), |who| format!(" ({who})")),
+            "{}. Stop it and run this again.",
+            provided(bus, NAME)
         )),
         Err(err) => Err(format!("cannot acquire the D-Bus name {NAME}: {err}")),
     }
@@ -80,9 +80,8 @@ pub fn own_kwallet_names(bus: &Connection) -> Vec<&'static str> {
         match bus.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
             Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => owned.push(name),
             Ok(_) | Err(zbus::Error::NameTaken) => eprintln!(
-                "vault-session: another program provides {name}{}. Programs that use \
-                 KWallet under that name will not be served by vaultd.",
-                owner(bus, name).map_or(String::new(), |who| format!(" ({who})")),
+                "vault-session: {}, KWallet clients of that name stay with it",
+                provided(bus, name)
             ),
             Err(err) => eprintln!("vault-session: cannot acquire the D-Bus name {name}: {err}"),
         }
@@ -90,7 +89,16 @@ pub fn own_kwallet_names(bus: &Connection) -> Vec<&'static str> {
     owned
 }
 
-/// Describes the current owner of a name, for an error message.
+/// Says who has a name: "X is provided by kwalletd6 (pid 1402)".
+fn provided(bus: &Connection, name: &str) -> String {
+    match owner(bus, name) {
+        Some(who) => format!("{name} is provided by {who}"),
+        None => format!("another program provides {name}"),
+    }
+}
+
+/// Describes the current owner of a name by the file name of its
+/// executable, for an error message.
 fn owner(bus: &Connection, name: &str) -> Option<String> {
     let reply = bus
         .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
@@ -106,10 +114,13 @@ fn owner(bus: &Connection, name: &str) -> Option<String> {
         )
         .ok()?;
     let pid: u32 = reply.body().deserialize().ok()?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "an unknown program".into());
-    Some(format!("{exe}, pid {pid}"))
+    Some(match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(exe) => match exe.file_name() {
+            Some(file) => format!("{} (pid {pid})", file.to_string_lossy()),
+            None => format!("pid {pid}"),
+        },
+        Err(_) => format!("pid {pid}"),
+    })
 }
 
 /// Asks to hear when clients leave the bus.

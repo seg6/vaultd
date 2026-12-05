@@ -109,7 +109,7 @@ fn lock_when_told_to_stop(socket: PathBuf) {
             let mut signal = 0;
             // SAFETY: waits for one of the signals blocked above.
             unsafe { libc::sigwait(&stop, &mut signal) };
-            logind::lock_and_say(&socket, "on exit");
+            logind::lock_and_say(&socket, vaultd_proto::LockReason::Exit);
             std::process::exit(0);
         });
     if let Err(err) = waiter {
@@ -143,7 +143,7 @@ fn main() -> ExitCode {
             // The session is over. Lock before saying so: there may be
             // nobody left to say it to.
             if lock_on_exit {
-                logind::lock_and_say(&options.socket, "on exit");
+                logind::lock_and_say(&options.socket, vaultd_proto::LockReason::Exit);
             }
             eprintln!("vault-session: the message bus connection closed, exiting");
             ExitCode::SUCCESS

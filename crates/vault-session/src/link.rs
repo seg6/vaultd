@@ -113,7 +113,9 @@ impl Link {
             REACHED if before != UNKNOWN => {
                 eprintln!("vault-session: connected to vaultd at {path} again");
             }
-            LOST => eprintln!("vault-session: vaultd went away. The next request connects again."),
+            LOST => eprintln!(
+                "vault-session: lost the connection to vaultd, the next request connects again"
+            ),
             UNREACHABLE => {
                 let why = match err {
                     Some(LinkError::Down(Some(why))) => format!(" ({why})"),
@@ -151,12 +153,35 @@ impl Link {
     /// Sends one request, for the process behind `pidfd` or, without one,
     /// for this service itself.
     pub fn call(&self, call: Call, pidfd: Option<BorrowedFd<'_>>) -> Result<Reply, LinkError> {
+        self.send(call, pidfd, None)
+    }
+
+    /// Sends one request that xdg-desktop-portal, the process behind
+    /// `pidfd`, makes for the Flatpak or snap app `app`.
+    pub fn call_for_portal_app(
+        &self,
+        call: Call,
+        pidfd: BorrowedFd<'_>,
+        app: &str,
+    ) -> Result<Reply, LinkError> {
+        self.send(call, Some(pidfd), Some(app))
+    }
+
+    fn send(
+        &self,
+        call: Call,
+        pidfd: Option<BorrowedFd<'_>>,
+        app: Option<&str>,
+    ) -> Result<Reply, LinkError> {
         let mut live = self.live();
         if live.is_none() {
             *live = Some(self.connect()?);
         }
         let current = live.as_mut().expect("connected above");
-        let result = current.client.call_with_fd(call, pidfd);
+        let result = match app {
+            Some(app) => current.client.call_for_portal_app(call, pidfd, app),
+            None => current.client.call_with_fd(call, pidfd),
+        };
         // Events that arrived ahead of the response sit in the client now,
         // where the watcher cannot see them.
         let drained = match &result {

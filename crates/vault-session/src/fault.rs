@@ -9,10 +9,10 @@ const UNAVAILABLE: &str = "vaultd is not running. Run `vaultctl doctor` for deta
 
 /// What a client is told when it needs the user's leave to read an item.
 pub const NOT_ALLOWED_TO_READ: &str =
-    "this program needs your approval to read this item. Call Unlock to ask for it.";
+    "consent required to read this item. Call Unlock to ask for it.";
 
 /// What a client is told when the user did not agree to a change.
-pub const NOT_ALLOWED_TO_CHANGE: &str = "the change to this item was not allowed";
+pub const NOT_ALLOWED_TO_CHANGE: &str = "the change to this item was denied";
 
 #[derive(Debug)]
 pub enum Fault {
@@ -59,7 +59,7 @@ impl Fault {
 
     pub fn message(&self) -> String {
         match self {
-            Fault::IsLocked => "the store is locked and must be unlocked first".into(),
+            Fault::IsLocked => "the store is locked. Call Unlock to unlock it.".into(),
             Fault::NotAllowed(msg) => (*msg).into(),
             Fault::NoSession => "the session does not exist".into(),
             Fault::NoSuchObject => "no such object".into(),

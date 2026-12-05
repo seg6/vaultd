@@ -3,7 +3,7 @@
 //! service on a thread. The test binary is one client; a second program is
 //! the `secret` example copied under other names.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -321,6 +321,29 @@ impl Rig {
 
     /// Waits for the store to be locked, which happens a moment after
     /// whatever caused it.
+    /// The audit log, oldest first.
+    fn audit(&mut self) -> Vec<vaultd_proto::AuditRecord> {
+        let Reply::Audit(entries) = self
+            .admin
+            .call(Call::AuditTail(AuditTail { count: 1000 }))
+            .unwrap()
+        else {
+            panic!("not an audit log");
+        };
+        entries.into_iter().map(|entry| entry.record).collect()
+    }
+
+    /// The detail of the last time the store was locked.
+    fn last_lock(&mut self) -> String {
+        self.audit()
+            .into_iter()
+            .rev()
+            .find(|record| record.event == "Lock")
+            .expect("no lock in the audit log")
+            .detail
+            .unwrap_or_default()
+    }
+
     fn await_locked(&mut self) {
         let deadline = Instant::now() + SOON;
         while self.state() != StoreState::Locked {
@@ -922,8 +945,7 @@ fn a_refused_request_fails_with_the_reason() {
         read(&app),
         Err((
             IS_LOCKED.to_owned(),
-            "this program needs your approval to read this item. Call Unlock to ask for it."
-                .to_owned()
+            "consent required to read this item. Call Unlock to ask for it.".to_owned()
         ))
     );
 
@@ -956,7 +978,7 @@ fn a_refused_request_fails_with_the_reason() {
         read(&app),
         Err((
             IS_LOCKED.to_owned(),
-            "the store is locked and must be unlocked first".to_owned()
+            "the store is locked. Call Unlock to unlock it.".to_owned()
         ))
     );
 }
@@ -1665,7 +1687,7 @@ fn one_program_is_told_apart_from_another() {
 
 #[test]
 fn a_sandboxed_programs_key_is_kept_for_the_portal() {
-    let rig = Rig::start("portal");
+    let mut rig = Rig::start("portal");
     // This client stands in for the desktop portal.
     let app = rig.app();
 
@@ -1735,6 +1757,27 @@ fn a_sandboxed_programs_key_is_kept_for_the_portal() {
         .unwrap();
     let version: OwnedValue = version.body().deserialize().unwrap();
     assert_eq!(u32::try_from(version).unwrap(), 1);
+
+    // The log names the app each key was asked for, and that it is the
+    // word of whoever called the portal backend.
+    let records = rig.audit();
+    let keys: Vec<_> = records
+        .iter()
+        .filter(|record| matches!(record.event.as_str(), "CreateItem" | "GetSecret"))
+        .collect();
+    assert!(!keys.is_empty());
+    let apps: HashSet<Option<&str>> = keys
+        .iter()
+        .map(|record| record.subject.as_ref().unwrap().app_id.as_deref())
+        .collect();
+    assert_eq!(
+        apps,
+        HashSet::from([Some("org.example.Mail"), Some("org.example.Chat")])
+    );
+    for record in keys {
+        let detail = record.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("via portal"), "{record:?}");
+    }
 }
 
 #[test]
@@ -1942,6 +1985,12 @@ fn the_store_locks_before_the_machine_sleeps() {
         .expect("the delay lock was never released")
         .unwrap();
     assert_eq!(rig.state(), StoreState::Locked);
+    // The log says why.
+    assert!(
+        rig.last_lock().contains("system sleep"),
+        "{}",
+        rig.last_lock()
+    );
 
     // Awake again, it asks to be waited for the next time.
     logind.announce(false);
@@ -1970,6 +2019,7 @@ fn the_store_locks_when_the_last_session_is_gone() {
     // The last one ended and the user's services are kept running.
     logind.session_removed("lingering");
     rig.await_locked();
+    assert!(rig.last_lock().contains("logout"), "{}", rig.last_lock());
 
     // Or they are being stopped, and this service has not been yet.
     rig.open();
@@ -2056,6 +2106,7 @@ fn the_store_locks_when_the_session_ends() {
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     assert!(child.wait().unwrap().success());
     assert_eq!(rig.state(), StoreState::Locked);
+    assert!(rig.last_lock().contains("exit"), "{}", rig.last_lock());
 
     // Or the session's bus goes away under it.
     rig.open();
@@ -2065,6 +2116,7 @@ fn the_store_locks_when_the_session_ends() {
     said.read_to_string(&mut rest).unwrap();
     assert!(child.wait().unwrap().success(), "{rest}");
     assert_eq!(rig.state(), StoreState::Locked);
+    assert!(rig.last_lock().contains("exit"), "{}", rig.last_lock());
 }
 
 #[test]
@@ -2074,8 +2126,8 @@ fn the_log_says_what_happens() {
     let (mut child, mut said) = front_end(&rig);
     let mut line = String::new();
 
-    // A request that waits for an answer says so once, with the words to
-    // answer it from a terminal: the core may have no prompt to show.
+    // A request that waits for an answer says so once, with the request
+    // to answer from a terminal: the core may have no prompt to show.
     let app = rig.app();
     let (_, prompt) = app.unlock(&[&item]);
     app.call(&prompt, PROMPT, "Prompt", &("",)).unwrap();
@@ -2083,13 +2135,14 @@ fn the_log_says_what_happens() {
     let id = item.rsplit('/').next().unwrap();
     let me = std::env::current_exe().unwrap();
     let expected = format!(
-        "vault-session: waiting for consent: {} wants to read item {}. Answer with `vaultctl \
-         consent allow ",
-        me.display(),
+        "vault-session: {}: read {} waits for consent, request ",
+        me.file_name().unwrap().to_string_lossy(),
         &id[..12]
     );
     assert!(line.starts_with(&expected), "{line}");
-    assert!(line.contains("` or `vaultctl consent deny "), "{line}");
+    assert!(line.ends_with(" (vaultctl consent)\n"), "{line}");
+    let request = &line[expected.len()..line.len() - " (vaultctl consent)\n".len()];
+    assert_eq!(request.len(), 12, "{line}");
     app.call(&prompt, PROMPT, "Dismiss", &()).unwrap();
 
     // Stopped, it says what became of the store.
@@ -2098,7 +2151,7 @@ fn the_log_says_what_happens() {
     let mut rest = String::new();
     said.read_to_string(&mut rest).unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(rest, "vault-session: locked the store on exit\n");
+    assert_eq!(rest, "vault-session: store locked (exit)\n");
 }
 
 #[test]

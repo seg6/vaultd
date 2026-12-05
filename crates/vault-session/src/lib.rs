@@ -125,9 +125,7 @@ pub fn run(options: &Options, ready: impl FnOnce()) -> Result<Ended, String> {
     bus::names_processes(&bus)?;
     bus::own_name(&bus, options.replace)?;
     if let Err(err) = bus::own_portal_name(&bus, options.replace) {
-        eprintln!(
-            "vault-session: {err}. Sandboxed programs will not get their keyring keys from vaultd."
-        );
+        eprintln!("vault-session: {err}, Flatpak apps get no keys from vaultd");
     }
     // The objects answer whether or not a name was to be had: a program
     // that finds this service by a name it does have may still ask them.
