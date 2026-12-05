@@ -141,7 +141,7 @@ on() {
 
     if [ -d "$kept" ]; then
         if holds_store as_owner "$own"; then
-            die "there is a store in both $kept and $own. Remove the one you do not want and run this again."
+            die "$user has a store in both $kept and $own. Remove one and run this again."
         fi
         echo "$me: $user's store is already in $kept"
     else
@@ -162,17 +162,14 @@ on() {
             echo "$me: moved $user's store from $own to $kept"
         else
             mv -T -- "$kept.new" "$kept"
-            echo "$me: $user has no store yet. \`vaultctl init\` will create it in $kept."
+            echo "$me: $user has no store yet, \`vaultctl init\` creates it in $kept"
         fi
     fi
 
     systemctl enable --now "$unit.socket"
     restart_front_end
-    if as_owner "$bindir/vaultctl" --socket "$run/$uid.sock" status > /dev/null; then
-        echo "$me: system mode is on for $user. Run \`vaultctl doctor\` as $user to check the setup."
-    else
+    as_owner "$bindir/vaultctl" --socket "$run/$uid.sock" status > /dev/null ||
         die "vaultd does not answer $user. Check: journalctl -u $unit.service"
-    fi
 }
 
 off() {
@@ -181,7 +178,7 @@ off() {
     [ -d "$kept" ] || die "system mode is not on for $user"
     note_front_end
     if holds_store as_core "$kept" && holds_store as_owner "$own"; then
-        die "there is a store in both $kept and $own. Remove the one you do not want and run this again."
+        die "$user has a store in both $kept and $own. Remove one and run this again."
     fi
 
     systemctl disable --now "$unit.socket"
@@ -203,7 +200,6 @@ off() {
 
     owner_manager start vaultd.socket
     restart_front_end
-    echo "$me: system mode is off for $user. Run \`vaultctl doctor\` as $user to check the setup."
 }
 
 status_of() {
@@ -231,7 +227,7 @@ status() {
         found=yes
         status_of "$(id -nu -- "${dir##*/}" 2> /dev/null || echo "${dir##*/}")"
     done
-    [ -n "$found" ] || echo "system mode is not on for any user"
+    [ -n "$found" ] || echo "no user in system mode"
 }
 
 case ${1:-} in

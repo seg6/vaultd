@@ -9,11 +9,11 @@ _capability() {
 post_install() {
     _capability
     cat <<'MSG'
-==> vaultd is installed but not set up yet. Run these as your own user:
+==> vaultd: not set up yet. As the user who keeps the store:
         systemctl --user enable --now vaultd.socket vault-session.service
         vaultctl init
         vaultctl doctor
-    To move from another keyring, read /usr/share/doc/vaultd/switching.md.
+    From another keyring: /usr/share/doc/vaultd/switching.md
 MSG
 }
 

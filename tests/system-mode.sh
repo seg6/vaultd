@@ -82,6 +82,20 @@ has() {
     fi
 }
 
+# quiet WHAT COMMAND...: the command has to succeed and say nothing but
+# where a store went.
+quiet() {
+    local what=$1 out
+    shift
+    if out=$("$@" 2>&1) && ! printf '%s\n' "$out" | grep -v -e '^$' -e '^vaultd-system: moved ' > /dev/null; then
+        echo "ok    $what"
+    else
+        echo "FAIL  $what:"
+        printf '%s\n' "$out" | sed 's/^/        /'
+        failed=$((failed + 1))
+    fi
+}
+
 # The owner's own core, started by hand: user mode without a session.
 own_core() {
     as "$owner" vaultd --socket "$by_hand" --no-prompter 2> /dev/null &
@@ -115,7 +129,7 @@ has "an item is in it" "items:       1" as "$owner" vaultctl --socket "$by_hand"
 stop_own_core
 
 say "vaultd-system on $owner"
-check "it is turned on" vaultd-system on "$owner"
+quiet "it is turned on, and says where the store went" vaultd-system on "$owner"
 has "the store is the core's user's alone" "700 $core_user $core_user" stat -c '%a %U %G' "$kept"
 check "it holds the store" test -f "$kept/store.db"
 refused "nothing is left in the owner's home" test -e "$own"
@@ -228,12 +242,13 @@ core_faults() {
 refused "doctor finds no fault with the core" core_faults
 
 say "vaultd-system off $owner"
-check "it is turned off" vaultd-system off "$owner"
+quiet "it is turned off, and says where the store went" vaultd-system off "$owner"
 refused "the system keeps nothing of theirs" test -e "$kept"
 refused "and listens for nobody" test -e "$socket"
 refused "on either socket" test -e "/run/vaultd/$uid.ssh-agent.sock"
 has "the store is the owner's again" "700 $owner" stat -c '%a %U' "$own"
 has "root is told so" "user mode" vaultd-system status "$owner"
+has "and nobody is left in system mode" "no user in system mode" vaultd-system status
 refused "the core's user is gone" getent passwd "$core_user"
 own_core
 has "what was in it is still there" "s3cret" \
