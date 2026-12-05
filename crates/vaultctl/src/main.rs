@@ -6,6 +6,7 @@ mod keyring;
 mod output;
 mod session;
 
+use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,10 +60,8 @@ struct Cli {
     #[arg(long, global = true, value_name = "USER", help_heading = GLOBAL)]
     owner: Option<String>,
 
-    /// Read the store password from this file descriptor instead of the
-    /// terminal. Each prompt reads the next line: the password first, then
-    /// a new password, recovery code or backup passphrase if the command
-    /// asks for one
+    /// Read passwords from this file descriptor, one per line, instead of
+    /// the terminal
     #[arg(long, global = true, value_name = "FD", help_heading = GLOBAL)]
     password_fd: Option<i32>,
 
@@ -196,8 +195,8 @@ enum CollectionCommand {
     Create {
         /// Display name of the collection
         label: String,
-        /// Let all your programs read item labels and attributes (never
-        /// secrets) without asking
+        /// Let every program of this user read item labels and attributes
+        /// (never secrets) without asking
         #[arg(long)]
         open: bool,
         /// Short name to refer to the collection by
@@ -362,7 +361,12 @@ impl From<LifetimeArg> for Lifetime {
 #[derive(Subcommand)]
 enum GrantCommand {
     /// List grants
-    List,
+    List {
+        /// Also show what each grant matches the program on: its path, and
+        /// its digest for one exact build
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Revoke a grant
     Revoke {
         /// Grant id
@@ -420,6 +424,9 @@ enum AuditCommand {
         /// Number of records to show
         #[arg(short = 'n', long, default_value_t = 20)]
         count: u32,
+        /// Show each program's full path and pid, and the full date
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Verify that no record was changed or removed
     Verify,
@@ -516,7 +523,10 @@ fn run_with(
         );
     }
     let err = child.exec();
-    Err(Failure(format!("cannot run {named}: {err}")))
+    Err(Failure(format!(
+        "cannot run {named}: {}",
+        output::os_error(&err)
+    )))
 }
 
 fn attr_map(pairs: Vec<(String, String)>) -> Attrs {
@@ -557,6 +567,30 @@ fn collection_id(session: &mut Session, text: &str) -> Result<Id> {
         return Ok(found.id);
     }
     pick(text, known.iter().map(|c| c.id), "collection")
+}
+
+/// The labels of the collections whose labels can be seen, by id. Only
+/// for naming them: a collection that cannot be listed goes by its id.
+fn collection_labels(session: &mut Session) -> BTreeMap<Id, String> {
+    match session.call(Call::ListCollections) {
+        Ok(Reply::Collections(list)) => list
+            .into_iter()
+            .filter_map(|c| Some((c.id, c.label?)))
+            .collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The core cannot say which item it did not find. A call about one item
+/// can.
+fn no_item(id: Id) -> impl FnOnce(Failure) -> Failure {
+    move |failure| {
+        if failure.0 == "item not found" {
+            Failure(format!("no item {}", short(id)))
+        } else {
+            failure
+        }
+    }
 }
 
 fn items(reply: Reply) -> Result<Vec<ItemRef>> {
@@ -606,13 +640,13 @@ fn print_items(found: &[ItemRef]) {
                 ),
                 None => ("-".into(), String::new()),
             };
-            vec![short(item.id), word(item.access), label, attrs]
+            vec![label, short(item.id), word(item.access), attrs]
         })
         .collect();
     table(
-        &["ITEM", "ACCESS", "LABEL", "ATTRIBUTES"],
+        &["LABEL", "ITEM", "ACCESS", "ATTRIBUTES"],
         &rows,
-        "No items.",
+        "no items",
     );
 }
 
@@ -667,12 +701,13 @@ fn run(cli: Cli) -> Result<()> {
             match session.call(Call::Init(Init { password }))? {
                 Reply::Init(init) => {
                     println!(
-                        "Recovery code: {}",
+                        "recovery code: {}",
                         output::paint(Paint::Bold, &init.recovery_code)
                     );
-                    println!();
-                    println!("Write it down and keep it somewhere safe. It unlocks the store");
-                    println!("if you forget the password, and it is not shown again.");
+                    println!(
+                        "Shown once. It unlocks the store without the password: \
+                         vaultctl unlock --recovery"
+                    );
                 }
                 other => return Err(unexpected(&other).into()),
             }
@@ -704,7 +739,7 @@ fn run(cli: Cli) -> Result<()> {
             };
             session.unlock(credential)?;
             if recovery {
-                println!("Store unlocked. Set a new password with `vaultctl passwd --recovery`.");
+                output::note("set a new password with `vaultctl passwd --recovery`");
             }
         }
         Command::Lock => {
@@ -726,28 +761,29 @@ fn run(cli: Cli) -> Result<()> {
         Command::Consent(command) => consent(&mut session, command)?,
         Command::Grant(command) => grant(&mut session, command)?,
         Command::Policy(command) => policy(&mut session, command)?,
-        Command::Audit(AuditCommand::Tail { count }) => {
+        Command::Audit(AuditCommand::Tail { count, verbose }) => {
             match session.call(Call::AuditTail(AuditTail { count }))? {
-                Reply::Audit(entries) => output::audit(&entries),
+                Reply::Audit(entries) => {
+                    // Collections are named where their labels can be
+                    // seen; the core names the items.
+                    let labels = collection_labels(&mut session);
+                    output::audit(&entries, &labels, verbose);
+                }
                 other => return Err(unexpected(&other).into()),
             }
         }
         Command::Audit(AuditCommand::Verify) => match session.call(Call::AuditVerify)? {
             Reply::AuditVerify(verdict) if verdict.ok => {
-                output::done(&format!(
-                    "Audit log verified: {}, chain intact.",
+                println!(
+                    "{}, chain intact",
                     output::count(verdict.records as usize, "record")
-                ));
-                println!();
-                println!("No record was changed, and none was removed from the middle of the");
-                println!("log. Records removed from the end cannot be detected here. The");
-                println!("journal keeps a copy of every record (`journalctl -t vaultd`).");
+                );
             }
             Reply::AuditVerify(verdict) => {
                 return Err(Failure(format!(
-                    "the audit log is broken at record {} (the {} records before it are intact)",
+                    "audit log broken at record {}, the {} before it are intact",
                     verdict.first_bad.unwrap_or(0),
-                    verdict.records
+                    output::count(verdict.records as usize, "record")
                 )));
             }
             other => return Err(unexpected(&other).into()),
@@ -785,8 +821,8 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
                 .into_iter()
                 .map(|c| {
                     vec![
-                        short(c.id),
                         c.label.unwrap_or_else(|| "-".into()),
+                        short(c.id),
                         c.items.to_string(),
                         word(c.metadata),
                         c.aliases.join(","),
@@ -794,9 +830,9 @@ fn collection(session: &mut Session, command: CollectionCommand) -> Result<()> {
                 })
                 .collect();
             table(
-                &["COLLECTION", "LABEL", "ITEMS", "METADATA", "ALIASES"],
+                &["LABEL", "COLLECTION", "ITEMS", "METADATA", "ALIASES"],
                 &rows,
-                "No collections.",
+                "no collections",
             );
         }
         CollectionCommand::Create { label, open, alias } => {
@@ -890,24 +926,32 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
         }
         ItemCommand::Show { item } => {
             let id = item_id(session, &item)?;
-            let mut shown = match session.request(|| Call::GetItem(ById { id }))? {
+            let mut shown = match session
+                .request(|| Call::GetItem(ById { id }))
+                .map_err(no_item(id))?
+            {
                 Reply::Item(item) => item,
                 other => return Err(unexpected(&other).into()),
             };
             if shown.meta.is_none() && matches!(shown.access, Access::Ask | Access::Locked) {
                 session.elevate()?;
-                shown = match session.call(Call::GetItem(ById { id }))? {
+                shown = match session
+                    .call(Call::GetItem(ById { id }))
+                    .map_err(no_item(id))?
+                {
                     Reply::Item(item) => item,
                     other => return Err(unexpected(&other).into()),
                 };
             }
-            let mut pairs = vec![
-                ("item", shown.id.to_string()),
-                ("collection", shown.collection.to_string()),
-                ("access", word(shown.access)),
-            ];
+            let labels = collection_labels(session);
+            let mut pairs = Vec::new();
             if let Some(meta) = &shown.meta {
                 pairs.push(("label", meta.label.clone()));
+            }
+            pairs.push(("item", shown.id.to_string()));
+            pairs.push(("collection", output::labelled(&shown.collection, &labels)));
+            pairs.push(("access", word(shown.access)));
+            if let Some(meta) = &shown.meta {
                 pairs.push(("type", meta.content_type.clone()));
                 pairs.push(("created", time(meta.created)));
                 pairs.push(("modified", time(meta.modified)));
@@ -940,7 +984,10 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
                 }
                 _ => return Err(Failure::new("give either an item id or --attr")),
             };
-            match session.request(|| Call::GetSecret(ById { id }))? {
+            match session
+                .request(|| Call::GetSecret(ById { id }))
+                .map_err(no_item(id))?
+            {
                 Reply::Secret(reply) => {
                     let mut out = io::stdout().lock();
                     out.write_all(reply.secret.expose())?;
@@ -954,19 +1001,23 @@ fn item(session: &mut Session, command: ItemCommand) -> Result<()> {
         }
         ItemCommand::Rename { item, label } => {
             let id = item_id(session, &item)?;
-            session.request(|| {
-                Call::UpdateItem(UpdateItem {
-                    id,
-                    label: Some(label.clone()),
-                    attrs: None,
-                    secret: None,
-                    content_type: None,
+            session
+                .request(|| {
+                    Call::UpdateItem(UpdateItem {
+                        id,
+                        label: Some(label.clone()),
+                        attrs: None,
+                        secret: None,
+                        content_type: None,
+                    })
                 })
-            })?;
+                .map_err(no_item(id))?;
         }
         ItemCommand::Rm { item } => {
             let id = item_id(session, &item)?;
-            session.request(|| Call::DeleteItem(ById { id }))?;
+            session
+                .request(|| Call::DeleteItem(ById { id }))
+                .map_err(no_item(id))?;
         }
     }
     Ok(())
@@ -989,12 +1040,12 @@ fn ssh(session: &mut Session, command: SshCommand) -> Result<()> {
         SshCommand::List { public: false } => {
             let rows: Vec<Vec<String>> = ssh_keys(session)?
                 .into_iter()
-                .map(|key| vec![short(key.id), word(key.access), key.label, key.fingerprint])
+                .map(|key| vec![key.label, short(key.id), word(key.access), key.fingerprint])
                 .collect();
             table(
-                &["KEY", "ACCESS", "LABEL", "FINGERPRINT"],
+                &["LABEL", "KEY", "ACCESS", "FINGERPRINT"],
                 &rows,
-                "No SSH keys.",
+                "no SSH keys",
             );
         }
         SshCommand::Generate { label } => {
@@ -1114,7 +1165,20 @@ fn grant(session: &mut Session, command: GrantCommand) -> Result<()> {
         other => Err(Failure::from(unexpected(&other))),
     };
     match command {
-        GrantCommand::List => output::grants(&list(session)?),
+        GrantCommand::List { verbose } => {
+            let grants = list(session)?;
+            let mut labels = collection_labels(session);
+            for grant in &grants {
+                if let ObjectMatch::Item(id) = grant.object
+                    && !labels.contains_key(&id)
+                    && let Ok(Reply::Item(item)) = session.call(Call::GetItem(ById { id }))
+                    && let Some(meta) = item.meta
+                {
+                    labels.insert(id, meta.label);
+                }
+            }
+            output::grants(&grants, &labels, verbose);
+        }
         GrantCommand::Revoke { grant } => {
             let known = list(session)?;
             let id = pick(&grant, known.iter().map(|g| g.id), "grant")?;
@@ -1156,8 +1220,13 @@ fn policy(session: &mut Session, command: PolicyCommand) -> Result<()> {
             other => return Err(unexpected(&other).into()),
         },
         PolicyCommand::Set { file, allow_empty } => {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|err| Failure(format!("cannot read {}: {err}", file.display())))?;
+            let text = std::fs::read_to_string(&file).map_err(|err| {
+                Failure(format!(
+                    "cannot read {}: {}",
+                    file.display(),
+                    output::os_error(&err)
+                ))
+            })?;
             let policy: Policy = match toml::from_str(&text) {
                 Ok(policy) => policy,
                 Err(err) => {

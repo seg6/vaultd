@@ -42,7 +42,7 @@ fn check_open(session: &mut Session) -> Result<()> {
         other => return Err(unexpected(&other).into()),
     };
     println!(
-        "Store format {}: {}, {}, {}, {}",
+        "format {}, {}, {}, {}, {}",
         found.format,
         count(found.collections as usize, "collection"),
         count(found.items as usize, "item"),
@@ -50,20 +50,16 @@ fn check_open(session: &mut Session) -> Result<()> {
         count(found.audit_records as usize, "audit record"),
     );
     if found.ok {
-        output::done("Every item decrypts and the audit log is intact.");
         return Ok(());
     }
     for problem in &found.problems {
         println!(
-            "  {}  {}",
+            "{}  {}",
             output::paint(output::Paint::Red, "problem"),
             output::plain(problem)
         );
     }
-    Err(Failure(format!(
-        "{} found",
-        count(found.problems.len(), "problem")
-    )))
+    Err(Failure(count(found.problems.len(), "problem")))
 }
 
 /// A file that takes the place of `path` once it is complete, so that a
@@ -89,7 +85,13 @@ impl Pending {
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
-            .map_err(|err| Failure(format!("cannot create {}: {err}", temporary.display())))?;
+            .map_err(|err| {
+                Failure(format!(
+                    "cannot create {}: {}",
+                    temporary.display(),
+                    output::os_error(&err)
+                ))
+            })?;
         Ok(Pending {
             file,
             temporary,
@@ -104,7 +106,11 @@ impl Pending {
             .and_then(|()| fs::rename(&self.temporary, &self.path));
         done.map_err(|err| {
             let _ = fs::remove_file(&self.temporary);
-            Failure(format!("cannot write {}: {err}", self.path.display()))
+            Failure(format!(
+                "cannot write {}: {}",
+                self.path.display(),
+                output::os_error(&err)
+            ))
         })
     }
 
@@ -140,15 +146,6 @@ fn exported(reply: Reply) -> Result<Exported> {
     }
 }
 
-fn summary(wrote: &Exported) -> String {
-    format!(
-        "{}, {} and {}",
-        count(wrote.collections as usize, "collection"),
-        count(wrote.items as usize, "item"),
-        count(wrote.grants as usize, "grant"),
-    )
-}
-
 pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool) -> Result<()> {
     let to_stdout = path == Path::new("-");
     if to_stdout && !plain {
@@ -159,7 +156,7 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
     let password = session.store_password()?;
     if plain {
         let memory = memory_file()?;
-        let wrote = exported(
+        exported(
             session.call_with_file(|| Call::Export(Export { passphrase: None }), memory.as_fd())?,
         )?;
         let contents = zeroing(everything(&memory)?);
@@ -172,7 +169,6 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
             let mut out = io::stdout().lock();
             write_plain(&mut out, &backup)?;
             out.flush()?;
-            eprintln!("vaultctl: wrote {}, unencrypted", summary(&wrote));
             return Ok(());
         }
         let pending = Pending::create(path)?;
@@ -184,11 +180,6 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
             return Err(err);
         }
         pending.keep()?;
-        output::done(&format!(
-            "Wrote {} to {}, unencrypted.",
-            summary(&wrote),
-            path.display()
-        ));
         return Ok(());
     }
 
@@ -206,16 +197,11 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
         },
         pending.file.as_fd(),
     );
-    let wrote = match reply.map_err(Failure::from).and_then(exported) {
-        Ok(wrote) => wrote,
-        Err(err) => {
-            pending.discard();
-            return Err(err);
-        }
-    };
-    pending.keep()?;
-    output::done(&format!("Wrote {} to {}.", summary(&wrote), path.display()));
-    Ok(())
+    if let Err(err) = reply.map_err(Failure::from).and_then(exported) {
+        pending.discard();
+        return Err(err);
+    }
+    pending.keep()
 }
 
 pub fn import(
@@ -224,8 +210,13 @@ pub fn import(
     ask_passphrase: bool,
     permissions: bool,
 ) -> Result<()> {
-    let file = File::open(path)
-        .map_err(|err| Failure(format!("cannot read {}: {err}", path.display())))?;
+    let file = File::open(path).map_err(|err| {
+        Failure(format!(
+            "cannot read {}: {}",
+            path.display(),
+            output::os_error(&err)
+        ))
+    })?;
     let password = session.store_password()?;
     let attempt = |session: &mut Session, passphrase: &Secret| {
         session.call_with_file(
@@ -252,7 +243,14 @@ pub fn import(
             other => other,
         }
     };
-    let done = match reply? {
+    let reply = reply.map_err(|err| match err {
+        // Which file it is that is not a backup.
+        ClientError::Server(body) if body.msg.ends_with("not a vaultd backup") => {
+            Failure(format!("{} is not a vaultd backup", path.display()))
+        }
+        other => other.into(),
+    })?;
+    let done = match reply {
         Reply::Imported(done) => done,
         other => return Err(unexpected(&other).into()),
     };
@@ -261,36 +259,47 @@ pub fn import(
 }
 
 fn report(done: &Imported) {
-    let added = done.collections_added + done.items_added + done.grants_added;
-    if added == 0 && !done.policy_restored && done.collections_removed == 0 {
-        println!("Nothing to import: the store already has everything in the backup.");
-        return;
+    let mut added = Vec::new();
+    if done.collections_added > 0 {
+        added.push(count(done.collections_added as usize, "collection"));
     }
-    output::done(&format!(
-        "Imported {}, {} and {}.",
-        count(done.collections_added as usize, "collection"),
-        count(done.items_added as usize, "item"),
-        count(done.grants_added as usize, "grant"),
-    ));
-    if done.collections_kept + done.items_kept > 0 {
-        println!(
-            "Skipped {} and {} that the store already had.",
-            count(done.collections_kept as usize, "collection"),
-            count(done.items_kept as usize, "item"),
-        );
-    }
-    if done.collections_removed > 0 {
-        println!(
-            "Removed {} that the import left empty and without an alias.",
-            count(done.collections_removed as usize, "collection"),
-        );
-    }
-    if done.policy_restored {
-        println!("Restored the policy from the backup.");
+    if done.items_added > 0 {
+        added.push(count(done.items_added as usize, "item"));
     }
     if done.grants_added > 0 {
-        println!("Run `vaultctl grant list` to see which programs have access without asking.");
+        added.push(count(done.grants_added as usize, "grant"));
     }
+    let mut pairs = vec![(
+        "added",
+        if added.is_empty() {
+            "nothing".to_owned()
+        } else {
+            added.join(", ")
+        },
+    )];
+    let mut skipped = Vec::new();
+    if done.collections_kept > 0 {
+        skipped.push(count(done.collections_kept as usize, "collection"));
+    }
+    if done.items_kept > 0 {
+        skipped.push(count(done.items_kept as usize, "item"));
+    }
+    if !skipped.is_empty() {
+        pairs.push((
+            "skipped",
+            format!("{} already in the store", skipped.join(", ")),
+        ));
+    }
+    if done.collections_removed > 0 {
+        pairs.push((
+            "removed",
+            count(done.collections_removed as usize, "empty collection"),
+        ));
+    }
+    if done.policy_restored {
+        pairs.push(("policy", "restored".to_owned()));
+    }
+    output::fields_at(&pairs, output::REPORT_WIDTH);
 }
 
 /// Bytes that are overwritten when they are no longer needed.

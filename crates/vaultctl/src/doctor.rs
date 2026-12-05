@@ -144,18 +144,11 @@ impl Report {
             println!();
         }
         let (problems, notes) = (self.count(Level::Problem), self.count(Level::Note));
-        let mut summary = match problems {
-            0 => "No problems".to_owned(),
-            problems => count(problems, "problem"),
-        };
+        let mut summary = count(problems, "problem");
         if notes > 0 {
             summary.push_str(&format!(", {}", count(notes, "note")));
         }
-        let passed = self.count(Level::Ok);
-        let passed = match (problems, notes) {
-            (0, 0) => format!(". {} passed.", count(passed, "check")),
-            _ => format!(", {} passed.", count(passed, "check")),
-        };
+        let passed = format!(", {} ok.", self.count(Level::Ok));
         let colour = if problems == 0 {
             Paint::Green
         } else {
@@ -165,7 +158,7 @@ impl Report {
         if verbose {
             println!();
         } else {
-            println!(" `vaultctl doctor -v` shows everything.");
+            println!(" All checks: vaultctl doctor -v");
         }
     }
 
@@ -252,7 +245,7 @@ fn kernel(report: &mut Report) {
     if secret >= 0 {
         // SAFETY: the descriptor was just returned to us.
         drop(unsafe { OwnedFd::from_raw_fd(secret as i32) });
-        report.ok("keys are kept in memory hidden from other processes (memfd_secret)");
+        report.ok("keys in memory hidden from other processes (memfd_secret)");
     } else {
         report.note(
             "memfd_secret is not available",
@@ -425,8 +418,11 @@ fn capability(report: &mut Report) {
     } else {
         report.problem_fix(
             format!("{} has no file capabilities", vaultd.display()),
-            "Without them, other programs of your user can attach a debugger to \
-             vaultd for a moment while it starts.",
+            &format!(
+                "Without them, other processes of uid {} can attach a debugger to \
+                 vaultd while it starts.",
+                uid()
+            ),
             Fix::AsRoot(setcap(&vaultd)),
         );
     }
@@ -509,10 +505,10 @@ fn core(report: &mut Report, socket: &Path) -> bool {
         _ => report.ok(format!("running{who}, store unlocked")),
     }
     if system {
-        report.ok("system mode: vaultd runs as a separate system user");
+        report.ok(format!("system mode, vaultd runs as vaultd-{}", uid()));
         files(report);
     } else {
-        report.ok("user mode: vaultd runs as your user");
+        report.ok(format!("user mode, vaultd runs as uid {}", uid()));
     }
     let Some(pid) = pid else {
         report.note(
@@ -523,13 +519,19 @@ fn core(report: &mut Report, socket: &Path) -> bool {
     };
     let ways = reachable(pid);
     if ways.is_empty() {
-        report.ok("your programs cannot read vaultd's memory or attach a debugger to it");
+        report.ok(format!(
+            "memory and debugging closed to other processes of uid {}",
+            uid()
+        ));
         return system;
     }
     let found = format!("Found: {}.", ways.join(", "));
     if system {
         report.problem_fix(
-            "your programs can read or debug the vaultd process",
+            format!(
+                "vaultd memory readable or debuggable by other processes of uid {}",
+                uid()
+            ),
             &format!(
                 "{found} In system mode vaultd runs as the user vaultd-{}, so this \
                  process is not the one the system started.",
@@ -539,7 +541,10 @@ fn core(report: &mut Report, socket: &Path) -> bool {
         );
     } else {
         report.problem(
-            "your programs can read or debug the vaultd process",
+            format!(
+                "vaultd memory readable or debuggable by other processes of uid {}",
+                uid()
+            ),
             &format!(
                 "{found} vaultd protects itself when it starts, so this process is \
                  not the vaultd of this installation."
@@ -555,12 +560,17 @@ fn files(report: &mut Report) {
     let store = vaultd_proto::system_store_path(uid());
     match fs::read_dir(&store) {
         Ok(_) => report.problem(
-            format!("your user can read the store files in {}", store.display()),
+            format!(
+                "store files in {} readable by uid {}",
+                store.display(),
+                uid()
+            ),
             "The directory must belong to the user vaultd runs as, with mode 0700. \
              `vaultd-system on` sets that up.",
         ),
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => report.ok(format!(
-            "your programs cannot read the store files ({})",
+            "store files closed to other processes of uid {} ({})",
+            uid(),
             store.display()
         )),
         // Kept somewhere else, by a vaultd somebody started by hand.
@@ -641,7 +651,7 @@ fn bus(report: &mut Report, address: Option<&str>) {
                 "cannot connect to the session bus",
                 &format!(
                     "{err}. Apps find their keyring on the session bus. Run this \
-                     command inside your desktop session."
+                     command inside the desktop session."
                 ),
             );
             return;
@@ -704,7 +714,7 @@ fn bus(report: &mut Report, address: Option<&str>) {
             ),
             &format!(
                 "Whenever vault-session is not running, the next app that asks for \
-                 {NAME} starts that keyring instead. A service file in your home \
+                 {NAME} starts that keyring instead. A service file in the home \
                  directory takes priority over this one."
             ),
             Fix::Run(
@@ -725,8 +735,8 @@ struct KWalletName {
     started: Option<Activation>,
 }
 
-const KWALLET_HINT: &str = "To have vaultd serve the KWallet API, see \
-                            /usr/share/vaultd/vault-session-kwallet.conf.";
+const KWALLET_HINT: &str = "KWallet API from vaultd: \
+                            /usr/share/vaultd/vault-session-kwallet.conf";
 
 /// Who serves apps that use the KWallet API and not the Secret Service.
 /// Nobody has to: this reports where such an app's secrets go.
@@ -857,7 +867,7 @@ fn units(report: &mut Report, system: bool) {
     match unit_states(Manager::User, &all) {
         Some(states) => judge_units(report, Manager::User, ours, &all, &states),
         None => report.note(
-            "could not ask your systemd user manager about the units",
+            "no answer from the systemd user manager",
             "`systemctl --user is-enabled` gave no answer.",
         ),
     }
@@ -868,7 +878,7 @@ fn units(report: &mut Report, system: bool) {
     match unit_states(Manager::System, &[&unit]) {
         Some(states) => judge_units(report, Manager::System, &[&unit], &[&unit], &states),
         None => report.note(
-            "could not ask systemd about the system units",
+            "no answer from systemd",
             "`systemctl is-enabled` gave no answer.",
         ),
     }
@@ -910,17 +920,17 @@ fn judge_units(
             ),
             (false, "not-found" | "") => {}
             (false, "masked" | "masked-runtime") => {
-                report.ok(format!("{unit} (another keyring) is masked"));
+                report.ok(format!("{unit} is masked (another keyring)"));
             }
             (false, "enabled" | "enabled-runtime") => report.problem(
-                format!("{unit} (another keyring) is enabled"),
+                format!("{unit} is enabled (another keyring)"),
                 &format!(
                     "It starts another keyring, which can claim {NAME} before \
                      vault-session does. {GUIDE}"
                 ),
             ),
             (false, state) => report.note(
-                format!("{unit} (another keyring) is {state}"),
+                format!("{unit} is {state} (another keyring)"),
                 &format!("It is not masked, so the desktop can still start it. {GUIDE}"),
             ),
         }
@@ -966,15 +976,15 @@ fn pam(report: &mut Report) {
     let installed = places.iter().any(|dir| dir.join("pam_vaultd.so").is_file());
     let services = pam_services(&[PathBuf::from("/etc/pam.d"), PathBuf::from("/usr/lib/pam.d")]);
     let hint = "/usr/share/vaultd/vaultd.example has the lines to add to the PAM file of \
-                your login manager. Without them you unlock the store at the first \
+                the login manager. Without them the store is unlocked at the first \
                 prompt or with `vaultctl unlock`.";
     match (installed, services.is_empty()) {
         (true, false) => report.ok(format!(
-            "logging in through {} unlocks the store",
+            "login through {} unlocks the store",
             services.join(", ")
         )),
         (true, true) => report.note(
-            "logging in does not unlock the store",
+            "login does not unlock the store",
             &format!("pam_vaultd.so is installed, but no PAM service uses it. {hint}"),
         ),
         (false, false) => report.problem(
@@ -985,7 +995,7 @@ fn pam(report: &mut Report) {
             "Install it as pam_vaultd.so in the directory of the other PAM modules.",
         ),
         (false, true) => report.note(
-            "logging in does not unlock the store",
+            "login does not unlock the store",
             &format!("pam_vaultd.so is not installed. {hint}"),
         ),
     }
@@ -1008,7 +1018,7 @@ fn prompter(report: &mut Report) {
     }
     if env_path("WAYLAND_DISPLAY").is_none() && env_path("DISPLAY").is_none() {
         report.note(
-            "this shell has no display (WAYLAND_DISPLAY and DISPLAY are not set)",
+            "no display in this shell (WAYLAND_DISPLAY and DISPLAY unset)",
             "Inside a graphical session the prompt gets its display from the \
              systemd user manager, so this only matters outside one.",
         );
@@ -1088,22 +1098,22 @@ fn portal(report: &mut Report) {
     match secret_portal(&dirs, &desktops) {
         Some((file, names)) if names.first().is_some_and(|name| name == "vaultd") => {
             report.ok(format!(
-                "sandboxed apps get their keys from vaultd ({})",
+                "Flatpak apps get their keys from vaultd ({})",
                 file.display()
             ));
         }
         Some((file, names)) => report.note(
             format!(
-                "sandboxed apps get their keys from {}, not vaultd",
+                "Flatpak apps get their keys from {}, not vaultd",
                 match names.first() {
-                    Some(name) => format!("the portal backend `{name}`"),
-                    None => "whichever portal backend the desktop picks".to_owned(),
+                    Some(name) => name.clone(),
+                    None => "the portal backend the desktop picks".to_owned(),
                 }
             ),
             &format!("{} selects it. {hint}", file.display()),
         ),
         None => report.note(
-            "no portals.conf selects where sandboxed apps get their keys from",
+            "no portals.conf selects a secret portal for Flatpak apps",
             hint,
         ),
     }

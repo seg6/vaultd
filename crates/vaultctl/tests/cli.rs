@@ -111,7 +111,7 @@ impl Daemon {
         let out = self.with_password(&["init"], &format!("{password}\n"));
         let code = out
             .lines()
-            .find_map(|line| line.strip_prefix("Recovery code: "))
+            .find_map(|line| line.strip_prefix("recovery code: "))
             .expect("a recovery code");
         code.to_owned()
     }
@@ -175,33 +175,62 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
         shown.contains("service=mail") && shown.contains("text/plain"),
         "{shown}"
     );
+    assert!(shown.starts_with("label:      Mail\nitem:  "), "{shown}");
+    assert!(shown.contains("collection: Default ("), "{shown}");
+    let gone = daemon.run(
+        &[
+            "--password-fd",
+            "0",
+            "item",
+            "show",
+            "00000000000000000000000000000000",
+        ],
+        "pw\n",
+    );
+    assert!(
+        gone.stderr.contains("no item 000000000000"),
+        "{}",
+        gone.stderr
+    );
 
     let me = daemon.run(&["whoami"], "").stdout;
+    assert!(me.starts_with("program:    vaultctl\npath:  "), "{me}");
     assert!(me.contains("interpreter"), "{me}");
 
     let log = daemon.run(&["audit", "tail"], "").stdout;
-    let releases: Vec<&str> = log
+    assert!(log.starts_with("SEQ  TIME "), "{log}");
+    let rows: Vec<Vec<&str>> = log
         .lines()
-        .filter(|line| line.contains("GetSecret") && line.contains("released"))
+        .skip(1)
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    // SEQ, the date and the time, EVENT, OUTCOME, PROGRAM.
+    let releases: Vec<&Vec<&str>> = rows
+        .iter()
+        .filter(|row| row[3] == "read" && row[4] == "ok")
         .collect();
     assert_eq!(releases.len(), 3, "{log}");
-    assert!(
-        releases
-            .iter()
-            .all(|line| line.contains("vaultctl (interpreter, pid "))
-    );
+    assert!(releases.iter().all(|row| row[5] == "vaultctl"), "{log}");
+    assert!(log.contains(&id[..12]), "{log}");
     assert_eq!(
-        log.lines()
-            .filter(|line| line.contains("GetSecret") && line.contains("needs-consent"))
+        rows.iter()
+            .filter(|row| row[3] == "read" && row[4] == "refused")
             .count(),
         5,
         "one refusal before each password, and one for the run without any: {log}"
     );
+    assert!(log.contains("password required"), "{log}");
+    assert!(
+        !log.contains("notify") && !log.contains("interpreter"),
+        "{log}"
+    );
+    let full = daemon.run(&["audit", "tail", "-v"], "").stdout;
+    assert!(full.contains("/vaultctl (pid "), "{full}");
     assert!(
         daemon
             .run(&["audit", "verify"], "")
             .stdout
-            .contains("chain intact")
+            .ends_with("records, chain intact\n")
     );
 
     let renamed = daemon.with_password(&["item", "rename", &id[..12], "Post"], "pw\n");
@@ -334,10 +363,28 @@ fn collections_and_grants_are_administered_with_the_password() {
     // An open collection shows its labels to anyone, but not its secrets.
     let listed = daemon.run(&["item", "list", "-c", "work"], "").stdout;
     assert!(listed.contains("VPN") && listed.contains("ask"), "{listed}");
+    assert!(listed.starts_with("LABEL  ITEM "), "{listed}");
     let listing = daemon.run(&["collection", "list"], "").stdout;
     assert!(
         listing.contains("Work") && listing.contains("open"),
         "{listing}"
+    );
+    assert!(listing.starts_with("LABEL    COLLECTION "), "{listing}");
+    // So does the audit log, and it names the collection too.
+    let log = daemon.run(&["audit", "tail"], "").stdout;
+    let made = log
+        .lines()
+        .find(|line| line.contains(" create ") && line.contains("VPN ("))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        made.contains(" ok ") && made.contains(" vaultctl "),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" create ")
+                && line.contains(&format!("Work ({})", &work[..12]))),
+        "{log}"
     );
 
     assert!(!daemon.run(&["--password-fd", "0", "grant", "list"], "").ok);
@@ -374,7 +421,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
         daemon
             .run(&["consent", "list"], "")
             .stdout
-            .contains("No pending requests")
+            .contains("no pending requests")
     );
     assert!(!daemon.run(&["consent", "deny"], "").ok);
 
@@ -399,8 +446,9 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
     let ticket = ask(&mut program);
     let listed = daemon.run(&["consent", "list"], "").stdout;
     let id = ticket.id.to_string();
+    let asked = format!("read {}", &item.to_string()[..12]);
     assert!(
-        listed.contains(&id[..12]) && listed.contains("read 1 item"),
+        listed.contains(&id[..12]) && (listed.contains(&asked) || listed.contains("read 1 item")),
         "{listed}"
     );
 
@@ -415,7 +463,12 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
 
     let allowed = daemon.with_password(&["consent", "allow", &id[..8], "--for", "session"], "pw\n");
     assert!(
-        allowed.contains("wants to:") && allowed.contains("read 1 item"),
+        allowed.contains("wants to:")
+            && (allowed.contains(&asked) || allowed.contains("read 1 item")),
+        "{allowed}"
+    );
+    assert!(
+        allowed.contains("program:") && allowed.contains("path:"),
         "{allowed}"
     );
     assert!(!allowed.contains("Allowed"), "{allowed}");
@@ -442,10 +495,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
         Err(ClientError::Server(body)) if body.code == ErrorCode::NeedsConsent
     ));
     let log = daemon.with_password(&["audit", "tail"], "pw\n");
-    assert!(
-        log.contains("answered from a terminal by vaultctl"),
-        "{log}"
-    );
+    assert!(log.contains("vaultctl consent"), "{log}");
 }
 
 #[test]
@@ -464,10 +514,10 @@ fn a_store_is_checked_backed_up_and_restored() {
 
     let checked = source.with_password(&["check"], "pw\n");
     assert!(
-        checked.contains("Store format 1: 1 collection, 2 items"),
+        checked.starts_with("format 1, 1 collection, 2 items, 0 grants, "),
         "{checked}"
     );
-    assert!(checked.contains("Every item decrypts"), "{checked}");
+    assert_eq!(checked.lines().count(), 1, "{checked}");
     // A store that was locked for the check is locked after it.
     assert!(source.run(&["lock"], "").ok);
     source.with_password(&["check"], "pw\n");
@@ -487,10 +537,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     let backup = dir.join("backup.vaultd");
     let path = |file: &std::path::Path| file.to_str().unwrap().to_owned();
     let wrote = source.with_password(&["export", &path(&backup)], "pw\n");
-    assert!(
-        wrote.starts_with("Wrote 1 collection, 2 items and 0 grants to "),
-        "{wrote}"
-    );
+    assert_eq!(wrote, "");
     let bytes = std::fs::read(&backup).unwrap();
     assert!(bytes.starts_with(b"VAULTD-BACKUP\n"));
     assert!(!bytes.windows(7).any(|window| window == b"hunter2"));
@@ -503,7 +550,7 @@ fn a_store_is_checked_backed_up_and_restored() {
     // Everything in the clear, as a file and on standard output.
     let plain = dir.join("everything.json");
     let wrote = source.with_password(&["export", "--plain", &path(&plain)], "pw\n");
-    assert!(wrote.contains("unencrypted"), "{wrote}");
+    assert_eq!(wrote, "");
     assert_eq!(mode(&plain), 0o600);
     let text = std::fs::read_to_string(&plain).unwrap();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -544,10 +591,10 @@ fn a_store_is_checked_backed_up_and_restored() {
     target.init_as("other");
     let done = target.with_password(&["import", &path(&backup)], "other\npw\n");
     assert!(
-        done.contains("Imported 1 collection, 2 items and 0 grants."),
+        done.starts_with("added:   1 collection, 2 items\n"),
         "{done}"
     );
-    assert!(done.contains("Removed 1 collection"), "{done}");
+    assert!(done.contains("removed: 1 empty collection\n"), "{done}");
     assert_eq!(
         target.with_password(&["item", "get", &mail], "other\n"),
         "hunter2"
@@ -572,7 +619,10 @@ fn a_store_is_checked_backed_up_and_restored() {
         "{}",
         short.stderr
     );
-    assert!(again.contains("Nothing to import"), "{again}");
+    assert_eq!(
+        again,
+        "added:   nothing\nskipped: 1 collection, 2 items already in the store\n"
+    );
 
     let wrong = target.run(
         &["--password-fd", "0", "import", &path(&backup)],
@@ -585,10 +635,18 @@ fn a_store_is_checked_backed_up_and_restored() {
         wrong.stderr
     );
     let missing = target.run(&["--password-fd", "0", "import", "/nonexistent"], "other\n");
-    assert!(missing.stderr.contains("cannot read /nonexistent"));
+    assert!(
+        missing
+            .stderr
+            .contains("cannot read /nonexistent: no such file\n"),
+        "{}",
+        missing.stderr
+    );
     let other = target.run(&["--password-fd", "0", "import", &path(&plain)], "other\n");
     assert!(
-        other.stderr.contains("not a vaultd backup"),
+        other
+            .stderr
+            .contains(&format!("{} is not a vaultd backup", path(&plain))),
         "{}",
         other.stderr
     );
@@ -603,12 +661,13 @@ fn a_store_is_checked_backed_up_and_restored() {
     let checked = target.run(&["--password-fd", "0", "check"], "other\n");
     assert!(!checked.ok);
     assert!(
-        checked.stdout.contains("its secret cannot be decrypted"),
+        checked.stdout.contains("\nproblem  ")
+            && checked.stdout.contains("its secret cannot be decrypted"),
         "{}",
         checked.stdout
     );
     assert!(
-        checked.stderr.contains("2 problems found"),
+        checked.stderr.ends_with("vaultctl: 2 problems\n"),
         "{}",
         checked.stderr
     );
@@ -735,17 +794,21 @@ fn a_command_is_started_with_secrets_in_its_environment() {
     let log = daemon.with_password(&["audit", "tail"], "pw\n");
     let reads = log
         .lines()
-        .filter(|line| line.contains("GetSecret") && line.contains(r#"to run "sh""#))
+        .filter(|line| line.contains(" read ") && line.contains(", run sh"))
         .count();
     assert_eq!(reads, 2, "{log}");
 }
 
+/// The short id on the line of a listing that has this label.
 fn first_word(listing: &str, label: &str) -> String {
     let line = listing
         .lines()
         .find(|line| line.contains(label))
         .unwrap_or_else(|| panic!("{label:?} is not in:\n{listing}"));
-    line.split_whitespace().next().unwrap().to_owned()
+    line.split_whitespace()
+        .find(|word| word.len() == 12 && word.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or_else(|| panic!("no id in {line:?}"))
+        .to_owned()
 }
 
 /// The id of the item with this label, in the default collection or the
@@ -801,9 +864,9 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     let me = me.file_name().unwrap().to_str().unwrap();
     assert!(
         ran.stdout.starts_with(&format!(
-            "Read 4 items in 2 collections from {me} (pid {}).\n\
-             Imported 3 items and 1 collection.\n\
-             Skipped 1 item: the store has a newer item with the same attributes.\n",
+            "read:    2 collections, 4 items, from {me} (pid {})\n\
+             added:   1 collection, 3 items\n\
+             skipped: 1 item older than one in the store\n",
             std::process::id()
         )),
         "{}",
@@ -843,14 +906,17 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "{mail}"
     );
     let check = daemon.with_password(&["check"], "pw\n");
-    assert!(check.contains("Every item decrypts"), "{check}");
+    assert!(check.starts_with("format 1, "), "{check}");
 
     // A browser's key is spotted where the browser is installed, and the
     // command that lets the browser in is printed for a run that has
     // nobody to ask.
     let key = listed_id(&daemon, None, "Chromium Safe Storage");
     let chromium = "/usr/lib/chromium/chromium";
-    let offer = format!("vaultctl grant add --exe {chromium} --item {key}");
+    let offer = format!(
+        "chromium: asked before each read of Chromium Safe Storage ({key}). To grant:\n    \
+         vaultctl grant add --exe {chromium} --item {key}\n"
+    );
     let installed = std::path::Path::new(chromium).is_file();
     assert_eq!(ran.stdout.contains(&offer), installed, "{}", ran.stdout);
 
@@ -863,26 +929,21 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     );
     assert!(ran.ok, "{}", ran.stderr);
     assert!(
-        ran.stdout
-            .contains("Nothing to import: the store already has every item of that keyring.\n"),
+        ran.stdout.contains("\nadded:   nothing\n"),
         "{}",
         ran.stdout
     );
     assert!(
-        ran.stdout
-            .contains("Skipped 3 items that the store already had from this keyring.\n"),
+        ran.stdout.contains(
+            "\nskipped: 3 items already in the store, 1 item older than one in the store\n"
+        ),
         "{}",
         ran.stdout
     );
-    let grants = daemon.with_password(&["grant", "list"], "pw\n");
+    let grants = daemon.with_password(&["grant", "list", "-v"], "pw\n");
     assert_eq!(grants.contains(chromium), installed, "{grants}");
-    if installed {
-        assert!(
-            ran.stdout.contains("can now read, write and delete item"),
-            "{}",
-            ran.stdout
-        );
-    }
+    // Silent on success.
+    assert!(!ran.stdout.contains("can now"), "{}", ran.stdout);
 
     // While that keyring has the name, the look over the install says so
     // and fails.
@@ -905,7 +966,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert!(
         looked
             .stdout
-            .contains("your programs can read or debug the vaultd process"),
+            .contains("vaultd memory readable or debuggable by other processes of uid"),
         "{}",
         looked.stdout
     );
@@ -914,7 +975,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     let ran = daemon.run(&[&["--password-fd", "0"], &from[..]].concat(), "pw\n");
     assert!(ran.ok, "{}", ran.stderr);
     assert!(
-        !ran.stdout.contains("grant add") && !ran.stdout.contains("without asking."),
+        !ran.stdout.contains("grant add") && !ran.stdout.contains("asked before"),
         "{}",
         ran.stdout
     );
@@ -929,21 +990,22 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         ],
         "pw\n",
     );
-    assert!(
-        out.starts_with(&format!("{program} (sha256 ")) && out.contains(") can now read item "),
-        "{out}"
-    );
+    assert_eq!(out, "");
     let out = daemon.with_password(
         &["grant", "add", "--exe", program, "--collection", "default"],
         "pw\n",
     );
-    assert!(
-        out.contains("can now read, write and delete collection "),
-        "{out}"
-    );
+    assert_eq!(out, "");
     let grants = daemon.with_password(&["grant", "list"], "pw\n");
+    assert!(!grants.contains(program), "{grants}");
+    assert!(grants.contains("collection Default ("), "{grants}");
+    let grants = daemon.with_password(&["grant", "list", "-v"], "pw\n");
     assert_eq!(grants.matches(program).count(), 2, "{grants}");
-    assert!(grants.contains("admin"), "{grants}");
+    assert!(grants.contains(&format!("{program} sha256 ")), "{grants}");
+    assert!(
+        grants.contains("admin") && grants.contains("MATCHES"),
+        "{grants}"
+    );
 
     // Not for a shell, and not without the password.
     let ran = daemon.run(

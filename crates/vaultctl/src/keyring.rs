@@ -14,13 +14,11 @@ use vaultd_proto::{
 };
 
 use crate::backup::memory_file;
-use crate::output::{self, count, object_match, subject_match};
+use crate::output::{self, count, short};
 use crate::session::{Failure, Result, Session};
 
 /// A program whose items are recognised by what is written into them.
 struct Known {
-    /// What it is called.
-    name: &'static str,
     /// The `xdg:schema` of its items.
     schemas: &'static [&'static str],
     /// The value of their `application` attribute, where the schema is
@@ -46,7 +44,6 @@ const BROWSER_KEY: &[&str] = &[
 /// these are worth settling before the programs are next started.
 const KNOWN: [Known; 4] = [
     Known {
-        name: "Chromium",
         schemas: BROWSER_KEY,
         application: Some("chromium"),
         programs: &[
@@ -56,13 +53,11 @@ const KNOWN: [Known; 4] = [
         ],
     },
     Known {
-        name: "Google Chrome",
         schemas: BROWSER_KEY,
         application: Some("chrome"),
         programs: &["/opt/google/chrome/chrome"],
     },
     Known {
-        name: "Brave",
         schemas: BROWSER_KEY,
         application: Some("brave"),
         programs: &["/opt/brave.com/brave/brave", "/opt/brave-bin/brave"],
@@ -70,7 +65,6 @@ const KNOWN: [Known; 4] = [
     // The keys sandboxed programs encrypt their own keyring files with.
     // The portal fetches them, so they are the portal's to read.
     Known {
-        name: "The desktop portal",
         schemas: &["org.freedesktop.portal.Secret"],
         application: None,
         programs: &[
@@ -80,9 +74,9 @@ const KNOWN: [Known; 4] = [
     },
 ];
 
-/// The program an item belongs to, going by its attributes, and where
-/// that program is installed under `root`.
-fn owner(attrs: &Attrs, root: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
+/// Where the program an item belongs to is installed under `root`, going
+/// by the item's attributes.
+fn owner(attrs: &Attrs, root: &Path) -> Option<Vec<PathBuf>> {
     let schema = attrs.get("xdg:schema")?;
     let known = KNOWN.iter().find(|known| {
         known.schemas.contains(&schema.as_str())
@@ -96,14 +90,13 @@ fn owner(attrs: &Attrs, root: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
         .filter(|program| root.join(program.trim_start_matches('/')).is_file())
         .map(PathBuf::from)
         .collect();
-    (!installed.is_empty()).then_some((known.name, installed))
+    (!installed.is_empty()).then_some(installed)
 }
 
 /// An item that came over and the program it belongs to.
 struct Owned {
     item: Id,
     label: String,
-    name: &'static str,
     programs: Vec<PathBuf>,
 }
 
@@ -181,28 +174,10 @@ fn add_grant(
     }
 }
 
-fn list(ops: Ops) -> String {
-    let words: Vec<String> = ops.list().iter().map(ToString::to_string).collect();
-    match &words[..] {
-        [] => String::new(),
-        [one] => one.clone(),
-        [most @ .., last] => format!("{} and {last}", most.join(", ")),
-    }
-}
-
-fn granted(grant: &GrantInfo) {
-    output::done(&format!(
-        "{} can now {} {} without asking.",
-        subject_match(&grant.subject),
-        list(grant.ops),
-        object_match(&grant.object),
-    ));
-}
-
-/// `grant add`.
+/// `grant add`. Silent: `grant list` shows the result.
 pub fn grant(session: &mut Session, exe: &Path, object: ObjectMatch, ops: Ops) -> Result<()> {
     session.elevate()?;
-    granted(&add_grant(session, exe, object, ops)?);
+    add_grant(session, exe, object, ops)?;
     Ok(())
 }
 
@@ -218,12 +193,12 @@ fn yes(question: &str) -> bool {
 /// to on a terminal, and otherwise none, with the commands that do it.
 fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
     // One question for each program, however many items are its own.
-    let mut programs: Vec<(&'static str, &Path, Vec<&Owned>)> = Vec::new();
+    let mut programs: Vec<(&Path, Vec<&Owned>)> = Vec::new();
     for owned in owned {
         for program in &owned.programs {
-            match programs.iter_mut().find(|(_, path, _)| *path == program) {
-                Some((_, _, items)) => items.push(owned),
-                None => programs.push((owned.name, program, vec![owned])),
+            match programs.iter_mut().find(|(path, _)| *path == program) {
+                Some((_, items)) => items.push(owned),
+                None => programs.push((program, vec![owned])),
             }
         }
     }
@@ -247,41 +222,38 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
         })
     };
     let asking = !allow && io::stdin().is_terminal() && io::stdout().is_terminal();
-    for (name, program, mut items) in programs {
+    for (program, mut items) in programs {
         items.retain(|owned| !let_in(program, owned.item));
         if items.is_empty() {
             continue;
         }
-        let labels: Vec<String> = items
-            .iter()
-            .map(|owned| format!("{:?}", owned.label))
-            .collect();
+        let name = program.file_name().map_or_else(
+            || program.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let named = |owned: &Owned| format!("{} ({})", owned.label, short(owned.item));
+        let labels: Vec<String> = items.iter().map(|owned| named(owned)).collect();
         let agreed = allow || {
             asking
                 && yes(&format!(
-                    "{name} ({}) needs {} to decrypt its own data.\n\
-                     By default vaultd asks you each time, and the program may not wait \
-                     for the answer.\n\
-                     Let it read them without asking?",
+                    "{name} ({}) decrypts its own data with {}.\n\
+                     Without a grant it is asked each time, and it may not wait for the \
+                     answer.\n\
+                     Grant it access?",
                     program.display(),
-                    labels.join(", "),
+                    output::plain(&labels.join(", ")),
                 ))
         };
         for owned in items {
             if agreed {
-                granted(&add_grant(
-                    session,
-                    program,
-                    ObjectMatch::Item(owned.item),
-                    Ops::ALL,
-                )?);
+                add_grant(session, program, ObjectMatch::Item(owned.item), Ops::ALL)?;
             } else if !asking {
                 println!(
-                    "vaultd will ask before {name} reads {:?}. To allow it without asking:\n    \
+                    "{name}: asked before each read of {}. To grant:\n    \
                      vaultctl grant add --exe {} --item {}",
-                    owned.label,
+                    output::plain(&named(owned)),
                     program.display(),
-                    owned.item
+                    short(owned.item)
                 );
             }
         }
@@ -290,27 +262,38 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
 }
 
 fn report(done: &Imported, superseded: usize) {
-    if done.collections_added + done.items_added == 0 {
-        println!("Nothing to import: the store already has every item of that keyring.");
-    } else {
-        output::done(&format!(
-            "Imported {} and {}.",
-            count(done.items_added as usize, "item"),
-            count(done.collections_added as usize, "collection"),
+    let mut added = Vec::new();
+    if done.collections_added > 0 {
+        added.push(count(done.collections_added as usize, "collection"));
+    }
+    if done.items_added > 0 {
+        added.push(count(done.items_added as usize, "item"));
+    }
+    let mut pairs = vec![(
+        "added",
+        if added.is_empty() {
+            "nothing".to_owned()
+        } else {
+            added.join(", ")
+        },
+    )];
+    let mut skipped = Vec::new();
+    if done.items_kept > 0 {
+        skipped.push(format!(
+            "{} already in the store",
+            count(done.items_kept as usize, "item")
         ));
     }
-    if done.items_kept > 0 {
-        println!(
-            "Skipped {} that the store already had from this keyring.",
-            count(done.items_kept as usize, "item"),
-        );
-    }
     if superseded > 0 {
-        println!(
-            "Skipped {}: the store has a newer item with the same attributes.",
-            count(superseded, "item"),
-        );
+        skipped.push(format!(
+            "{} older than one in the store",
+            count(superseded, "item")
+        ));
     }
+    if !skipped.is_empty() {
+        pairs.push(("skipped", skipped.join(", ")));
+    }
+    output::fields_at(&pairs, output::REPORT_WIDTH);
 }
 
 /// `import --from-secret-service`.
@@ -337,11 +320,17 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
         ),
     })
     .map_err(Failure)?;
-    println!(
-        "Read {} in {} from {}.",
-        count(source.items(), "item"),
-        count(source.collections.len(), "collection"),
-        source.provider.name(),
+    output::fields_at(
+        &[(
+            "read",
+            format!(
+                "{}, {}, from {}",
+                count(source.collections.len(), "collection"),
+                count(source.items(), "item"),
+                source.provider.name(),
+            ),
+        )],
+        output::REPORT_WIDTH,
     );
 
     let mut left: Vec<Unread> = source.unread.clone();
@@ -353,11 +342,10 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
         .iter()
         .flat_map(|collection| &collection.items)
         .filter_map(|item| {
-            let (name, programs) = owner(&item.attrs, Path::new("/"))?;
+            let programs = owner(&item.attrs, Path::new("/"))?;
             Some(Owned {
                 item: item.id,
                 label: item.label.clone(),
-                name,
                 programs,
             })
         })
@@ -430,10 +418,7 @@ mod tests {
         };
         assert_eq!(
             owner(&key("chromium"), &root),
-            Some((
-                "Chromium",
-                vec![PathBuf::from("/usr/lib/chromium/chromium")]
-            ))
+            Some(vec![PathBuf::from("/usr/lib/chromium/chromium")])
         );
         // Not installed, not known, or not a browser's key at all.
         assert_eq!(owner(&key("chrome"), &root), None);
@@ -461,17 +446,8 @@ mod tests {
         std::fs::write(root.join("usr/libexec/xdg-desktop-portal"), b"").unwrap();
         assert_eq!(
             owner(&portal, &root),
-            Some((
-                "The desktop portal",
-                vec![PathBuf::from("/usr/libexec/xdg-desktop-portal")]
-            ))
+            Some(vec![PathBuf::from("/usr/libexec/xdg-desktop-portal")])
         );
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn operations_read_as_a_sentence() {
-        assert_eq!(list(Ops::ALL), "read, write and delete");
-        assert_eq!(list(Ops::READ), "read");
     }
 }

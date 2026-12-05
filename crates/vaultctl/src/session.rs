@@ -92,6 +92,27 @@ fn no_terminal(err: &io::Error) -> bool {
     )
 }
 
+/// Ends the line a prompt was written on, on the terminal it was written
+/// to, when no answer ended it.
+fn end_prompt_line() {
+    use std::io::Write;
+    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = tty.write_all(b"\n");
+    }
+}
+
+/// Why `what` could not be read from the terminal.
+fn unreadable(what: &str, err: &io::Error) -> Failure {
+    if err.kind() == io::ErrorKind::UnexpectedEof {
+        Failure(format!("no {what} read (end of input)"))
+    } else {
+        Failure(format!(
+            "cannot read the {what}: {}",
+            crate::output::os_error(err)
+        ))
+    }
+}
+
 impl Session {
     pub fn connect(socket: &Path, password_fd: Option<i32>) -> Result<Session> {
         // Before anything is opened here: a number that is not open now
@@ -103,9 +124,18 @@ impl Session {
             }
         }
         let (client, hello) = Client::connect(socket, "vaultctl").map_err(|err| match err {
+            ClientError::Io(io)
+                if matches!(io.raw_os_error(), Some(libc::ENOENT | libc::ECONNREFUSED)) =>
+            {
+                Failure(format!(
+                    "vaultd is not running at {}. Run `vaultctl doctor` for details.",
+                    socket.display()
+                ))
+            }
             ClientError::Io(io) => Failure(format!(
-                "cannot connect to vaultd at {}: {io}. Run `vaultctl doctor` for details.",
-                socket.display()
+                "cannot connect to vaultd at {}: {}. Run `vaultctl doctor` for details.",
+                socket.display(),
+                crate::output::os_error(&io)
             )),
             other => other.into(),
         })?;
@@ -141,12 +171,14 @@ impl Session {
         let what = prompt.to_lowercase();
         let typed = rpassword::prompt_password(format!("{prompt}: ")).map_err(|err| {
             if no_terminal(&err) {
-                Failure(format!(
+                return Failure(format!(
                     "no terminal to ask for the {what} on. Pass it with --password-fd."
-                ))
-            } else {
-                Failure(format!("cannot read the {what}: {err}"))
+                ));
             }
+            // The prompt is on the terminal and the error goes on a line
+            // of its own.
+            end_prompt_line();
+            unreadable(&what, &err)
         })?;
         Ok(Secret::new(typed.into_bytes()))
     }
@@ -172,10 +204,12 @@ impl Session {
         if io::stdin().is_terminal() {
             let typed = rpassword::prompt_password("Secret: ").map_err(|err| {
                 if no_terminal(&err) {
-                    Failure::new("no terminal to type the secret on. Pipe it in on standard input.")
-                } else {
-                    Failure(format!("cannot read the secret: {err}"))
+                    return Failure::new(
+                        "no terminal to type the secret on. Pipe it in on standard input.",
+                    );
                 }
+                end_prompt_line();
+                unreadable("secret", &err)
             })?;
             return Ok(Secret::new(typed.into_bytes()));
         }

@@ -54,8 +54,10 @@ work only this way (see
 .BR "SYSTEM MODE" ).
 .TP
 .BI \-\-password\-fd " FD"
-Read the store password from this file descriptor, one line for each
-password, instead of from the terminal.
+Read passwords from this file descriptor, one per line, instead of from
+the terminal. Each prompt reads the next line: the store password first,
+then a new password, recovery code or backup passphrase if the command
+asks for one.
 .TP
 .BR \-h ", " \-\-help
 Show help for vaultctl or for the command given.
@@ -67,7 +69,8 @@ Show the version.
 .TP
 .B init
 Create the store and print its recovery code. vaultctl asks for a new
-password. The recovery code unlocks the store if the password is lost.
+password. The recovery code unlocks the store without the password, with
+.BR "unlock \-\-recovery" .
 It is not shown again.
 .TP
 .B status
@@ -82,7 +85,9 @@ Unlock the store with the password.
 .RS
 .TP
 .B \-\-recovery
-Use the recovery code instead of the password.
+Use the recovery code instead of the password. vaultctl then reminds on
+standard error to set a new password with
+.BR "passwd \-\-recovery" .
 .TP
 .B \-\-if\-locked
 Do nothing, and read no password, unless the store is locked.
@@ -286,15 +291,26 @@ Until the grant is revoked.
 .BR "consent deny" " [\fIREQUEST\fR]"
 Turn a request down.
 .TP
-.B grant list
-List every grant.
+.BR "grant list" " [" \-v ]
+List every grant: the program by name, the item or collection, the
+operations, how long the grant lasts, where it came from and how often it
+was used.
+.RS
+.TP
+.BR \-v ", " \-\-verbose
+Also show what the grant matches the program on: the path, and the
+digest when the grant is for one exact build.
+.RE
 .TP
 .BI "grant revoke " GRANT
 Revoke a grant.
 .TP
 .BI "grant add \-\-exe " PATH " \fR{\fP\-\-item " ITEM " \fR|\fP \-\-collection " COLLECTION "\fR} [\fP\-\-ops " OPS \fR]\fP
 Let a program use an item, or everything in a collection, without being
-asked. vaultctl asks for the store password.
+asked. vaultctl asks for the store password and prints nothing on
+success;
+.B grant list
+shows the grant.
 .RS
 .TP
 .BI \-\-exe " PATH"
@@ -348,25 +364,58 @@ any grant.
 .RE
 .SS The audit log
 .TP
-.BR "audit tail" " [" \-n " \fICOUNT\fR]"
-Show the newest records of the audit log.
+.BR "audit tail" " [" \-n " \fICOUNT\fR] [" \-v ]
+Show the newest records of the audit log, one per line: the sequence
+number, the time, the event
+.RB ( read ", " change ", " unlock ", ...),"
+the outcome, the program by name and the detail. The detail names items
+as
+.I "Label (id)"
+while the store is unlocked and the label may be seen, and by id
+otherwise, followed by short tags such as
+.BR "at prompt" ,
+.B "vaultctl consent"
+or
+.BR "password required" .
+The outcomes are
+.B ok
+(done or allowed),
+.BR denied ,
+.B wrong
+(a wrong password or recovery code),
+.B refused
+(the password was not presented),
+.B asked
+(a prompt follows) and
+.B closed
+(the request ended unanswered).
 .RS
 .TP
 .BR \-n ", " \-\-count " \fICOUNT\fR"
 How many records to show. The default is 20.
+.TP
+.BR \-v ", " \-\-verbose
+Show each program by its full path and pid, and the full date.
 .RE
 .TP
 .B audit verify
-Check the chain of the audit log. A pass shows that no record in the
-store was changed or taken out of the middle. Records removed from the
-end do not show here. The journal has a copy of each record
+Check the chain of the audit log and print how many records it holds,
+such as
+.BR "53 records, chain intact" .
+A pass shows that no record in the store was changed or taken out of the
+middle. Records removed from the end do not show here. The journal has a
+copy of each record
 .RB ( "journalctl \-\-user \-t vaultd" ).
+A broken chain fails with the number of the first record that does not
+match.
 .SS Backups and migration
 .TP
 .BR export " [" \-\-plain " | " \-\-passphrase "] \fIFILE\fR"
 Write an encrypted backup to
 .IR FILE .
-The backup is encrypted under the store password.
+The backup is encrypted under the store password. vaultctl prints
+nothing on success; the audit log records the export and how many items
+it holds.
 .RS
 .TP
 .B \-\-passphrase
@@ -385,7 +434,13 @@ is standard output.
 .RE
 .TP
 .BR import " [" \-\-passphrase "] [" \-\-no\-permissions "] \fIFILE\fR"
-Add the items that a backup holds and the store does not.
+Add the items that a backup holds and the store does not, and print what
+was
+.BR added ,
+.BR skipped " and " removed ,
+and whether the
+.B policy
+was restored.
 .RS
 .TP
 .B \-\-passphrase
@@ -412,7 +467,9 @@ this option vaultctl asks about each browser on the terminal.
 .RE
 .TP
 .B check
-Verify that every item and the audit log can be read.
+Verify that every item and the audit log can be read. vaultctl prints the
+store format and counts on one line, then each problem found on a line
+of its own, and fails when there is one.
 .SS The install
 .TP
 .BR doctor " [" \-v "] [" \-\-bus " \fIADDRESS\fR]"
