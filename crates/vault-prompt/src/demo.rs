@@ -136,7 +136,7 @@ pub fn request(spec: &str, args: Vec<String>) -> Result<PromptRequest, String> {
         }
         // A program that wants a signature made with a key.
         "key" => PromptWhat::Access(PromptAccess {
-            collection: Some("SSH keys".to_owned()),
+            collection: Some("ssh".to_owned()),
             count: 1,
             labels: vec![labels.into_iter().next().unwrap_or("github".to_owned())],
             ops: Ops::READ,

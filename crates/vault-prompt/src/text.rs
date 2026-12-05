@@ -220,7 +220,7 @@ pub fn locked_note(request: &PromptRequest) -> Option<String> {
 /// The name used for a subject nothing better is known about.
 pub fn fallback_name(subject: &PromptSubject) -> String {
     match subject.class {
-        Class::Opaque => plain("unidentified"),
+        Class::Opaque => with("unidentified", [("pid", subject.pid.into())]),
         _ => subject.name.clone(),
     }
 }
@@ -349,8 +349,9 @@ pub fn detail_value(detail: &Detail) -> String {
 }
 
 /// A caution for subjects whose name proves little; `None` when there is
-/// none. `name` is the program as the user knows it. An unlock gives the
-/// program nothing of its own, so it has none.
+/// none. `name` is the program as shown; a sandboxed app's caution names
+/// its app id. An unlock gives the program nothing of its own, so it has
+/// none.
 pub fn caution(request: &PromptRequest, name: &str) -> Option<String> {
     if matches!(request.what, PromptWhat::Unlock) {
         return None;
@@ -364,7 +365,10 @@ pub fn caution(request: &PromptRequest, name: &str) -> Option<String> {
         Class::Interpreter => "caution-runner",
         Class::Opaque => "caution-opaque",
     };
-    Some(with(id, [("name", name.into())]))
+    Some(with(
+        id,
+        [("name", name.into()), ("id", subject.name.as_str().into())],
+    ))
 }
 
 /// How a lifetime is read out and described in full.
@@ -495,7 +499,7 @@ mod tests {
         assert_eq!(heading(&locked), "2 items in the store");
         assert_eq!(
             locked_note(&locked).as_deref(),
-            Some("The store is locked. Your password also unlocks it.")
+            Some("Store locked. The store password also unlocks it.")
         );
         // The heading counts them; there is no row saying so again.
         what.count = 1;
@@ -577,7 +581,8 @@ mod tests {
         let request = request(PromptWhat::Unlock, Class::Opaque);
         let rows = details(&request, "x");
         assert_eq!(rows, [Detail::Unknown(7)]);
-        assert_eq!(detail_value(&rows[0]), "unknown, process 7");
+        assert_eq!(detail_value(&rows[0]), "process 7, executable not readable");
+        assert_eq!(fallback_name(&request.subject), "Process 7");
     }
 
     #[test]
@@ -601,10 +606,22 @@ mod tests {
             caution(&asked, "python3").as_deref(),
             Some("Any script python3 runs gets this access. Access ends when this process exits.")
         );
-        for class in [Class::Sandboxed, Class::UserBinary] {
-            let said = caution(&request(one(), class), "sync").unwrap();
-            assert!(said.contains("sync"), "{said}");
-        }
+        let said = caution(&request(one(), Class::UserBinary), "sync").unwrap();
+        assert_eq!(
+            said,
+            "sync was not installed with the system, and any program of this user can \
+             replace it. Access ends if the file changes."
+        );
+        // A sandboxed app is named by the app id its sandbox gives.
+        let mut asked = request(one(), Class::Sandboxed);
+        asked.subject.name = "app.ilo.browser".to_owned();
+        assert_eq!(
+            caution(&asked, "app.ilo.browser").as_deref(),
+            Some(
+                "app.ilo.browser is the sandbox’s own claim and is not verified. Any \
+                 program can use the same id."
+            )
+        );
         assert!(caution(&request(one(), Class::Opaque), "x").is_some());
     }
 

@@ -16,6 +16,7 @@ mod theme;
 mod view;
 mod widgets;
 mod window;
+mod wrap;
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
@@ -24,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, TextureOptions};
 use vaultd_proto::frame;
-use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptAnswer, PromptRequest};
+use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptAnswer, PromptRequest, PromptSubject};
 use vaultd_proto::{Call, Class, Client, ClientError, ErrorCode};
 
 use dialog::{Dialog, Ending};
@@ -158,9 +159,17 @@ fn run() -> Result<ExitCode, String> {
     // requester's name and icon, and how tall the prompt will be.
     let fonts = theme::Fonts::find();
     let known = app::lookup(&request.subject);
-    let name = known
-        .name
-        .unwrap_or_else(|| text::fallback_name(&request.subject));
+    // A sandboxed app goes by its app id, which is what its sandbox gives
+    // and the caution names. The Name of its desktop entry only picks the
+    // letter that stands in for a missing icon.
+    let name = match request.subject.class {
+        Class::Sandboxed => request.subject.name.clone(),
+        _ => known
+            .name
+            .clone()
+            .unwrap_or_else(|| text::fallback_name(&request.subject)),
+    };
+    let letter = letter_of(&request.subject, known.name.as_deref(), &name);
     let size = view::measure(&request, &fonts, &name);
 
     // Where the compositor lets it, the prompt is an overlay that keeps the
@@ -176,7 +185,7 @@ fn run() -> Result<ExitCode, String> {
             if let Unavailable::Failed(why) = why {
                 eprintln!("vault-prompt: cannot show an overlay, using a window instead: {why}");
             }
-            let code = show_window(request, fonts, known.icon, &name, size, sock);
+            let code = show_window(request, fonts, known.icon, &name, letter, size, sock);
             // The window owned the socket; it is closed by now, which ends
             // a demo core.
             if let Some(core) = core {
@@ -193,7 +202,7 @@ fn run() -> Result<ExitCode, String> {
     };
     let ctx = overlay.ctx().clone();
     fonts.install(&ctx);
-    let face = face_of(&ctx, known.icon, request.subject.class, &name);
+    let face = face_of(&ctx, known.icon, request.subject.class, letter);
     let view = View::new(request, fonts.strong, name, face, true, size.x);
     let mut dialog = Dialog::new(view, sock, overlay.waker());
     let shown = overlay.run(&mut dialog);
@@ -254,6 +263,7 @@ fn show_window(
     fonts: theme::Fonts,
     icon: Option<ColorImage>,
     name: &str,
+    letter: char,
     size: egui::Vec2,
     sock: OwnedFd,
 ) -> ExitCode {
@@ -292,7 +302,7 @@ fn show_window(
             Box::new(move |cc| {
                 let ctx = cc.egui_ctx.clone();
                 fonts.install(&ctx);
-                let face = face_of(&ctx, icon, request.subject.class, &name);
+                let face = face_of(&ctx, icon, request.subject.class, letter);
                 let view = View::new(request, fonts.strong, name, face, round, size.x);
                 let wake = move || ctx.request_repaint();
                 Ok(Box::new(Window::new(Dialog::new(view, sock, wake), ending)))
@@ -312,13 +322,27 @@ fn show_window(
 }
 
 /// What stands for the requesting program at the top of the prompt.
-fn face_of(ctx: &egui::Context, icon: Option<ColorImage>, class: Class, name: &str) -> Face {
+fn face_of(ctx: &egui::Context, icon: Option<ColorImage>, class: Class, letter: char) -> Face {
     match (icon, class) {
         (Some(icon), _) => Face::Icon(ctx.load_texture("requester", icon, TextureOptions::LINEAR)),
         (None, Class::Interpreter) => Face::Unnamed(">_"),
         (None, Class::Opaque) => Face::Unnamed("?"),
-        (None, _) => Face::Letter(name.chars().find(|c| c.is_alphanumeric()).unwrap_or('?')),
+        (None, _) => Face::Letter(letter),
     }
+}
+
+/// The letter on the tile that stands in for a missing icon. A sandboxed
+/// app's is that of its desktop entry's Name where it has one, else that
+/// of the last part of its reverse-DNS app id, the part that names the app.
+fn letter_of(subject: &PromptSubject, entry: Option<&str>, name: &str) -> char {
+    let first = |text: &str| text.chars().find(|c| c.is_alphanumeric());
+    let found = match subject.class {
+        Class::Sandboxed => entry
+            .and_then(first)
+            .or_else(|| subject.name.rsplit('.').next().and_then(first)),
+        _ => None,
+    };
+    found.or_else(|| first(name)).unwrap_or('?')
 }
 
 /// Keeps the typed password out of core dumps and away from debuggers.
@@ -339,7 +363,26 @@ fn harden() {
 
 #[cfg(test)]
 mod tests {
-    use super::without_source;
+    use super::{Class, PromptSubject, letter_of, without_source};
+
+    #[test]
+    fn a_sandboxed_app_s_letter_is_that_of_its_entry_or_the_last_part_of_its_id() {
+        let mut subject = PromptSubject {
+            class: Class::Sandboxed,
+            name: "app.ilo.browser".to_owned(),
+            exe: "/app/bin/ilo".to_owned(),
+            pid: 1,
+            ancestry: Vec::new(),
+            script: None,
+        };
+        assert_eq!(letter_of(&subject, Some("Ilo"), "app.ilo.browser"), 'I');
+        assert_eq!(letter_of(&subject, None, "app.ilo.browser"), 'b');
+        subject.name = "firefox".to_owned();
+        assert_eq!(letter_of(&subject, None, "firefox"), 'f');
+        subject.class = Class::Package;
+        assert_eq!(letter_of(&subject, Some("Firefox"), "Firefox"), 'F');
+        assert_eq!(letter_of(&subject, None, "--"), '?');
+    }
 
     #[test]
     fn an_error_is_shown_without_the_source_file_it_came_from() {

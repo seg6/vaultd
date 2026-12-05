@@ -411,10 +411,8 @@ pub fn caution(ui: &mut Ui, look: &Look, message: &str) {
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(message)
-                    .size(SMALL)
-                    .color(look.palette.caution),
-            );
+            let styled = |line: String| RichText::new(line).size(SMALL).color(look.palette.caution);
+            let lines = crate::view::balanced(ui, message, styled).join("\n");
+            ui.label(styled(lines));
         });
 }

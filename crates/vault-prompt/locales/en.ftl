@@ -16,7 +16,7 @@ deny = Deny
 allow = Allow
 unlock = Unlock
 checking = Checking…
-wrong-password = Incorrect password.
+wrong-password = Wrong password.
 
 # The heading. For a request about one item it is the item's label and
 # needs no message. For several, or for items without a name here:
@@ -57,10 +57,10 @@ ops-write-delete = change and delete
 ops-read-write-delete = read, change and delete
 
 # Said once, under the line, when the request finds the store locked.
-locked-note = The store is locked. Your password also unlocks it.
+locked-note = Store locked. The store password also unlocks it.
 
-# The name used for a process nothing is known about.
-unidentified = An unidentified process
+# The name used for a process nothing is known about. $pid is its process id.
+unidentified = Process { $pid }
 
 # Rows for items that are not listed by name.
 unnamed-hidden =
@@ -83,12 +83,12 @@ detail-collection = Collection
 # A program that asked on behalf of the one in the Program row.
 detail-relayed-by = Relayed by
 # The Program row for a process whose executable could not be read.
-program-unknown = unknown, process { $pid }
+program-unknown = process { $pid }, executable not readable
 
 # Said about the program when its name alone proves little. $name is the
-# program.
-caution-sandboxed = The name { $name } comes from the app’s sandbox and is not verified. A program outside a sandbox can use the same name.
-caution-user-binary = { $name } was not installed with the system, and anything running as you can replace it. Access ends if the file changes.
+# program. $id is the app id a sandboxed app gives.
+caution-sandboxed = { $id } is the sandbox’s own claim and is not verified. Any program can use the same id.
+caution-user-binary = { $name } was not installed with the system, and any program of this user can replace it. Access ends if the file changes.
 caution-script = Any script { $name } runs gets this access. Access ends when this process exits.
 caution-runner = Any program can run { $name }, so this does not show who is really asking. Access ends when this process exits.
 caution-opaque = Nothing could be found out about this process, so access can only be given for this one request.

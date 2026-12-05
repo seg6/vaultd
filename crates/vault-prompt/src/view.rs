@@ -264,10 +264,10 @@ impl View {
                                     _ => palette.text,
                                 };
                                 let value = text::detail_value(row);
-                                ui.add(
-                                    Label::new(RichText::new(value).size(SMALL).color(color))
-                                        .wrap(),
-                                );
+                                let styled =
+                                    |line: String| RichText::new(line).size(SMALL).color(color);
+                                let lines = balanced(ui, &value, styled).join("\n");
+                                ui.add(Label::new(styled(lines)).wrap());
                             }
                         });
                     });
@@ -308,7 +308,9 @@ impl View {
         if let Some(note) = text::locked_note(&self.request) {
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
-                ui.add(Label::new(RichText::new(note).size(BODY).color(palette.text)).wrap());
+                let styled = |line: String| RichText::new(line).size(BODY).color(palette.text);
+                let lines = balanced(ui, &note, styled).join("\n");
+                ui.add(Label::new(styled(lines)).wrap());
             });
         }
 
@@ -451,7 +453,7 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> Vec2 {
 }
 
 /// How wide a text is when it is all on one line.
-fn width_of(ui: &Ui, text: RichText) -> f32 {
+pub fn width_of(ui: &Ui, text: RichText) -> f32 {
     WidgetText::from(text)
         .into_galley(
             ui,
@@ -463,31 +465,12 @@ fn width_of(ui: &Ui, text: RichText) -> f32 {
         .x
 }
 
-/// Breaks a text that needs two lines where the two come out most alike in
-/// length, and not where the first is full and the second is one word. A
-/// text that fits on one line, or needs more than two, is left as it is.
-fn balanced(ui: &Ui, text: &str, styled: impl Fn(String) -> RichText) -> Vec<String> {
-    let room = ui.available_width();
-    let width = |text: String| width_of(ui, styled(text));
-    if width(text.to_owned()) <= room {
-        return vec![text.to_owned()];
-    }
-    let words: Vec<&str> = text.split(' ').collect();
-    (1..words.len())
-        .map(|at| (words[..at].join(" "), words[at..].join(" ")))
-        .map(|(first, second)| {
-            (
-                width(first.clone()).max(width(second.clone())),
-                first,
-                second,
-            )
-        })
-        .filter(|(longer, ..)| *longer <= room)
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or_else(
-            || vec![text.to_owned()],
-            |(_, first, second)| vec![first, second],
-        )
+/// The lines of a text in the room `ui` has, as few as fit and as even as
+/// can be, so that none ends in one word alone.
+pub fn balanced(ui: &Ui, text: &str, styled: impl Fn(String) -> RichText) -> Vec<String> {
+    crate::wrap::balance(text, ui.available_width(), |line| {
+        width_of(ui, styled(line.to_owned()))
+    })
 }
 
 /// A path under the user's home directory, written from `~`.

@@ -106,7 +106,8 @@ fn without_a_display_the_prompter_bows_out_and_a_terminal_answers() {
     assert!(
         details
             .iter()
-            .any(|detail| detail.contains("answered from a terminal")),
+            // The answering program by its file name: `vaultctl consent`.
+            .any(|detail| detail.ends_with(" consent")),
         "{details:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
