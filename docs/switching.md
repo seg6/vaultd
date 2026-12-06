@@ -14,6 +14,32 @@ therefore comes down to three steps, done in this order:
 None of this changes or deletes anything in the old keyring, so you can
 always go back.
 
+## The short way
+
+`vaultctl setup` does the steps on this page that need no root, for the
+keyring it finds running:
+
+```sh
+vaultctl setup --dry-run   # what it would change
+vaultctl setup             # lists the changes again and asks first
+vaultctl setup --undo      # puts back what it changed
+```
+
+It does the steps in the order this page gives them, and writes each
+change to `~/.local/state/vaultd/setup.json` as it makes it, which is
+what `--undo` goes by. It leaves three things to you, and says so:
+
+- KWallet's setting and KeePassXC's, which belong to those programs,
+- the PAM lines, which need root,
+- in system mode, the import, which needs root as well.
+
+`--undo` does what [Going back](#going-back) calls steps 2 and 3. The
+items stored in vaultd since the switch stay there until you take them
+back with step 5.
+
+The rest of this page is what `setup` does, step by step, for doing it
+by hand or checking what it did.
+
 ## Before you start
 
 Install vaultd as the [README](../README.md#install) describes. Then

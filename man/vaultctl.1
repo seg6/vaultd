@@ -472,11 +472,56 @@ store format and counts on one line, then each problem found on a line
 of its own, and fails when there is one.
 .SS The install
 .TP
+.BR setup " [" \-\-dry\-run "] [" \-y "] [" \-\-skip\-import "] [" \-\-allow\-known ]
+Make vaultd the session's keyring. As the user, and in this order,
+.B setup
+starts the core, creates the store if there is none, imports the keyring
+that provides the Secret Service now, puts vaultd's bus file in
+.IR ~/.local/share/dbus\-1/services ,
+masks the units that start another keyring, keeps the bus and the
+desktop from starting GNOME Keyring, starts the front end and points the
+Flatpak portal at vaultd. It lists what it will change and asks before
+it changes anything. Whatever needs root, such as the PAM lines, or a
+keyring's own settings, such as KWallet's, it explains and leaves
+alone. Each change goes into
+.I ~/.local/state/vaultd/setup.json
+as soon as it is made, and a file that setup replaces is kept beside it
+with
+.I .before\-vaultd
+added to its name. Running it again carries on where it stopped and
+changes nothing that is already in place.
+.RS
+.TP
+.B \-\-dry\-run
+Show what would change, and change nothing.
+.TP
+.BR \-y ", " \-\-yes
+Go ahead without asking. Without it and without a terminal, setup
+changes nothing.
+.TP
+.B \-\-skip\-import
+Leave the current keyring's items where they are.
+.TP
+.B \-\-allow\-known
+As for
+.BR "import \-\-from\-secret\-service" .
+.RE
+.TP
+.BR "setup \-\-undo" " [" \-y ]
+Reverse what earlier runs of
+.B setup
+changed, newest first: unmask the units it masked, disable the ones it
+enabled, and remove the files it wrote or put back the ones they
+replaced. The store and what was imported into it stay, and so does
+anything setup did not change itself.
+.TP
 .BR doctor " [" \-v "] [" \-\-bus " \fIADDRESS\fR]"
 Check the installation and report problems.
 .B doctor
 checks the kernel, whether the core answers and is closed to other
-programs, which service owns the Secret Service name and which service
+programs, whether the core and the front end that run were started
+before the installed programs were put in place, which service owns the
+Secret Service name and which service
 the bus would start for it, the units, the PAM module, the prompt and
 the portal. It prints the problems and notes it found, each on one
 line, with the command that fixes a problem below it, and then a count.

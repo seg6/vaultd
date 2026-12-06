@@ -44,6 +44,27 @@ Anyone can then verify the release by its tag:
 git tag -v v0.2.0
 ```
 
+## The AUR
+
+`dist/arch/aur/` is what goes into the AUR's `vaultd-git` repository.
+That package builds the newest commit on `main`, so it needs no change
+for a release, only when its dependencies or build steps change. The
+repository on GitHub has to be public for it to fetch.
+
+An AUR repository holds files and no links, so copy the install file in
+place of the link and make `.SRCINFO` again:
+
+```sh
+git clone ssh://aur@aur.archlinux.org/vaultd-git.git
+cp dist/arch/aur/PKGBUILD vaultd-git/
+cp dist/arch/vaultd.install vaultd-git/
+cd vaultd-git && makepkg --printsrcinfo > .SRCINFO
+git add PKGBUILD vaultd.install .SRCINFO && git commit -m "Update" && git push
+```
+
+A package for the release itself, `vaultd`, can go up the same way from
+`dist/arch/PKGBUILD` once its `sha256sums` holds the tag's checksum.
+
 ## Fuzzing
 
 Before a release, run each target for 24 hours on the commit being

@@ -2,8 +2,8 @@
 
 This guide is for day-to-day use, once vaultd is installed and running
 as your keyring. To install it, see the [README](../README.md#install).
-If another keyring ran before vaultd, read [switching.md](switching.md)
-first.
+`vaultctl setup` moves you over from the keyring you had before, and
+[switching.md](switching.md) explains what it does.
 
 What you can do here:
 

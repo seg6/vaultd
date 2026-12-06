@@ -61,3 +61,18 @@ below.
 - Package detection on openSUSE. vaultd identifies programs installed
   from packages through rpm's `ndb` database.
 - Store format 1 and backup format 1.
+- `vaultctl setup`, which makes vaultd the session's keyring: it imports
+  the keyring that runs now, keeps it from starting again, starts vaultd
+  in its place and points the Flatpak portal at vaultd. It asks first,
+  and `vaultctl setup --undo` puts back what it changed.
+- `vaultctl doctor` reports a core or front end that was started before
+  the installed version, which keeps running until it is restarted.
+- When a program and the running core speak different versions of the
+  protocol, the error says to restart the core.
+- After an upgrade, the Arch, Fedora and Debian packages say how to
+  restart a vaultd that is still running the old version.
+- `dist/install.sh` sets the file capability itself when it installs
+  straight onto the system, and `dist/uninstall.sh` removes what it put
+  in place.
+- `dist/arch/aur/PKGBUILD`, which builds the newest commit and is meant
+  for the AUR.

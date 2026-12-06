@@ -20,7 +20,7 @@ as another program on the session bus. The [security
 model](#security-model) lists exactly what holds and what doesn't.
 
 ```sh
-vaultctl init                        # create the store
+vaultctl setup                       # take over from the keyring you have now
 vaultctl ssh generate --label laptop # an SSH key that never leaves the store
 vaultctl audit tail                  # which program read what, and why it was allowed
 ```
@@ -229,63 +229,81 @@ on the distribution it is for.
 
 | Distribution | Files | Build |
 |---|---|---|
-| Arch | `dist/arch/` | `makepkg -si` |
+| Arch, a release | `dist/arch/PKGBUILD` | `makepkg -si` |
+| Arch, the newest commit (for the AUR) | `dist/arch/aur/PKGBUILD` | `makepkg -si`, or an AUR helper |
+| Arch, your checkout | `dist/arch/git/PKGBUILD` | `makepkg -si` |
 | Fedora | `dist/fedora/vaultd.spec` | `rpmbuild -ba` |
 | Debian, Ubuntu | `dist/debian/` | link it to `debian/` in the source tree, then `dpkg-buildpackage` |
 
-The packages build from a release tag. Until the first release there is
-none, so install from source, or on Arch build a package from your
-checkout:
+The release packages build from a release tag. Until the first release
+there is none, so install from source, or on Arch build a package from
+the newest commit or from your checkout:
 
 ```sh
 cd dist/arch/git && makepkg -si
 ```
 
-That installs `vaultd-git`, which pacman tracks and removes like any
-other package. Its install hook sets the file capability on
-`/usr/bin/vaultd` on every install and upgrade.
+Both install `vaultd-git`, which pacman tracks and removes like any other
+package. Its install hook sets the file capability on `/usr/bin/vaultd`
+on every install and upgrade.
 
 ### From source
 
 ```sh
 dist/cargo.sh build --release
 sudo dist/install.sh
-sudo setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
 ```
 
 `dist/cargo.sh` runs cargo and keeps the build machine's paths out of the
 binaries. `dist/install.sh` takes `DESTDIR`, `PREFIX` and `PAMDIR`, which
 the top of the script explains. Ubuntu 26.04 ships Rust as `cargo-1.97`,
-and Debian 13 needs rustup.
+and Debian 13 needs rustup. `sudo dist/uninstall.sh`, given the same
+variables, removes it again.
 
-The file capability makes the kernel start the core closed to debuggers
-and to memory reads from your other programs. The user unit passes
-`--require-secure-exec`, so the core refuses to start without the
-capability.
+Installed this way, without `DESTDIR`, `install.sh` also gives
+`/usr/bin/vaultd` its file capability, as a package's install hook does.
+The capability makes the kernel start the core closed to debuggers and
+to memory reads from your other programs. The user unit passes
+`--require-secure-exec`, so the core refuses to start without it.
 
 ### Turn it on
 
-Installing enables nothing. As your own user, check the install first:
-
-```sh
-vaultctl doctor
-```
-
-If another keyring is installed, follow
-[docs/switching.md](docs/switching.md), which imports what the old
-keyring holds before vaultd takes over. On a system without a keyring,
+Installing enables nothing. As your own user, in the desktop session,
 run:
 
 ```sh
-install -Dm644 /usr/share/vaultd/org.freedesktop.secrets.service \
-    -t ~/.local/share/dbus-1/services
-systemctl --user enable --now vaultd.socket vault-session.service
-vaultctl init
+vaultctl setup
 ```
 
-`vaultctl init` sets the store password and prints the recovery code
-once, so write the code down. From here on, programs that use "the
-keyring" use vaultd.
+`setup` finds the keyring that runs now, if there is one, and lists what
+it will change before it asks to go ahead. It imports that keyring,
+keeps it from starting again, starts vaultd in its place and points the
+Flatpak portal at vaultd. If there is no store yet, it creates one: it
+asks for the store password and prints the recovery code once, so write
+the code down. `vaultctl setup --dry-run` only shows the list, and
+`vaultctl setup --undo` puts back everything setup changed.
+[docs/switching.md](docs/switching.md) describes each step, for doing
+them by hand.
+
+From here on, programs that use "the keyring" use vaultd.
+
+### Update
+
+Install the new version the way you installed the old one. The store
+upgrades itself the first time the new core opens it (see
+[Stability](#stability)).
+
+The core and the front end that are running keep the old version until
+they are restarted. The packages remind you of this, and
+`vaultctl doctor` reports it until it is done. Restarting locks the
+store:
+
+```sh
+systemctl --user restart vaultd.service vault-session.service
+```
+
+In system mode, root restarts the core with
+`systemctl restart vaultd@<uid>.service`.
 
 ### Optional setup
 
