@@ -65,11 +65,13 @@ impl Client {
             next_id: 1,
             events: VecDeque::new(),
         };
-        let reply = client.call(Call::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            channel,
-            client: name.to_owned(),
-        }))?;
+        let reply = client
+            .call(Call::Hello(Hello {
+                version: PROTOCOL_VERSION,
+                channel,
+                client: name.to_owned(),
+            }))
+            .map_err(another_install)?;
         let hello = match reply {
             Reply::Hello(hello) => hello,
             other => return Err(unexpected(&other)),
@@ -237,6 +239,29 @@ impl Client {
     }
 }
 
+/// What to do when the core and this program speak different versions of
+/// the protocol. The binaries of one install always agree, so the two come
+/// from different installs, and the usual reason is a core that was
+/// already running when a newer vaultd was installed.
+pub const RESTART_HINT: &str = "The running vaultd and this program come from different \
+    installs, usually because vaultd was started before an upgrade. Restart it, which \
+    locks the store: systemctl --user restart vaultd.service vault-session.service \
+    (in system mode: sudo systemctl restart vaultd@$(id -u).service).";
+
+/// A greeting refused for its protocol version, with what to do about it.
+fn another_install(err: ClientError) -> ClientError {
+    match err {
+        ClientError::Server(mut body)
+            if body.code == crate::ErrorCode::Unsupported
+                && body.msg.starts_with("unsupported protocol version") =>
+        {
+            body.msg = format!("{} {RESTART_HINT}", body.msg);
+            ClientError::Server(body)
+        }
+        other => other,
+    }
+}
+
 /// Error for a reply of the wrong kind.
 pub fn unexpected(reply: &Reply) -> ClientError {
     ClientError::Protocol(format!("unexpected reply: {reply:?}"))
@@ -286,6 +311,36 @@ mod tests {
             (body.code, body.msg.as_str()),
             (ErrorCode::Denied, "go away")
         );
+    }
+
+    #[test]
+    fn a_core_of_another_version_is_said_to_need_a_restart() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let reply = frame::encode(&Response {
+            id: 1,
+            outcome: Outcome::Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "unsupported protocol version 2. This vaultd supports version 3.",
+            )),
+        })
+        .unwrap();
+        frame::send(theirs.as_fd(), &reply, None).unwrap();
+        let body = told(Client::over(ours, "test", Channel::Direct));
+        assert_eq!(body.code, ErrorCode::Unsupported);
+        assert!(body.msg.starts_with("unsupported protocol version 2."));
+        assert!(body.msg.ends_with(RESTART_HINT), "{}", body.msg);
+    }
+
+    #[test]
+    fn other_refusals_are_passed_on_as_they_are() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let reply = frame::encode(&Response {
+            id: 1,
+            outcome: Outcome::Err(ErrorBody::new(ErrorCode::Unsupported, "no")),
+        })
+        .unwrap();
+        frame::send(theirs.as_fd(), &reply, None).unwrap();
+        assert_eq!(told(Client::over(ours, "test", Channel::Direct)).msg, "no");
     }
 
     #[test]
