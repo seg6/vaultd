@@ -43,6 +43,7 @@ cbc = { version = "0.2", features = ["alloc"] }
 ciborium = "0.2"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"
+crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
 # "fast" builds the precomputed tables. Without them the AVX-512 IFMA
 # backend, which target-cpu=native selects on recent CPUs, does not compile.
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
@@ -55,7 +56,6 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 hkdf = "0.13"
 hmac = "0.13"
 libc = "0.2"
-num-bigint = "0.4"
 raw-window-handle = "0.6"
 rpassword = "7.5"
 rusqlite = { version = "0.43", features = ["bundled"] }

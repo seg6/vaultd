@@ -13,10 +13,11 @@
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
+use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
+use crypto_bigint::{Odd, U1024};
 use hkdf::Hkdf;
-use num_bigint::BigUint;
 use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Bytes in the prime, a public key and the padded shared value.
 pub const GROUP_BYTES: usize = 128;
@@ -34,29 +35,63 @@ const PRIME: [u8; GROUP_BYTES] = [
     0x49, 0x28, 0x66, 0x51, 0xec, 0xe6, 0x53, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
+const LIMBS: usize = U1024::LIMBS;
+const TWO: U1024 = U1024::from_u8(2);
+
+/// The group's prime, ready for exponentiation.
+fn group() -> FixedMontyParams<LIMBS> {
+    let prime = Odd::new(U1024::from_be_slice(&PRIME));
+    // The prime is odd, as every prime but 2 is.
+    FixedMontyParams::new_vartime(prime.expect("the prime is odd"))
+}
+
+/// Whether a number is a key of the group: from 2 to the prime less 2.
+fn in_group(number: &U1024) -> bool {
+    let top = U1024::from_be_slice(&PRIME).wrapping_sub(&TWO);
+    *number >= TWO && *number <= top
+}
+
+/// A number as big-endian bytes, all [`GROUP_BYTES`] of them.
+fn padded(number: &U1024) -> Zeroizing<[u8; GROUP_BYTES]> {
+    let mut bytes = Zeroizing::new([0u8; GROUP_BYTES]);
+    let mut encoded = number.to_be_bytes();
+    bytes.copy_from_slice(encoded.as_ref());
+    zeroize::Zeroize::zeroize(&mut encoded);
+    bytes
+}
+
 /// One side's half of an exchange. Used once.
+///
+/// The private half is a fixed-size number that is wiped when the pair is
+/// dropped, and the arithmetic on it takes the same time whatever its
+/// value.
 pub struct Keypair {
-    private: BigUint,
+    private: Zeroizing<U1024>,
     public: Vec<u8>,
 }
 
 impl Keypair {
     pub fn generate() -> Keypair {
-        let prime = BigUint::from_bytes_be(&PRIME);
-        let two = BigUint::from(2u8);
-        let top = &prime - &two;
         let private = loop {
             let mut bytes = Zeroizing::new([0u8; GROUP_BYTES]);
             vaultd_proto::random_bytes(&mut *bytes);
-            let candidate = BigUint::from_bytes_be(&*bytes);
+            let candidate = Zeroizing::new(U1024::from_be_slice(&*bytes));
             // Nearly every draw is in range: the prime starts with 64 one
             // bits.
-            if candidate >= two && candidate <= top {
+            if in_group(&candidate) {
                 break candidate;
             }
         };
-        let public = two.modpow(&private, &prime).to_bytes_be();
-        Keypair { private, public }
+        let public = FixedMontyForm::new(&TWO, &group())
+            .pow(&*private)
+            .retrieve();
+        let bytes = public.to_be_bytes();
+        let bytes: &[u8] = bytes.as_ref();
+        let first = bytes.iter().take_while(|&&byte| byte == 0).count();
+        Keypair {
+            private,
+            public: bytes[first..].to_vec(),
+        }
     }
 
     /// The public key, big-endian without leading zeros, as other
@@ -75,18 +110,20 @@ impl Keypair {
         if peer.is_empty() || peer.len() > GROUP_BYTES {
             return None;
         }
-        let prime = BigUint::from_bytes_be(&PRIME);
-        let peer = BigUint::from_bytes_be(peer);
-        let two = BigUint::from(2u8);
-        if peer < two || peer > &prime - &two {
+        let mut wide = [0u8; GROUP_BYTES];
+        wide[GROUP_BYTES - peer.len()..].copy_from_slice(peer);
+        let peer = U1024::from_be_slice(&wide);
+        if !in_group(&peer) {
             return None;
         }
-        let mut shared = peer.modpow(&self.private, &prime).to_bytes_be();
+        let shared = Zeroizing::new(
+            FixedMontyForm::new(&peer, &group())
+                .pow(&*self.private)
+                .retrieve(),
+        );
         // Every implementation pads the shared value to the size of the
         // prime before deriving the key.
-        let mut padded = Zeroizing::new([0u8; GROUP_BYTES]);
-        padded[GROUP_BYTES - shared.len()..].copy_from_slice(&shared);
-        shared.zeroize();
+        let padded = padded(&shared);
 
         let mut key = Zeroizing::new([0u8; KEY_BYTES]);
         Hkdf::<Sha256>::new(None, &*padded)
@@ -144,6 +181,27 @@ mod tests {
         assert_eq!(a_key.seal(&[7u8; 16]).1.len(), 32);
         assert_eq!(a_key.seal(b"").1.len(), 16);
     }
+
+    /// The exponentiation, checked against Python's `pow` on the same
+    /// numbers.
+    #[test]
+    fn the_numbers_match_another_implementation() {
+        let ours = Keypair {
+            private: Zeroizing::new(U1024::from_be_slice(&unhex(&"0123456789abcdef".repeat(16)))),
+            public: Vec::new(),
+        };
+        let public = FixedMontyForm::new(&TWO, &group())
+            .pow(&*ours.private)
+            .retrieve();
+        assert_eq!(&*padded(&public), &unhex(EXPECTED_PUBLIC)[..]);
+        // The other side's key is 2 to the power 0xdeadbeef.
+        let key = ours.agree(&unhex(PEER_PUBLIC)).unwrap();
+        assert_eq!(key.0.to_vec(), unhex(EXPECTED_SHARED_KEY));
+    }
+
+    const EXPECTED_PUBLIC: &str = "39f9d522d4d35d0235b6fac98b57235cef28b2fb8674469f05b24162e8852efc32fbab3d93aefd6620e6b5e072fccfec59587917efcbf9899a0e2ae9e644661ca0f8da1112cbbd9629e3f89215373eb1586a5a8a1f948e43b85558b265edb6efcd7f48f3a6502af21a7eafcd2289498f2804000ec89333b6883e116ff13c91e0";
+    const PEER_PUBLIC: &str = "29f31e7354d81fc614aefb97d4e6be25ba227cfb3640952126feee2fd8409e4efac6e85efcac433659eb3241a8fd14cdac7521f61beafbdb8bf849cbb7b3b90a1ca97a40458dbe53aca230bb12e6dc4dc682e585880bac9397d752b90ec648959525290afbb056e82880a509a86a0726ffdc1027da9c45265582a0706ac1ae02";
+    const EXPECTED_SHARED_KEY: &str = "d95166e645c045809f170c734aba539d";
 
     #[test]
     fn keys_outside_the_group_are_refused() {

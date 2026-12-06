@@ -11,9 +11,9 @@ description = "Secret Service front end for the vaultd secret store"
 [dependencies]
 aes.workspace = true
 cbc.workspace = true
+crypto-bigint.workspace = true
 hkdf.workspace = true
 libc.workspace = true
-num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
