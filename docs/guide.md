@@ -951,7 +951,7 @@ login. In user mode nothing changes.
 - A request that arrives over the message bus still carries a name that
   a program can borrow.
 
-The [README](../README.md#security-model) lists what each mode gives.
+[security.md](security.md) lists what each mode gives.
 
 ### Backups in system mode
 

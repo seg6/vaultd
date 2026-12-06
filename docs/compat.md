@@ -342,8 +342,8 @@ Package:
 Install check:
 
 - On a fresh install, `vaultctl doctor` names four problems.
-- After the three commands under "Turn it on" in the
-  [README](../README.md), it names none.
+- After `vaultctl setup`, as the
+  [README](../README.md#set-up) describes, it names none.
 - Once the lines for PAM and the portal are added, it reports only "ok".
 
 Memory protection, with the core started by its socket unit:

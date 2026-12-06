@@ -67,7 +67,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
+%doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md docs/design.md docs/stability.md
 # The capability is what makes the kernel start the core closed to other
 # programs of the same user. Its second half gives no user anything: it
 # lets the system's unit hand the core the two capabilities it starts

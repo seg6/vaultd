@@ -70,7 +70,8 @@ install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \
 "$out/vaultctl" completions fish > "$share/fish/vendor_completions.d/vaultctl.fish"
 
 install -Dm644 -t "$share/doc/vaultd" README.md CHANGELOG.md \
-    docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
+    docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md \
+    docs/design.md docs/stability.md
 
 # Into a package, whose install hook does the rest.
 [ -z "$dest" ] || exit 0

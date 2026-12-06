@@ -5,7 +5,7 @@
 //! runs into a limit of its own and everyone else is served as before.
 //! They are not a defence against a user's own program that sets out to
 //! stop the core: that program can spread itself over many processes, and
-//! it can end the core outright, as the README says.
+//! it can end the core outright, as docs/security.md says.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
