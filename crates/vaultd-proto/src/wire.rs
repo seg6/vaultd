@@ -1055,4 +1055,12 @@ pub struct AuditVerifyReply {
     /// Sequence number of the first record whose chain value does not match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_bad: Option<u64>,
+    /// Number of the newest record, or of the last one removed when none
+    /// are left. The chain cannot tell that records were cut from its end;
+    /// the journal's copy, which carries the same numbers, can.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<u64>,
+    /// The store the records belong to, as the journal's copy names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
 }

@@ -70,10 +70,24 @@ impl Audit {
     }
 
     fn append_at(&self, vault: &Vault, record: &AuditRecord, ts: i64) -> Result<()> {
-        self.to_journal(record);
         let Some(key) = vault.audit_key() else {
+            self.to_journal(record, None);
             return Ok(());
         };
+        let written = self.chain_append(vault, key, record, ts);
+        // The journal hears of every record, and is given the number only
+        // of one that is in the chain: a number the store never kept would
+        // read as a record cut from it.
+        let store = vault.store_name();
+        let numbered = match (&written, &store) {
+            (Ok(seq), Some(store)) => Some((store.as_str(), *seq)),
+            _ => None,
+        };
+        self.to_journal(record, numbered);
+        written.map(|_| ())
+    }
+
+    fn chain_append(&self, vault: &Vault, key: &Key, record: &AuditRecord, ts: i64) -> Result<u64> {
         let bytes = encode(record)?;
         let (last, previous) = match vault.db().audit_last()? {
             Some(row) => (row.seq, row.mac),
@@ -86,7 +100,8 @@ impl Audit {
             ts,
             mac: chain(key, previous, seq, ts, &bytes).to_vec(),
             record: bytes.to_vec(),
-        })
+        })?;
+        Ok(seq)
     }
 
     pub fn tail(&self, vault: &Vault, count: u32) -> Result<Vec<AuditEntry>> {
@@ -111,11 +126,15 @@ impl Audit {
             ok: true,
             records: 0,
             first_bad: None,
+            last: None,
+            store: None,
         };
         let Some(key) = vault.audit_key() else {
             return Ok(reply);
         };
         let (pruned, mut previous) = base(vault)?;
+        reply.store = vault.store_name();
+        reply.last = Some(vault.db().audit_last()?.map_or(pruned, |row| row.seq));
         vault.db().audit_walk(|row| {
             let expected = chain(key, &previous, row.seq, row.ts, &row.record);
             if row.seq != pruned + reply.records + 1 || !crypto::mac_eq(&expected, &row.mac) {
@@ -172,7 +191,9 @@ impl Audit {
         Ok(removed)
     }
 
-    fn to_journal(&self, record: &AuditRecord) {
+    /// Sends a copy to the journal. `numbered` is the store and the
+    /// record's number in its chain, for a record the chain kept.
+    fn to_journal(&self, record: &AuditRecord, numbered: Option<(&str, u64)>) {
         let Some((socket, journal)) = &self.journal else {
             return;
         };
@@ -196,6 +217,10 @@ impl Audit {
         field("SYSLOG_IDENTIFIER", "vaultd");
         field("VAULTD_EVENT", &record.event);
         field("VAULTD_OUTCOME", &record.outcome);
+        if let Some((store, seq)) = numbered {
+            field("VAULTD_STORE", store);
+            field("VAULTD_SEQ", &seq.to_string());
+        }
         if let Some(subject) = &record.subject {
             field("VAULTD_SUBJECT_EXE", &subject.exe);
             field("VAULTD_SUBJECT_CLASS", &subject.class.to_string());
@@ -259,7 +284,7 @@ mod tests {
             // More than the kernel queues for one socket anywhere: 10 where
             // nothing raised the limit, 512 on most installed systems.
             for _ in 0..2000 {
-                audit.to_journal(&record("item.read"));
+                audit.to_journal(&record("item.read"), None);
             }
             let _ = done.send(());
         });
@@ -277,7 +302,7 @@ mod tests {
         let journal = UnixDatagram::bind(&path).unwrap();
         let audit = Audit::new(Some(path));
         let fields = |record: &AuditRecord| {
-            audit.to_journal(record);
+            audit.to_journal(record, None);
             let mut buf = [0u8; 4096];
             let n = journal.recv(&mut buf).unwrap();
             String::from_utf8_lossy(&buf[..n]).into_owned()
@@ -297,6 +322,38 @@ mod tests {
         read.notify = true;
         assert!(fields(&read).contains("PRIORITY=4\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_journal_copy_carries_the_numbers_the_chain_gave() {
+        let (dir, vault, _code, _default) = new_vault("audit-numbers");
+        let path = dir.0.join("journal");
+        let journal = UnixDatagram::bind(&path).unwrap();
+        let audit = Audit::new(Some(path));
+        let store = vault.store_name().unwrap();
+        for expected in 1..=2u64 {
+            audit.append(&vault, &record("GetSecret")).unwrap();
+            let mut buf = [0u8; 4096];
+            let n = journal.recv(&mut buf).unwrap();
+            let fields = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                fields.contains(&format!("VAULTD_SEQ={expected}\n")),
+                "{fields}"
+            );
+            assert!(
+                fields.contains(&format!("VAULTD_STORE={store}\n")),
+                "{fields}"
+            );
+        }
+
+        // Cutting the newest record leaves a chain that verifies, and a
+        // last number below the one the journal saw.
+        let raw = Connection::open(dir.0.join("store.db")).unwrap();
+        raw.execute("DELETE FROM audit WHERE seq = 2", []).unwrap();
+        let verdict = audit.verify(&vault).unwrap();
+        assert!(verdict.ok);
+        assert_eq!(verdict.last, Some(1));
+        assert_eq!(verdict.store.as_deref(), Some(store.as_str()));
     }
 
     #[test]

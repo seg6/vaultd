@@ -2,6 +2,7 @@
 
 mod backup;
 mod doctor;
+mod journal;
 mod keyring;
 mod output;
 mod session;
@@ -455,7 +456,13 @@ enum AuditCommand {
         verbose: bool,
     },
     /// Verify that no record was changed or removed
-    Verify,
+    Verify {
+        /// Also compare the log's end with the copy in the journal, which
+        /// shows records cut from the end. In system mode the copy is the
+        /// core's, readable by root and the systemd-journal group
+        #[arg(long)]
+        with_journal: bool,
+    },
 }
 
 fn parse_attr(text: &str) -> std::result::Result<(String, String), String> {
@@ -474,6 +481,44 @@ fn parse_env(text: &str) -> std::result::Result<(String, String), String> {
         return Err("a variable name cannot contain a NUL byte".into());
     }
     Ok((name.to_owned(), item.to_owned()))
+}
+
+/// Compares the end of an intact chain with the journal's copy.
+fn against_journal(verdict: &vaultd_proto::AuditVerifyReply) -> Result<()> {
+    let (Some(store), Some(last)) = (&verdict.store, verdict.last) else {
+        return Err(Failure::new(
+            "the core does not say where its log ends; it is older than this vaultctl",
+        ));
+    };
+    match journal::newest(store) {
+        journal::Witness::Saw(seen) if seen > last => Err(Failure(format!(
+            "the journal saw record {seen}, the log ends at {last}: {} cut from the end",
+            if seen == last + 1 {
+                format!("record {seen} was")
+            } else {
+                format!("records {} to {seen} were", last + 1)
+            }
+        ))),
+        journal::Witness::Saw(seen) if seen == last => {
+            println!("the journal's copy ends at the same record, {last}");
+            Ok(())
+        }
+        journal::Witness::Saw(seen) => {
+            // Records the journal dropped, or sent while it was not running.
+            println!(
+                "the journal's copy ends at record {seen}, before the log's {last}: nothing was cut"
+            );
+            Ok(())
+        }
+        journal::Witness::Nothing => {
+            println!(
+                "the journal holds no records of this store that you can read; \
+                 in system mode they are the core's, readable by root and the systemd-journal group"
+            );
+            Ok(())
+        }
+        journal::Witness::Unavailable(why) => Err(Failure(why)),
+    }
 }
 
 /// Reads the secrets and becomes the command, which finds them in its
@@ -824,22 +869,27 @@ fn run(cli: Cli) -> Result<()> {
                 other => return Err(unexpected(&other).into()),
             }
         }
-        Command::Audit(AuditCommand::Verify) => match session.call(Call::AuditVerify)? {
-            Reply::AuditVerify(verdict) if verdict.ok => {
-                println!(
-                    "{}, chain intact",
-                    output::count(verdict.records as usize, "record")
-                );
+        Command::Audit(AuditCommand::Verify { with_journal }) => {
+            match session.call(Call::AuditVerify)? {
+                Reply::AuditVerify(verdict) if verdict.ok => {
+                    println!(
+                        "{}, chain intact",
+                        output::count(verdict.records as usize, "record")
+                    );
+                    if with_journal {
+                        against_journal(&verdict)?;
+                    }
+                }
+                Reply::AuditVerify(verdict) => {
+                    return Err(Failure(format!(
+                        "audit log broken at record {}, the {} before it are intact",
+                        verdict.first_bad.unwrap_or(0),
+                        output::count(verdict.records as usize, "record")
+                    )));
+                }
+                other => return Err(unexpected(&other).into()),
             }
-            Reply::AuditVerify(verdict) => {
-                return Err(Failure(format!(
-                    "audit log broken at record {}, the {} before it are intact",
-                    verdict.first_bad.unwrap_or(0),
-                    output::count(verdict.records as usize, "record")
-                )));
-            }
-            other => return Err(unexpected(&other).into()),
-        },
+        }
         Command::Run { env, command } => run_with(&mut session, env, command)?,
         Command::Check => backup::check(&mut session)?,
         Command::Doctor { .. } | Command::Completions { .. } | Command::Setup { .. } => {

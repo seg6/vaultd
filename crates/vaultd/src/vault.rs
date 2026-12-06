@@ -280,6 +280,13 @@ impl Vault {
     }
 
     /// Key of the audit chain. Available as soon as the store exists.
+    /// The store's id in hex, as the journal's copy of the audit log names it.
+    pub fn store_name(&self) -> Option<String> {
+        self.store_id
+            .as_ref()
+            .map(|id| vaultd_proto::hex::encode(id))
+    }
+
     pub fn audit_key(&self) -> Option<&Key> {
         self.service.as_ref().map(|s| &s.audit)
     }
