@@ -2,6 +2,7 @@
 
 mod backup;
 mod doctor;
+mod env_file;
 mod journal;
 mod keyring;
 mod output;
@@ -117,15 +118,24 @@ enum Command {
     /// Read and verify the audit log
     #[command(subcommand)]
     Audit(AuditCommand),
-    /// Run a command with secrets in its environment
+    /// Run a command with secrets in its environment or on its input
     ///
     /// Asks for the store password every time, so it does not suit
     /// unattended jobs.
+    #[command(group = clap::ArgGroup::new("secrets").required(true).multiple(true).args(["env", "env_file", "stdin"]))]
     Run {
         /// Set the variable NAME to the secret of ITEM. ITEM is an item id,
         /// or attributes as key=value,key=value
-        #[arg(long = "env", short = 'e', value_name = "NAME=ITEM", value_parser = parse_env, required = true)]
+        #[arg(long = "env", short = 'e', value_name = "NAME=ITEM", value_parser = parse_env)]
         env: Vec<(String, String)>,
+        /// Set the variables in FILE, one NAME=VALUE to a line. A value
+        /// vault:ITEM is the secret of ITEM; any other is set as written.
+        /// The file holds no secrets, so it can be kept with the project
+        #[arg(long = "env-file", value_name = "FILE")]
+        env_file: Vec<PathBuf>,
+        /// Give the command the secret of ITEM on its standard input
+        #[arg(long, value_name = "ITEM")]
+        stdin: Option<String>,
         /// The command and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
@@ -526,7 +536,8 @@ fn against_journal(verdict: &vaultd_proto::AuditVerifyReply) -> Result<()> {
 /// could read them, and not in a file.
 fn run_with(
     session: &mut Session,
-    env: Vec<(String, String)>,
+    vars: Vec<(String, env_file::Value)>,
+    stdin: Option<String>,
     command: Vec<std::ffi::OsString>,
 ) -> Result<()> {
     use std::os::unix::ffi::OsStringExt;
@@ -542,34 +553,27 @@ fn run_with(
     child.args(args);
     // Every item is found before any secret is read: a name that is
     // wrong reads nothing.
-    let mut wanted = Vec::new();
-    for (name, item) in env {
-        let id = if item.contains('=') {
-            let attrs = item
-                .split(',')
-                .map(parse_attr)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(Failure)?;
-            let found = items(session.call(Call::Search(Search {
-                attrs: attr_map(attrs),
-                collection: None,
-            }))?)?;
-            match found.as_slice() {
-                [one] => one.id,
-                [] => return Err(Failure(format!("{name}: no item matches these attributes"))),
-                many => {
-                    return Err(Failure(format!(
-                        "{name}: {} items match these attributes. Use an item id instead.",
-                        many.len()
-                    )));
-                }
+    // Where each secret goes: a variable, or the input when unnamed.
+    let mut wanted: Vec<(Option<String>, Id)> = Vec::new();
+    for (name, value) in vars {
+        match value {
+            env_file::Value::Plain(text) => {
+                // The last value given for a name is the one it gets.
+                wanted.retain(|(target, _)| target.as_deref() != Some(name.as_str()));
+                child.env(&name, text);
             }
-        } else {
-            item_id(session, &item)?
-        };
-        wanted.push((name, id));
+            env_file::Value::Item(item) => {
+                let id = find_item(session, &name, &item)?;
+                wanted.retain(|(target, _)| target.as_deref() != Some(name.as_str()));
+                wanted.push((Some(name), id));
+            }
+        }
     }
-    for (name, id) in wanted {
+    if let Some(item) = &stdin {
+        let id = find_item(session, "--stdin", item)?;
+        wanted.push((None, id));
+    }
+    for (target, id) in wanted {
         let command = named.clone();
         let reply = session.call_fresh(
             || {
@@ -583,21 +587,85 @@ fn run_with(
         let Reply::Secret(reply) = reply else {
             return Err(unexpected(&reply).into());
         };
-        if reply.secret.expose().contains(&0) {
+        let secret = reply.secret.expose();
+        let Some(name) = target else {
+            child.stdin(secret_pipe(secret)?);
+            continue;
+        };
+        if secret.contains(&0) {
             return Err(Failure(format!(
                 "{name}: the secret contains a NUL byte and cannot be an environment variable"
             )));
         }
-        child.env(
-            name,
-            std::ffi::OsString::from_vec(reply.secret.expose().to_vec()),
-        );
+        child.env(name, std::ffi::OsString::from_vec(secret.to_vec()));
     }
     let err = child.exec();
     Err(Failure(format!(
         "cannot run {named}: {}",
         output::os_error(&err)
     )))
+}
+
+/// A pipe that holds the whole secret, for the command to read on its
+/// input. It is written before the command starts and closed, so the
+/// command reads the secret and then the end of its input, and nothing
+/// stays behind to feed it.
+fn secret_pipe(secret: &[u8]) -> Result<std::process::Stdio> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    let (reader, mut writer) = std::io::pipe()
+        .map_err(|e| Failure(format!("cannot make a pipe: {}", output::os_error(&e))))?;
+    // A pipe holds 64 KiB unless asked for more. Writing past what it
+    // holds would wait for a reader that has not started.
+    if secret.len() > 65536 {
+        // SAFETY: fcntl on a pipe this function owns.
+        let size = unsafe {
+            libc::fcntl(
+                writer.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                secret.len() as libc::c_int,
+            )
+        };
+        if size < 0 || (size as usize) < secret.len() {
+            return Err(Failure::new(
+                "the secret is larger than a pipe can hold; see /proc/sys/fs/pipe-max-size",
+            ));
+        }
+    }
+    writer.write_all(secret).map_err(|e| {
+        Failure(format!(
+            "cannot write the secret to the pipe: {}",
+            output::os_error(&e)
+        ))
+    })?;
+    drop(writer);
+    Ok(reader.into())
+}
+
+/// The item a reference names: an item id, or attributes as
+/// key=value,key=value that exactly one item has.
+fn find_item(session: &mut Session, name: &str, item: &str) -> Result<Id> {
+    if !item.contains('=') {
+        return item_id(session, item);
+    }
+    let attrs = item
+        .split(',')
+        .map(parse_attr)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(Failure)?;
+    let found = items(session.call(Call::Search(Search {
+        attrs: attr_map(attrs),
+        collection: None,
+    }))?)?;
+    match found.as_slice() {
+        [one] => Ok(one.id),
+        [] => Err(Failure(format!("{name}: no item matches these attributes"))),
+        many => Err(Failure(format!(
+            "{name}: {} items match these attributes. Use an item id instead.",
+            many.len()
+        ))),
+    }
 }
 
 fn attr_map(pairs: Vec<(String, String)>) -> Attrs {
@@ -890,7 +958,29 @@ fn run(cli: Cli) -> Result<()> {
                 other => return Err(unexpected(&other).into()),
             }
         }
-        Command::Run { env, command } => run_with(&mut session, env, command)?,
+        Command::Run {
+            env,
+            env_file,
+            stdin,
+            command,
+        } => {
+            let mut vars = Vec::new();
+            for file in &env_file {
+                let text = std::fs::read_to_string(file).map_err(|e| {
+                    Failure(format!("{}: {}", file.display(), output::os_error(&e)))
+                })?;
+                vars.extend(
+                    env_file::parse(&text)
+                        .map_err(|e| Failure(format!("{}: {e}", file.display())))?,
+                );
+            }
+            // The command line has the last word over a file.
+            vars.extend(
+                env.into_iter()
+                    .map(|(name, item)| (name, env_file::Value::Item(item))),
+            );
+            run_with(&mut session, vars, stdin, command)?
+        }
         Command::Check => backup::check(&mut session)?,
         Command::Doctor { .. } | Command::Completions { .. } | Command::Setup { .. } => {
             unreachable!("handled before the core was reached")

@@ -799,6 +799,61 @@ fn a_command_is_started_with_secrets_in_its_environment() {
     assert_eq!(reads, 2, "{log}");
 }
 
+#[test]
+fn a_command_gets_variables_from_a_file_and_a_secret_on_its_input() {
+    let daemon = Daemon::start("run-file");
+    daemon.init();
+    let token = daemon.add("token", &["service=forge"], "s3cr3t-token");
+    daemon.add("database", &["service=db", "user=app"], "hunter2");
+    let file = daemon.dir.join("app.env");
+    std::fs::write(
+        &file,
+        format!(
+            "# kept with the project: no secrets in it\n\
+             HOST=db.example\n\
+             export DB=\"vault:service=db,user=app\"\n\
+             TOKEN=vault:{token}\n\
+             OVERRIDDEN=from the file\n"
+        ),
+    )
+    .unwrap();
+    let script = r#"printf '%s|%s|%s|%s|' "$HOST" "$DB" "$TOKEN" "$OVERRIDDEN"; cat"#;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args(["--password-fd", "0", "run", "--env-file"])
+        .arg(&file)
+        .args(["-e", &format!("OVERRIDDEN={token}")])
+        .args(["--stdin", "service=db,user=app", "--", "sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"pw\n").unwrap();
+    let ran = child.wait_with_output().unwrap();
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    // The command line has the last word, and the input ends after the
+    // secret: `cat` finished.
+    assert_eq!(
+        String::from_utf8(ran.stdout).unwrap(),
+        "db.example|hunter2|s3cr3t-token|s3cr3t-token|hunter2"
+    );
+
+    // A file with a mistake starts nothing, and says where it is.
+    std::fs::write(&file, "HOST=db.example\nnot a variable\n").unwrap();
+    let bad = daemon.run(
+        &["run", "--env-file", file.to_str().unwrap(), "--", "true"],
+        "",
+    );
+    assert!(!bad.ok);
+    assert!(bad.stderr.contains("line 2"), "{}", bad.stderr);
+}
+
 /// The short id on the line of a listing that has this label.
 fn first_word(listing: &str, label: &str) -> String {
     let line = listing
