@@ -1,0 +1,73 @@
+# Maintainer: seg6 <hi@seg6.space>
+#
+# The newest commit on main, fetched from the repository. This is the file
+# for the AUR, where an AUR helper rebuilds it when main moves:
+#
+#     paru -S vaultd-git        # or yay, or makepkg -si in a copy of this directory
+#
+# To build the checkout you are in, with what is in its working tree, use
+# ../git/PKGBUILD. For a release, use ../PKGBUILD.
+
+pkgname=vaultd-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A secret store for the desktop that knows which program is asking"
+arch=('x86_64' 'aarch64')
+url="https://github.com/seg6/vaultd"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'procps-ng' 'util-linux')
+makedepends=('cargo' 'pkgconf' 'git')
+optdepends=(
+    'wayland: the consent prompt on Wayland'
+    'libglvnd: the consent prompt'
+    'xdg-desktop-portal: keys for sandboxed programs'
+)
+provides=("vaultd=$pkgver" 'org.freedesktop.secrets')
+conflicts=('vaultd')
+install=vaultd.install
+# SQLite is compiled in from C. With makepkg's link-time optimisation its
+# objects are not ones the Rust build can link.
+options=('!lto')
+source=("vaultd::git+$url.git#branch=main")
+sha256sums=('SKIP')
+
+# The same for every step, so the tests reuse what the build made.
+_env() {
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+}
+
+pkgver() {
+    cd vaultd
+    local version
+    version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd vaultd
+    _env
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd vaultd
+    _env
+    # dist/cargo.sh keeps the directories of the machine this is built on
+    # out of the binaries.
+    dist/cargo.sh build --frozen --release
+}
+
+check() {
+    cd vaultd
+    _env
+    # The tests of the core and the protocol. The others want a message
+    # bus, a PAM stack and a display of their own.
+    dist/cargo.sh test --frozen --release -p vaultd-proto -p vaultd --lib
+}
+
+package() {
+    cd vaultd
+    DESTDIR="$pkgdir" CARGO_TARGET_DIR=target dist/install.sh
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
