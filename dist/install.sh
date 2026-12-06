@@ -2,13 +2,18 @@
 # Installs what `dist/cargo.sh build --release` made, and the files that
 # go with it. The packages in dist/ call this; by hand it is, as root:
 #
-#     dist/install.sh &&
-#         setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
+#     dist/install.sh
 #
-# The first half of what setcap is given makes the kernel start the core
-# closed to other programs of the same user. The second half gives no
-# user anything: it lets the system's unit hand the core the two
-# capabilities it starts with when the system keeps a user's store.
+# Without DESTDIR it also gives the core its file capability, which a
+# package's install hook does otherwise:
+#
+#     setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' /usr/bin/vaultd
+#
+# The first half of that makes the kernel start the core closed to other
+# programs of the same user. The second half gives no user anything: it
+# lets the system's unit hand the core the two capabilities it starts with
+# when the system keeps a user's store. dist/uninstall.sh takes away what
+# this puts in place.
 #
 # DESTDIR  where the system's root is, when it is not /
 # PREFIX   /usr unless said otherwise
@@ -66,3 +71,18 @@ install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \
 
 install -Dm644 -t "$share/doc/vaultd" README.md CHANGELOG.md \
     docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
+
+# Into a package, whose install hook does the rest.
+[ -z "$dest" ] || exit 0
+
+if ! setcap 'cap_ipc_lock=ep cap_setuid,cap_setgid=ei' "$prefix/bin/vaultd"; then
+    echo "install.sh: could not set the file capability on $prefix/bin/vaultd;" >&2
+    echo "install.sh: the core will not start from its unit until it is set" >&2
+fi
+# What runs keeps running the old programs until it is restarted.
+if pgrep -x 'vaultd|vault-session' > /dev/null 2>&1; then
+    echo "install.sh: the running vaultd is the old version until it is restarted."
+    echo "install.sh: each user who runs it, at a convenient time (this locks the store):"
+    echo "install.sh:     systemctl --user restart vaultd.service vault-session.service"
+    echo "install.sh: in system mode: systemctl restart 'vaultd@*.service'"
+fi

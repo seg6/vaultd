@@ -53,6 +53,18 @@ export CARGO_TARGET_DIR=target
 # a PAM stack and a display of their own.
 dist/cargo.sh test --locked --release -p vaultd-proto -p vaultd --lib
 
+# On an upgrade, what runs keeps running the old programs until it is
+# restarted. Restarting locks the store, so it is left to each user.
+%post
+if [ "$1" -gt 1 ] && pgrep -x 'vaultd|vault-session' >/dev/null 2>&1; then
+    cat <<'MSG'
+vaultd: the running vaultd is the old version until it is restarted.
+vaultd: each user who runs it, at a convenient time (this locks the store):
+vaultd:     systemctl --user restart vaultd.service vault-session.service
+vaultd: in system mode, as root: systemctl restart 'vaultd@*.service'
+MSG
+fi
+
 %files
 %license LICENSE
 %doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/backup.md docs/compat.md docs/design.md
