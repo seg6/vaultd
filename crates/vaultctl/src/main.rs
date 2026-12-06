@@ -5,6 +5,7 @@ mod doctor;
 mod keyring;
 mod output;
 mod session;
+mod setup;
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
@@ -134,6 +135,31 @@ enum Command {
     Completions {
         /// The shell to write completions for
         shell: clap_complete::Shell,
+    },
+    /// Make vaultd the session's keyring, or with --undo put back what
+    /// setup changed
+    ///
+    /// Imports the keyring that provides the Secret Service now, stops it
+    /// from starting again, starts vaultd in its place and points the
+    /// Flatpak portal at vaultd. It shows what it will change and asks
+    /// first. What needs root it only explains.
+    Setup {
+        /// Reverse what earlier runs of setup changed
+        #[arg(long, conflicts_with_all = ["dry_run", "skip_import", "allow_known"])]
+        undo: bool,
+        /// Show what would change, and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Go ahead without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Leave the current keyring's items where they are
+        #[arg(long)]
+        skip_import: bool,
+        /// Grant known browsers access to their own imported keys without
+        /// asking about each one
+        #[arg(long)]
+        allow_known: bool,
     },
     /// Check the installation and report problems
     Doctor {
@@ -668,6 +694,32 @@ fn run(cli: Cli) -> Result<()> {
         Command::Doctor { bus, verbose } => {
             return doctor::run(&socket, bus.as_deref(), *verbose);
         }
+        Command::Setup {
+            undo: true, yes, ..
+        } => return setup::undo(*yes),
+        Command::Setup {
+            dry_run,
+            yes,
+            skip_import,
+            allow_known,
+            ..
+        } => {
+            if cli.owner.is_some() {
+                return Err(Failure::new(
+                    "setup is run by the user whose keyring it sets up, without --owner",
+                ));
+            }
+            return setup::run(
+                &socket,
+                setup::Options {
+                    assume_yes: *yes,
+                    dry_run: *dry_run,
+                    skip_import: *skip_import,
+                    allow_known: *allow_known,
+                    password_fd: cli.password_fd,
+                },
+            );
+        }
         Command::Completions { shell } => {
             let mut command = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(*shell, &mut command, "vaultctl", &mut io::stdout());
@@ -790,7 +842,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Run { env, command } => run_with(&mut session, env, command)?,
         Command::Check => backup::check(&mut session)?,
-        Command::Doctor { .. } | Command::Completions { .. } => {
+        Command::Doctor { .. } | Command::Completions { .. } | Command::Setup { .. } => {
             unreachable!("handled before the core was reached")
         }
         Command::Export {

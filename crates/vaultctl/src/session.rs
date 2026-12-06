@@ -268,6 +268,17 @@ impl Session {
         Ok(())
     }
 
+    /// Presents a password this program already has, such as the one a
+    /// store was just created with, so that nothing asks for it again.
+    pub fn present(&mut self, password: Secret) -> Result<()> {
+        self.client.call(Call::Authenticate(Authenticate {
+            password: copy(&password),
+        }))?;
+        self.elevated = true;
+        self.presented = Some(password);
+        Ok(())
+    }
+
     /// The store password, asking for it if it was not presented yet.
     pub fn store_password(&mut self) -> Result<Secret> {
         self.elevate()?;
