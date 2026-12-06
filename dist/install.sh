@@ -30,7 +30,7 @@ share=$dest$prefix/share
 
 install -Dm755 -t "$dest$prefix/bin" \
     "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" \
-    "$out/git-credential-vaultd" \
+    "$out/git-credential-vaultd" "$out/docker-credential-vaultd" \
     dist/vaultd-system
 install -Dm755 "$out/libpam_vaultd.so" "$dest$pamdir/pam_vaultd.so"
 
@@ -60,7 +60,7 @@ install -Dm644 -t "$share/vaultd" \
 
 install -Dm644 -t "$share/man/man1" \
     man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1 \
-    man/git-credential-vaultd.1
+    man/git-credential-vaultd.1 man/docker-credential-vaultd.1
 install -Dm644 -t "$share/man/man8" man/pam_vaultd.8 man/vaultd-system.8
 
 install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \

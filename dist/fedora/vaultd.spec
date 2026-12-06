@@ -80,6 +80,7 @@ fi
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt
 %{_bindir}/git-credential-vaultd
+%{_bindir}/docker-credential-vaultd
 %{_libdir}/security/pam_vaultd.so
 %{_userunitdir}/vaultd.socket
 %{_userunitdir}/vaultd.service
@@ -92,6 +93,7 @@ fi
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
 %{_mandir}/man1/git-credential-vaultd.1*
+%{_mandir}/man1/docker-credential-vaultd.1*
 %{_mandir}/man8/pam_vaultd.8*
 %{_mandir}/man8/vaultd-system.8*
 %{_datadir}/bash-completion/completions/vaultctl

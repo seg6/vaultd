@@ -39,7 +39,7 @@ if [ -z "$dest" ] && [ -d /var/lib/vaultd ] &&
     exit 1
 fi
 
-for name in vaultd vaultctl vault-session vault-prompt git-credential-vaultd vaultd-system; do
+for name in vaultd vaultctl vault-session vault-prompt git-credential-vaultd docker-credential-vaultd vaultd-system; do
     rm -f "$dest$prefix/bin/$name"
 done
 rm -f "$dest$pamdir/pam_vaultd.so"
@@ -55,7 +55,7 @@ rm -f "$share/xdg-desktop-portal/portals/vaultd.portal"
 
 rm -rf "$share/vaultd" "$share/doc/vaultd"
 
-for page in vaultd vaultctl vault-session vault-prompt git-credential-vaultd; do
+for page in vaultd vaultctl vault-session vault-prompt git-credential-vaultd docker-credential-vaultd; do
     rm -f "$share/man/man1/$page.1"
 done
 rm -f "$share/man/man8/pam_vaultd.8" "$share/man/man8/vaultd-system.8"

@@ -52,6 +52,7 @@ Arch (CachyOS) with dbus-daemon 1.16.4 and sway.
 | OpenSSH | 10.6 | The core's SSH agent | Works | Ed25519 keys only. RSA keys are refused |
 | git commit signing with an SSH key | git 2.56.1 | The core's SSH agent | Works | One prompt, then none |
 | git over HTTPS | git 2.56.1 | git-credential-vaultd | Works | Not tested against a real forge |
+| Docker registry logins | Docker 29.10.1 | docker-credential-vaultd | Works | Tested against a local registry, not a public one |
 
 ### secret-tool
 
@@ -274,6 +275,22 @@ Any other program that asks the core for the item is told that it needs
 consent. The helper was not tested against a real forge.
 
 Tests: `crates/git-credential-vaultd/tests/git.rs`.
+
+### docker-credential-vaultd
+
+The tests run the helper the way Docker runs it, with the protocol's
+input and output, against a core: a login is stored, read, listed,
+replaced and erased, a registry with nothing stored is reported in the
+words Docker looks for, and an item another program stored under the
+same attributes is not handed out.
+
+It was also tested with Docker 29.10.1 against a local registry that
+asks for a password. `docker login` stored the login in the store and
+left only an empty entry for the registry in `config.json`, the helper's
+`list` and `get` gave it back, and `docker logout` erased it. Podman and
+Skopeo were not tested.
+
+Tests: `crates/docker-credential-vaultd/tests/docker.rs`.
 
 ## Distributions and desktops
 
@@ -967,6 +984,7 @@ same order, but dbus-broker was not tested for this.
 | KDE's own programs against `vault-session --kwallet` | |
 | `gh auth login` | Reading a token with `gh auth token` works |
 | git-credential-vaultd against a real forge | |
+| docker-credential-vaultd with a public registry, Podman or Skopeo | Docker was tested against a local registry |
 | openSUSE | Nothing was installed there. Its package database format is read. See [Package databases](#package-databases) |
 | Hyprland, niri and compositors other than sway and labwc | |
 | Xfce and X11 desktops other than Plasma's | |
