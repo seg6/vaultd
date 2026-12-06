@@ -992,6 +992,8 @@ fn clients_say_why_a_request_was_refused() {
         |_| {},
     );
     rig.orphan("Bank", "0000");
+    // One prompt for each client that is installed and ran.
+    let mut asked = 0;
 
     if installed("secret-tool") {
         let lookup = || {
@@ -1010,6 +1012,7 @@ fn clients_say_why_a_request_was_refused() {
             said.starts_with("secret-tool: the last request was declined. Try again in "),
             "{said}"
         );
+        asked += 1;
     } else {
         eprintln!("skipped: secret-tool is not installed");
     }
@@ -1035,10 +1038,11 @@ fn clients_say_why_a_request_was_refused() {
         assert!(!refused.status.success(), "{refused:?}");
         let said = String::from_utf8_lossy(&refused.stderr);
         assert!(said.contains("the last request was declined."), "{said}");
+        asked += 1;
     } else {
         eprintln!("skipped: python3 with secretstorage is not installed");
     }
-    assert_eq!(rig.stub.seen().len(), 2);
+    assert_eq!(rig.stub.seen().len(), asked);
 }
 
 #[test]
