@@ -383,12 +383,68 @@ fn has_capability(file: &Path) -> bool {
     size > 0
 }
 
-/// The vaultd binary, which is installed next to this program.
-fn installed_vaultd() -> Option<PathBuf> {
+/// A program of this install, which is installed next to this program.
+pub(crate) fn installed(name: &str) -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join("vaultd")))
+        .and_then(|exe| Some(exe.parent()?.join(name)))
         .filter(|path| path.is_file())
+}
+
+/// The vaultd binary, which is installed next to this program.
+fn installed_vaultd() -> Option<PathBuf> {
+    installed("vaultd")
+}
+
+/// When a process started, in seconds since the epoch. `/proc/<pid>/stat`
+/// can be read for any process, including one closed to its own user, so
+/// this works for the core in either mode.
+fn started_at(pid: u32) -> Option<f64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let boot = fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    started_in(&stat, boot, u64::try_from(ticks).ok().filter(|t| *t > 0)?)
+}
+
+/// The start time in a line of `/proc/<pid>/stat`, given when the machine
+/// booted and how many clock ticks make a second.
+fn started_in(stat: &str, boot: u64, ticks: u64) -> Option<f64> {
+    // The program's name comes second, in parentheses, and can itself hold
+    // spaces and parentheses. The start time is the 22nd field, the 20th
+    // after the name.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    let start: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    Some(boot as f64 + start as f64 / ticks as f64)
+}
+
+/// When a file was last put in place: its inode change time, which an
+/// install sets and no archive can carry over, unlike the change time of
+/// its contents. Setting its capabilities counts too.
+fn installed_at(file: &Path) -> Option<f64> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(file).ok()?;
+    Some(meta.ctime() as f64 + meta.ctime_nsec() as f64 / 1e9)
+}
+
+/// Whether `file` was installed after the process `pid` started, so that
+/// the process still runs what was there before. The boot time is known
+/// to the second, which the margin allows for.
+fn runs_older(pid: u32, file: &Path) -> bool {
+    match (started_at(pid), installed_at(file)) {
+        (Some(started), Some(installed)) => newer(installed, started),
+        _ => false,
+    }
+}
+
+fn newer(installed: f64, started: f64) -> bool {
+    installed > started + 2.0
 }
 
 /// The command that gives the binary its file capabilities.
@@ -428,7 +484,7 @@ fn capability(report: &mut Report) {
     }
 }
 
-fn uid() -> u32 {
+pub(crate) fn uid() -> u32 {
     // SAFETY: getuid cannot fail and has no preconditions.
     unsafe { libc::getuid() }
 }
@@ -510,6 +566,21 @@ fn core(report: &mut Report, socket: &Path) -> bool {
     } else {
         report.ok(format!("user mode, vaultd runs as uid {}", uid()));
     }
+    if let (Some(pid), Some(vaultd)) = (pid, installed_vaultd())
+        && runs_older(pid, &vaultd)
+    {
+        report.problem_fix(
+            format!("started before {} was installed", vaultd.display()),
+            "vaultd keeps running the program it was started from, so an upgrade takes \
+             effect only once it is restarted. Until then, programs of the new install \
+             may refuse to talk to it. Restarting locks the store.",
+            if system {
+                Fix::AsRoot(format!("systemctl restart vaultd@{}.service", uid()))
+            } else {
+                Fix::Run("systemctl --user restart vaultd.service".to_owned())
+            },
+        );
+    }
     let Some(pid) = pid else {
         report.note(
             "could not check whether other programs can read vaultd's memory",
@@ -580,14 +651,14 @@ fn files(report: &mut Report) {
 
 /// One file that tells the bus whom to start for a name.
 #[derive(Debug, PartialEq)]
-struct Activation {
-    file: PathBuf,
-    exec: String,
+pub(crate) struct Activation {
+    pub(crate) file: PathBuf,
+    pub(crate) exec: String,
 }
 
 /// The file the bus goes by for `name`: the first directory that has one
 /// wins, and within a directory the file named after the name.
-fn activation(dirs: &[PathBuf], name: &str) -> Option<Activation> {
+pub(crate) fn activation(dirs: &[PathBuf], name: &str) -> Option<Activation> {
     let read = |file: &Path| -> Option<Activation> {
         let text = fs::read_to_string(file).ok()?;
         let key = |key: &str| {
@@ -615,13 +686,13 @@ fn activation(dirs: &[PathBuf], name: &str) -> Option<Activation> {
     })
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
-fn env_paths(name: &str, default: &str) -> Vec<PathBuf> {
+pub(crate) fn env_paths(name: &str, default: &str) -> Vec<PathBuf> {
     let value = std::env::var(name)
         .ok()
         .filter(|value| !value.is_empty())
@@ -629,13 +700,13 @@ fn env_paths(name: &str, default: &str) -> Vec<PathBuf> {
     value.split(':').map(PathBuf::from).collect()
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     env_path("HOME").unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// The directories the session bus reads its service files from, in the
 /// order it goes by.
-fn service_dirs() -> Vec<PathBuf> {
+pub(crate) fn service_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     dirs.extend(env_path("XDG_RUNTIME_DIR"));
     dirs.push(env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")));
@@ -666,7 +737,26 @@ fn bus(report: &mut Report, address: Option<&str>) {
     }
     match vault_session::import::holder(&bus) {
         Some(holder) if holder.ours() => {
-            report.ok(format!("{NAME} is provided by {}", holder.name()));
+            let replaced = holder
+                .program
+                .as_deref()
+                .is_some_and(|program| program.ends_with(" (deleted)"));
+            let older = holder.pid.is_some_and(|pid| {
+                installed("vault-session").is_some_and(|file| runs_older(pid, &file))
+            });
+            if replaced || older {
+                report.problem_fix(
+                    format!(
+                        "{NAME} is provided by a vault-session started before the \
+                         installed one"
+                    ),
+                    "It keeps running the program it was started from, so an upgrade \
+                     takes effect only once it is restarted.",
+                    Fix::Run(format!("systemctl --user restart {FRONT}")),
+                );
+            } else {
+                report.ok(format!("{NAME} is provided by {}", holder.name()));
+            }
         }
         Some(holder) => report.problem(
             format!("{NAME} is provided by {}", holder.name()),
@@ -822,7 +912,7 @@ fn kwallet(report: &mut Report, names: &[KWalletName]) {
     }
 }
 
-fn is_vault_session(exec: &str) -> bool {
+pub(crate) fn is_vault_session(exec: &str) -> bool {
     exec.split_whitespace()
         .next()
         .and_then(|program| Path::new(program).file_name())
@@ -1028,7 +1118,10 @@ fn prompter(report: &mut Report) {
 /// Which portal backends a configuration names for the Secret portal, and
 /// the file that says so: the first file found, as the portal reads one
 /// file and no other.
-fn secret_portal(dirs: &[PathBuf], desktops: &[String]) -> Option<(PathBuf, Vec<String>)> {
+pub(crate) fn secret_portal(
+    dirs: &[PathBuf],
+    desktops: &[String],
+) -> Option<(PathBuf, Vec<String>)> {
     let file = dirs.iter().find_map(|dir| {
         desktops
             .iter()
@@ -1176,6 +1269,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_processs_start_is_read_past_a_name_with_spaces_and_parentheses() {
+        // pid, name, state, then fields 4 to 21, then the start time.
+        let stat = "4242 (a (b) c) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 \
+                    250 12345678 300 18446744073709551615";
+        assert_eq!(started_in(stat, 1_000_000, 100), Some(1_000_002.5));
+        assert_eq!(started_in("4242 (cut short) S 1", 1_000_000, 100), None);
+        assert_eq!(started_in("no name at all", 1_000_000, 100), None);
+    }
+
+    #[test]
+    fn this_process_started_before_now_and_after_boot() {
+        let started = started_at(std::process::id()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        assert!(started <= now + 1.0, "{started} {now}");
+        assert!(started > now - 24.0 * 3600.0 * 365.0, "{started} {now}");
+    }
+
+    #[test]
+    fn a_file_counts_as_newer_only_past_the_margin() {
+        assert!(newer(1003.0, 1000.0));
+        assert!(!newer(1001.5, 1000.0));
+        assert!(!newer(900.0, 1000.0));
     }
 
     #[test]
