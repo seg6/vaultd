@@ -145,6 +145,7 @@ the user.
 | `vaultd` | user, or a system user that belongs to the store (section 12) | yes | `store.db`, `service.key` | implemented |
 | `vaultctl` | user | no | none | implemented |
 | `git-credential-vaultd` | user | no | none | implemented |
+| `docker-credential-vaultd` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
@@ -603,6 +604,8 @@ other connections.
 | `Locked`, `Unlocked` | Connections that sent `Subscribe`. |
 | `ItemCreated`, `ItemChanged`, `ItemDeleted` | Connections that sent `Subscribe`. |
 | `CollectionCreated`, `CollectionChanged`, `CollectionDeleted` | Connections that sent `Subscribe`. |
+| `PromptWanted` | Connections that sent `Subscribe`, when the core cannot start a prompt itself. |
+| `Alert` | Connections that sent `Subscribe`. A record to show the user now, with the labels that may be shown (section 9). |
 
 The core queues events per connection, and each connection's thread
 writes its events between responses, so a client that stops reading
@@ -1214,13 +1217,50 @@ to forge it, and there the journal copy is the stronger record.
 
 `AuditVerify` checks the records that are present. It cannot tell that
 records were cut off the end, or that the starting point in
-`meta.audit_base` was moved forward. Detecting either takes a comparison
-of the audit log with the journal.
+`meta.audit_base` was moved forward.
+
+The journal copy of a record the chain kept carries its number,
+`VAULTD_SEQ`, and the store's id, `VAULTD_STORE`. `AuditVerify` also
+returns the number of the newest record, or of the last one removed when
+none are left, and the store's id. `vaultctl audit verify --with-journal`
+asks journalctl for the highest number the journal holds for the store.
+A number beyond the end of the log is a record that was cut from it.
+A journal that ends earlier lost records, or was not running, and
+proves nothing either way. A starting point moved forward still does
+not show.
+
+In system mode the journal copy is written by the core's own user, so
+only root and members of `systemd-journal` can read it.
 
 ### Notification
 
-`notify` on a rule marks the record. Nothing is shown on the desktop
-yet.
+`notify` on a rule marks the record, and the core sends the record to
+the connections that subscribed, as an `Alert` event. `vault-session`
+shows it through `org.freedesktop.Notifications`, without waiting for a
+reply, so a slow or missing notification daemon holds nothing up.
+
+The same alert, meaning the same program, event, outcome and items, is
+not sent again within ten minutes. A script under a `notify` rule that
+reads its secret every minute gives one notification.
+
+An alert carries the labels of its items and collection only where they
+are plain text in the store, in an `open` collection. A desktop keeps
+its notifications in a history that no key protects. Other items are
+named by their short id.
+
+### Sweeps
+
+A program that reads many different secrets in a short time is
+collecting them, whether or not each read was allowed. When one program
+is released 10 distinct items within 60 seconds, the core writes a
+`Sweep` record with outcome `alarm`, naming those items, and sends it as
+an alert, marked critical. The same program raises no second alarm
+until a minute has passed without one.
+
+A program is known here by its app id when it has one, and by its
+executable otherwise, so a script that starts a new `secret-tool` for
+each read is still one program. The core follows at most 256 programs
+at a time and forgets those idle for a minute first.
 
 ### Retention
 
@@ -1240,9 +1280,6 @@ a record of the removal.
 ### Planned
 
 - Alarms for decoy items.
-- Alarms for sweeps, where one subject reads many distinct secrets in a
-  short time.
-- Desktop notifications.
 
 ## 10. Secret Service front end
 
@@ -1986,6 +2023,22 @@ standing.
 The helper is worth what `git-credential-libsecret` through the front
 end is worth, without the message bus in between. Any program can run
 git, or the helper, and be given a password git stored.
+
+### 13.3 Docker's credential helper
+
+`docker-credential-vaultd` speaks the protocol of Docker's credential
+helpers, which Podman, Buildah and Skopeo share, on the direct channel.
+It is built the way the git helper is: it answers only about items it
+stored, one for each registry, in the default collection, with
+`service=docker`, `server` and `username` as attributes. Storing a login
+removes the helper's earlier one for the same registry.
+
+It differs from the git helper where Docker differs from git. Docker
+has no other place to put a login and no way to ask the user, so
+`store`, `get` and `erase` ask for a locked store to be unlocked, where
+git's `store` gives up. `list` does not: tools run it unasked.
+
+It is worth what the git helper is worth.
 
 What the helper does give is that the passwords are in no file, the
 store has to be open, and every read is in the audit log. Where the

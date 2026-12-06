@@ -24,9 +24,14 @@ below.
   write to loaded into it, as with `LD_PRELOAD`, loses its identity and
   is asked every time.
 - An audit log of every decision. A record that was changed or taken out
-  of the middle shows in `vaultctl audit verify`.
+  of the middle shows in `vaultctl audit verify`, and one cut from the
+  end shows with `--with-journal`, which compares the log with the
+  journal's numbered copy.
 - `vault-session`, the freedesktop.org Secret Service front end. Existing
   programs use the store unmodified.
+- Desktop notifications for records a rule marks with `notify`, and an
+  alarm, in the audit log and on the desktop, when one program reads
+  10 or more different secrets within a minute.
 - The desktop portal for the keys of sandboxed programs, in
   `vault-session`.
 - `vault-prompt`, the consent prompt.
@@ -35,7 +40,10 @@ below.
 - `vaultctl check`, which reads the whole store back and reports errors.
 - `vaultctl import --from-secret-service`, which brings over what
   another keyring holds.
-- `vaultctl doctor`, which inspects the install and reports problems.
+- `vaultctl doctor`, which inspects the install and reports problems,
+  among them a Yama `ptrace_scope` that lets any program read another's
+  memory, and, in user mode, that login hands the password to a core
+  running as the user.
 - `pam_vaultd.so`, which unlocks the store with the login password.
 - System mode. `vaultd-system on USER`, run as root, has a core that
   runs as a system user keep that user's store, out of reach of the
@@ -54,8 +62,11 @@ below.
 - `git-credential-vaultd`, which keeps git's passwords for HTTPS remotes
   in the store. Set it up with `git config --global credential.helper
   vaultd`.
+- `docker-credential-vaultd`, which keeps Docker's registry logins in the
+  store. Set `"credsStore": "vaultd"` in `~/.docker/config.json`.
 - `vaultctl run`, which starts a command with secrets in its
-  environment.
+  environment, from `-e` or a `.env` file whose `vault:` values name
+  items, or with a secret on its standard input.
 - `vault-session --kwallet`, which answers programs that talk to KWallet
   directly.
 - Package detection on openSUSE. vaultd identifies programs installed

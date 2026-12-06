@@ -231,12 +231,18 @@ in
 .BR ssh_config (5).
 .SS Running a command with secrets
 .TP
-.BR run " " \-e " \fINAME\fR=\fIITEM\fR ... [" \-\- "] \fICOMMAND\fR [\fIARG\fR ...]"
+.BR run " [" \-e " \fINAME\fR=\fIITEM\fR] [" \-\-env\-file " \fIFILE\fR] [" \-\-stdin " \fIITEM\fR] [" \-\- "] \fICOMMAND\fR [\fIARG\fR ...]"
 Start
 .I COMMAND
-with secrets in its environment. The secrets appear in no argument and
-no file. vaultctl asks for the store password every time, and the audit
-log names the command. The exit status is that of the command.
+with secrets in its environment or on its standard input. The secrets
+appear in no argument and no file. vaultctl asks for the store password
+every time, and the audit log names the command. The exit status is that
+of the command. At least one of
+.BR \-e ,
+.B \-\-env\-file
+and
+.B \-\-stdin
+is required.
 .RS
 .TP
 .BR \-e ", " \-\-env " \fINAME\fR=\fIITEM\fR"
@@ -247,7 +253,33 @@ to the secret of
 .I ITEM
 is an id, or attributes written as
 .IR key = value , key = value
-that match exactly one item. Required, and can be given more than once.
+that match exactly one item. Can be given more than once, and wins over
+a file.
+.TP
+.BI \-\-env\-file " FILE"
+Set the variables in
+.IR FILE ,
+one
+.IR NAME = VALUE
+to a line, as in a project's
+.B .env
+file. Blank lines, lines that start with
+.BR # ,
+and a leading
+.B export
+are skipped. A value in single or double quotes is taken as written
+between them. A value
+.BI vault: ITEM
+is the secret of
+.IR ITEM ;
+any other value is set as written. The file names secrets but holds
+none, so it can be kept with the project. Can be given more than once.
+.TP
+.BI \-\-stdin " ITEM"
+Give the command the secret of
+.I ITEM
+on its standard input, followed by the end of the input. For programs
+that read a password from their input rather than the environment.
 .RE
 .IP
 Do not use
@@ -408,6 +440,16 @@ copy of each record
 .RB ( "journalctl \-\-user \-t vaultd" ).
 A broken chain fails with the number of the first record that does not
 match.
+.RS
+.TP
+.B \-\-with\-journal
+Also compare the end of the log with the journal's copy, which carries
+each record's number. Fails when the journal saw a record beyond the
+log's end, one that was cut from it. In system mode the copy is the
+core's, which only root and members of the
+.B systemd-journal
+group can read.
+.RE
 .SS Backups and migration
 .TP
 .BR export " [" \-\-plain " | " \-\-passphrase "] \fIFILE\fR"
@@ -518,12 +560,17 @@ anything setup did not change itself.
 .BR doctor " [" \-v "] [" \-\-bus " \fIADDRESS\fR]"
 Check the installation and report problems.
 .B doctor
-checks the kernel, whether the core answers and is closed to other
+checks the kernel, including how far Yama lets one program trace
+another
+.RB ( kernel.yama.ptrace_scope ),
+whether the core answers and is closed to other
 programs, whether the core and the front end that run were started
 before the installed programs were put in place, which service owns the
 Secret Service name and which service
 the bus would start for it, the units, the PAM module, the prompt and
-the portal. It prints the problems and notes it found, each on one
+the portal. In user mode with the PAM module in use, it notes that login
+hands the password to a core that runs as the user, which system mode
+avoids. It prints the problems and notes it found, each on one
 line, with the command that fixes a problem below it, and then a count.
 It changes nothing and works when the core does not. It fails when it
 finds a problem.
@@ -609,6 +656,16 @@ Start a command with a secret in its environment:
 .PP
 .EX
 vaultctl run \-e GH_TOKEN=service=github \-\- gh repo list
+.EE
+.PP
+Start a development server with the variables of a project's
+.BR .env ,
+in which
+.B DATABASE_PASSWORD=vault:service=postgres
+names a secret:
+.PP
+.EX
+vaultctl run \-\-env\-file .env \-\- npm run dev
 .EE
 .PP
 Use the core as the SSH agent:

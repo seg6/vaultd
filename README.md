@@ -49,8 +49,8 @@ them, and no program is ever given a key.
 
 Around these, vaultd comes with:
 
-- a git credential helper, and `vaultctl run`, which starts a command
-  with secrets in its environment
+- credential helpers for git and Docker, and `vaultctl run`, which
+  starts a command with secrets in its environment
 - unlocking at login through a PAM module, and locking before sleep and
   at logout
 - backups, a consistency check and a plain-text export
@@ -179,14 +179,17 @@ attributes, which reveals nothing about secrets.
 
 The key that chains the audit records is a file you can read. The copy
 of the log in the systemd journal is the one such a program cannot
-change.
+change, and `vaultctl audit verify --with-journal` compares the two.
 
 `vaultctl doctor` tests whether another program can read the core's
-memory, and reports the result.
+memory, and reports the result. A program you do not trust can be run
+where it reaches neither the core nor the session bus; the guide has a
+[recipe](docs/guide.md#run-a-program-away-from-the-store).
 
 Also out of scope are attacks by root or the kernel, and telling apart
-two programs inside one sandbox or one interpreter. When a secret is
-released the record is marked, but no desktop notification appears yet.
+two programs inside one sandbox or one interpreter. A secret released
+under a `notify` rule shows a desktop notification, as does a program
+that reads many secrets in a short time.
 
 ### Secrets that matter
 
@@ -391,7 +394,7 @@ dbus-run-session -- sh -c '
 | [docs/roadmap.md](docs/roadmap.md) | What is planned, and what has to be true before 1.0 |
 | [docs/releasing.md](docs/releasing.md) | Making a release, running the fuzz targets |
 | [SECURITY.md](SECURITY.md) | Reporting a vulnerability |
-| `man/` | `vaultd(1)`, `vaultctl(1)`, `vault-session(1)`, `vault-prompt(1)`, `git-credential-vaultd(1)`, `pam_vaultd(8)`, `vaultd-system(8)` |
+| `man/` | `vaultd(1)`, `vaultctl(1)`, `vault-session(1)`, `vault-prompt(1)`, `git-credential-vaultd(1)`, `docker-credential-vaultd(1)`, `pam_vaultd(8)`, `vaultd-system(8)` |
 
 ## Stability
 
@@ -446,6 +449,7 @@ The fuzz targets in `fuzz/` are run separately, as
 | `crates/vaultd` | The core daemon |
 | `crates/vaultctl` | Command-line client |
 | `crates/git-credential-vaultd` | git credential helper |
+| `crates/docker-credential-vaultd` | Docker credential helper |
 | `crates/vault-prompt` | Consent prompt |
 | `crates/vault-session` | Secret Service front end, portal backend, KWallet interface |
 | `crates/pam-vaultd` | PAM module |

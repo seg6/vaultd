@@ -302,7 +302,16 @@ vaultctl audit verify
 `audit verify` prints the number of records and `chain intact` when no
 record was changed or taken out of the middle of the log. It cannot see
 records that were removed from the end. The journal keeps a copy of
-each record, which `journalctl --user -t vaultd` shows.
+each record, which `journalctl --user -t vaultd` shows, and
+`--with-journal` compares the two:
+
+```sh
+vaultctl audit verify --with-journal
+```
+
+It fails when the journal saw a record the log no longer has at its
+end. In system mode the journal's copy belongs to the core's user, so run
+it as root or as a member of the `systemd-journal` group.
 
 ## Keep SSH keys in the store
 
@@ -402,6 +411,22 @@ prompt.
 Where a remote accepts an SSH key, the key is the stronger choice,
 because any program can ask git for a token that git can read.
 
+## Keep Docker's registry logins in the store
+
+Set the helper in `~/.docker/config.json`:
+
+```json
+{ "credsStore": "vaultd" }
+```
+
+`docker login` then keeps the login in the store, through
+`docker-credential-vaultd`, instead of in that file. Podman, Buildah and
+Skopeo read the same setting. Logins that the file already holds stay
+there until you log in again or remove them from it.
+
+When the store is locked, `docker login`, `docker pull` from a private
+registry and `docker logout` ask for it to be unlocked.
+
 ## Run a command with a secret
 
 `vaultctl run` starts a command with a secret in its environment, so
@@ -416,10 +441,100 @@ vaultctl run -e GITHUB_TOKEN=service=github,user=ada -- gh release list
 written as `key=value,key=value`. `vaultctl run` exits with the
 command's exit status.
 
+A project's variables can live in a file, in the `.env` form many tools
+read. A value that starts with `vault:` names an item, and any other
+value is set as written, so the file holds no secrets and can be
+committed:
+
+```sh
+# .env
+DATABASE_HOST=localhost
+DATABASE_PASSWORD=vault:service=postgres,user=app
+export API_TOKEN="vault:4f1c2a9b0d3e"
+```
+
+```sh
+vaultctl run --env-file .env -- npm run dev
+```
+
+`-e` wins over the file for the same name. For a program that reads its
+password from its input, `--stdin ITEM` gives it the secret there,
+followed by the end of the input:
+
+```sh
+vaultctl run --stdin service=backup -- restic -r /srv/restic snapshots --password-file /dev/stdin
+```
+
 `vaultctl run` asks for the store password every time. For a job that
 runs while nobody is there, give the job's program a permission instead
 (`vaultctl grant add --exe ...`) and have the program read the item
 itself.
+
+## Run a program away from the store
+
+vaultd tells programs apart and asks before it hands out a secret, but
+a program you run still reaches the core, the session bus and the SSH
+agent, and runs as you. For a program you do not trust, such as a
+dependency's install script or a tool you are trying out, you can take
+those away from it with [bubblewrap](https://github.com/containers/bubblewrap):
+
+```bash
+#!/bin/bash
+# nokeys: run a program where it cannot reach vaultd, the keyring or an
+# SSH agent. Usage: nokeys COMMAND [ARG...]
+set -euo pipefail
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+args=(--dev-bind / / --ro-bind "$HOME" "$HOME" --bind "$PWD" "$PWD")
+# The store's files in user mode, the core's sockets in either mode, the
+# session bus and the agents of the session: all under these.
+for dir in "$HOME/.local/share/vaultd" "$runtime" /run/vaultd; do
+    if [[ -d $dir ]]; then
+        args+=(--tmpfs "$dir")
+    fi
+done
+# An agent whose socket lives somewhere else, such as a password manager's.
+if [[ -S ${SSH_AUTH_SOCK:-} ]]; then
+    args+=(--ro-bind /dev/null "$SSH_AUTH_SOCK")
+fi
+args+=(--unshare-pid --proc /proc --new-session --die-with-parent
+    --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK)
+exec bwrap "${args[@]}" -- "$@"
+```
+
+Save it as `~/.local/bin/nokeys`, make it executable, and run the
+program through it:
+
+```sh
+nokeys npm install
+```
+
+Inside, the program finds:
+
+- no core socket, in user mode or system mode, so `vaultctl` and the
+  helpers say vaultd is not running
+- no session bus, so no Secret Service, KWallet or portal
+- no SSH agent, neither vaultd's nor one whose socket is elsewhere
+- no other process: it sees only its own, so it cannot read another
+  program's memory
+- your home directory read-only, except the directory you ran it from,
+  so it cannot change your shell's startup files to run something
+  outside the jail later
+- its own session, so it cannot type into your terminal
+
+The network is left as it is. A program that needs the Wayland display
+gets it back with one more argument after the `--tmpfs` of the runtime
+directory:
+
+```bash
+args+=(--ro-bind "$runtime/$WAYLAND_DISPLAY" "$runtime/$WAYLAND_DISPLAY")
+```
+
+A program on the display can draw a window that looks like vault-prompt,
+so a program that does not need the display is better off without it.
+Sockets in the abstract namespace are not files, and the jail does not
+hide them. One is the session bus where `DBUS_SESSION_BUS_ADDRESS`
+starts with `unix:abstract=`. Adding `--unshare-net` hides them, and
+the network with them.
 
 ## Store and read secrets by hand
 
@@ -537,7 +652,7 @@ that is left out matches everything, and an empty list is an error.
 | `action` | `allow`, `ask`, `ask-always` or `deny` | what the core does. Required. |
 | `level` | `password` | how you confirm an `ask`. `password` is the default and the only level this version accepts. |
 | `max_lifetime` | `once`, `process`, `session` or `persistent` | the longest an answer to an `ask` may hold. The default is `once`. Under `ask-always` an answer always holds for one use. |
-| `notify` | `true` or `false` | marks the record in the audit log. Nothing is shown on the desktop. |
+| `notify` | `true` or `false` | marks the record in the audit log and shows a desktop notification. The same notification is not repeated within ten minutes. |
 
 [design.md](design.md) section 7 describes each field in full.
 
