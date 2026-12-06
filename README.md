@@ -227,8 +227,21 @@ desktops and programs vaultd was tested with.
 
 ### From a package
 
-`dist/` has packaging for three distribution families. Build each package
-on the distribution it is for.
+Each [release](https://github.com/seg6/vaultd/releases) has packages for
+Debian 13, Ubuntu 26.04, Fedora and Arch, built on each of them, with
+their checksums in `SHA256SUMS`:
+
+```sh
+sudo apt install ./vaultd_0.1.0-1_debian13_amd64.deb    # Debian, Ubuntu
+sudo dnf install ./vaultd-0.1.0-1.fc*.x86_64.rpm        # Fedora
+sudo pacman -U vaultd-0.1.0-1-x86_64.pkg.tar.zst        # Arch
+```
+
+On Arch the AUR also has `vaultd-git`, the newest commit on `main`.
+
+To build a package yourself, `dist/` has the packaging. Build each package
+on the distribution it is for; `dist/package.sh` does it in a container
+of that distribution, as the release does.
 
 | Distribution | Files | Build |
 |---|---|---|
@@ -238,17 +251,9 @@ on the distribution it is for.
 | Fedora | `dist/fedora/vaultd.spec` | `rpmbuild -ba` |
 | Debian, Ubuntu | `dist/debian/` | link it to `debian/` in the source tree, then `dpkg-buildpackage` |
 
-The release packages build from a release tag. Until the first release
-there is none, so install from source, or on Arch build a package from
-the newest commit or from your checkout:
-
-```sh
-cd dist/arch/git && makepkg -si
-```
-
-Both install `vaultd-git`, which pacman tracks and removes like any other
-package. Its install hook sets the file capability on `/usr/bin/vaultd`
-on every install and upgrade.
+The last two install `vaultd-git`, which pacman tracks and removes like
+any other package. Every Arch package's install hook sets the file
+capability on `/usr/bin/vaultd` on every install and upgrade.
 
 ### From source
 

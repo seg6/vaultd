@@ -5,10 +5,9 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [Stability](README.md#stability).
 
-## Unreleased
+## 0.1.0 - 2026-12-06
 
-No version has been released. The first release will contain everything
-below.
+The first release.
 
 ### Added
 
