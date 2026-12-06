@@ -14,6 +14,7 @@ pub mod import;
 mod introspect;
 pub mod link;
 pub mod logind;
+pub mod notify;
 pub mod paths;
 pub mod service;
 pub mod sessions;

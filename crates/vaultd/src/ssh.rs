@@ -406,7 +406,7 @@ impl State {
         );
         note(&mut record, describe(&key_use(data)));
         // No record, no signature.
-        self.audit.append(&self.vault, &record)?;
+        self.record(record)?;
         if let Some(grant) = &verdict.grant {
             self.grants.used(&self.vault, grant, Op::Read);
         }

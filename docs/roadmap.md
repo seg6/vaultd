@@ -61,8 +61,6 @@ remove that weakness, because a look-alike window cannot fake a touch.
 Also planned for after 1.0:
 
 - a TPM-bound keyslot, for machines that log in without a password
-- desktop notifications when a secret is released under a rule that asks
-  for one
 - RSA and ECDSA keys in the SSH agent, if there is demand
 - a stable core protocol, so that other programs can talk to the core
   without going through the Secret Service

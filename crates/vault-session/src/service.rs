@@ -1956,6 +1956,7 @@ impl Service {
                 self.kwallet_collections(None);
             }
             Event::PromptWanted => self.show_prompt(),
+            Event::Alert(alert) => crate::notify::show(&self.bus, &alert),
         }
     }
 

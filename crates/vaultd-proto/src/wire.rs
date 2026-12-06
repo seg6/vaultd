@@ -191,6 +191,19 @@ pub enum Event {
     /// session's front end, starts the prompt, which then sends
     /// `ShowConsent`.
     PromptWanted,
+    /// Something to tell the user now: a record a rule marked with
+    /// `notify`, or a program reading many secrets in a short time. The
+    /// session's front end shows it on the desktop.
+    Alert(Box<Alert>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    pub record: AuditRecord,
+    /// Labels of the record's items and collection, while the store is
+    /// unlocked.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<Id, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 //! The vaultd core.
 
 pub mod agent;
+pub mod alarm;
 pub mod audit;
 pub mod backup;
 pub mod consent;

@@ -1,5 +1,6 @@
 //! Request handling: who may do what, and the record of it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
@@ -8,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Access, AccessReply, Action, AddGrant, AuditEntry, AuditRecord, ById, Call, Channel, Class,
-    CreateItem, Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef, Level,
-    Lifetime, LockReason, MetadataMode, Mode, ObjectMatch, Op, Ops, Origin, PROTOCOL_VERSION,
-    Policy, Reply, RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply, StoreState,
-    SubjectMatch, UpdateItem,
+    Access, AccessReply, Action, AddGrant, Alert, AuditEntry, AuditRecord, ById, Call, Channel,
+    Class, CreateItem, Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef,
+    Level, Lifetime, LockReason, MetadataMode, Mode, ObjectMatch, Op, Ops, Origin,
+    PROTOCOL_VERSION, Policy, Reply, RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply,
+    StoreState, SubjectMatch, UpdateItem,
 };
 
+use crate::alarm::{self, Repeats, Sweeps};
 use crate::audit::Audit;
 use crate::consent::{self, Consents, Settings};
 use crate::crypto::{self, KdfParams};
@@ -169,6 +171,12 @@ pub(crate) struct State {
     pruned: Option<Instant>,
     /// The core keeps the store for another user (system mode).
     apart: bool,
+    /// Who read which secrets lately. Written while records are, which
+    /// is behind a shared borrow.
+    sweeps: RefCell<Sweeps>,
+    /// Alerts told lately, so a marked script that reads every minute is
+    /// one notification.
+    repeats: RefCell<Repeats>,
 }
 
 /// One request as the handlers see it.
@@ -334,6 +342,8 @@ impl Core {
             audit_keep: config.audit_keep,
             pruned: None,
             apart: inspector.apart(),
+            sweeps: RefCell::default(),
+            repeats: RefCell::default(),
         };
         // Once now, and then about daily while requests come in.
         state.prune_audit();
@@ -669,7 +679,7 @@ impl State {
     }
 
     pub(crate) fn log(&self, record: AuditRecord) {
-        if let Err(err) = self.audit.append(&self.vault, &record) {
+        if let Err(err) = self.record(record) {
             eprintln!("vaultd: cannot write the audit log: {err}");
         }
     }
@@ -677,7 +687,94 @@ impl State {
     /// Writes a record that a change depends on: inside [`State::atomically`]
     /// the change is undone when its record cannot be written.
     pub(crate) fn record(&self, record: AuditRecord) -> Result<()> {
-        self.audit.append(&self.vault, &record)
+        self.audit.append(&self.vault, &record)?;
+        self.written(&record);
+        Ok(())
+    }
+
+    /// What follows a record: the user hears of one a rule marked, and of
+    /// a program that has read many secrets in a short time.
+    fn written(&self, record: &AuditRecord) {
+        if record.notify {
+            // The program, what it did and to what: the same again within
+            // a while is not news. A sweep always is.
+            let what = format!(
+                "{}\0{}\0{}\0{:?}",
+                vaultd_proto::shown::program(record.subject.as_ref()),
+                record.event,
+                record.outcome,
+                record.items
+            );
+            if record.event == "Sweep" || self.repeats.borrow_mut().news(what, Instant::now()) {
+                self.alert(record.clone());
+            }
+        }
+        if record.outcome != "released" || record.op != Some(Op::Read) {
+            return;
+        }
+        let Some(subject) = &record.subject else {
+            return;
+        };
+        // A sandboxed app by its id: its path is the runtime's.
+        let program = subject.app_id.as_deref().unwrap_or(&subject.exe);
+        let now = Instant::now();
+        for item in &record.items {
+            let Some(items) = self.sweeps.borrow_mut().read(program, *item, now) else {
+                continue;
+            };
+            let mut sweep = record.clone();
+            sweep.event = "Sweep".into();
+            sweep.outcome = "alarm".into();
+            sweep.detail = Some(format!(
+                "{} secrets in {} seconds",
+                items.len(),
+                alarm::WINDOW.as_secs()
+            ));
+            sweep.items = items;
+            sweep.collection = None;
+            sweep.grant = None;
+            sweep.level = None;
+            sweep.notify = true;
+            // Its outcome is not a release, so this does not come back here
+            // but for the alert.
+            self.log(sweep);
+        }
+    }
+
+    /// Tells the subscribed front ends, with the labels the user knows the
+    /// items by. Never blocks.
+    ///
+    /// Only labels that are plain text in the store go along: a desktop's
+    /// notifications are kept in its history, which no key protects.
+    fn alert(&self, record: AuditRecord) {
+        let mut labels = BTreeMap::new();
+        let open = |collection: &Id| {
+            self.vault
+                .collection_mode(collection)
+                .is_ok_and(|mode| mode == MetadataMode::Open)
+        };
+        if self.vault.state() == StoreState::Unlocked {
+            for id in &record.items {
+                let shown = self.vault.item_collection(id).is_ok_and(|c| open(&c));
+                if shown && let Ok(meta) = self.vault.item_meta(id) {
+                    labels.insert(*id, meta.label);
+                }
+            }
+            if let Some(id) = &record.collection
+                && open(id)
+                && let Some(label) = self
+                    .vault
+                    .collection_info(id)
+                    .ok()
+                    .and_then(|info| info.label)
+            {
+                labels.insert(*id, label);
+            }
+        }
+        let event = Event::Alert(Box::new(Alert { record, labels }));
+        for sink in &self.subscribers {
+            sink.push(event.clone());
+        }
     }
 
     /// Makes `work` one change to the store: every row it writes is kept,
@@ -1250,7 +1347,7 @@ impl State {
             note(&mut record, format!("run {}", bare(command)));
         }
         // No record, no secret.
-        self.audit.append(&self.vault, &record)?;
+        self.record(record)?;
         if let Some(grant) = &verdict.grant {
             // A grant for once covers the client's next few reads of the
             // item, which are the same request (see `grants::ONCE_WINDOW`).

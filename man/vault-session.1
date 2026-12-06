@@ -19,6 +19,13 @@ session ends and when the service is stopped. The user unit
 .B vault\-session.service
 starts it with the user's session.
 .PP
+vault\-session shows the core's alerts as desktop notifications,
+through
+.BR org.freedesktop.Notifications :
+a secret released under a policy rule with
+.BR notify ,
+and a program that reads many secrets in a short time.
+.PP
 Only one program can own the name. If another keyring owns it,
 vault\-session reports which one and exits. See
 .B "vaultctl doctor"

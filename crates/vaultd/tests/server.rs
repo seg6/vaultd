@@ -1131,3 +1131,47 @@ fn roots_socket_tells_anyone_else_to_use_sudo() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_program_reading_many_secrets_at_once_raises_one_alarm() {
+    let (daemon, mut client, _) = Daemon::initialised("sweep");
+    let ids: Vec<Id> = (0..vaultd::alarm::ITEMS)
+        .map(|n| {
+            add(
+                &mut client,
+                &format!("Item {n}"),
+                &[("n", &n.to_string())],
+                "s",
+            )
+        })
+        .collect();
+    let mut watcher = daemon.connect();
+    watcher.call(Call::Subscribe).unwrap();
+
+    for id in &ids {
+        read(&mut client, *id).unwrap();
+    }
+    // More of the same sweep is not a second alarm.
+    read(&mut client, ids[0]).unwrap();
+
+    let mut alarms = Vec::new();
+    while let Some(event) = watcher
+        .next_event(Some(Duration::from_millis(500)))
+        .unwrap()
+    {
+        if let Event::Alert(alert) = event {
+            alarms.push(alert);
+        }
+    }
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    let alarm = &alarms[0];
+    assert_eq!(alarm.record.event, "Sweep");
+    assert!(alarm.record.notify);
+    assert_eq!(alarm.record.items.len(), ids.len());
+    // The default collection's labels are encrypted in the store, and the
+    // desktop's history is not.
+    assert!(alarm.labels.is_empty(), "{:?}", alarm.labels);
+
+    let log = audit(&mut client);
+    assert_eq!(log.iter().filter(|e| e.record.event == "Sweep").count(), 1);
+}
