@@ -1,0 +1,90 @@
+name: release
+
+# A tag v* builds the packages and publishes them as a GitHub release.
+# Started by hand, it builds them from the branch and keeps them as the
+# run's artifacts, to try the packaging before a tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.archive.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The source archive, as GitHub makes it for the tag
+        id: archive
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "the tag ${GITHUB_REF_NAME} is not the version in Cargo.toml, $version" >&2
+            exit 1
+          fi
+          git archive --prefix="vaultd-$version/" -o "vaultd-$version.tar.gz" HEAD
+          echo "name=vaultd-$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: vaultd-*.tar.gz
+
+  package:
+    needs: source
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: debian, image: "debian:trixie" }
+          - { kind: ubuntu, image: "ubuntu:26.04" }
+          - { kind: fedora, image: "fedora:latest" }
+          - { kind: arch, image: "archlinux:latest" }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+      # The script comes out of the archive, so what is built is what the
+      # archive holds.
+      - name: Build
+        run: |
+          command -v tar >/dev/null || dnf install -y tar gzip
+          name=${{ needs.source.outputs.name }}
+          tar xzf "$name.tar.gz" "$name/dist/package.sh"
+          sh "$name/dist/package.sh" ${{ matrix.kind }} "$name.tar.gz" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.kind }}
+          path: out/*
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [source, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cd assets
+          sha256sum -- * > SHA256SUMS
+          # The changelog's section for this version is the release's text.
+          awk -v v="$version" '
+            /^## / { if (on) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) { on = 1; next } }
+            on' ../CHANGELOG.md > ../notes.md
+          test -s ../notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "vaultd $version" --notes-file ../notes.md -- *

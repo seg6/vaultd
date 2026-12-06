@@ -30,11 +30,16 @@ order and explains how to run the fuzz targets before a release.
    git push origin main v0.2.0
    ```
 
-5. Put the checksum of the tag's archive into `sha256sums` in
-   `dist/arch/PKGBUILD`. Then build each package on the distribution it
-   is for, because a package built on a newer distribution does not start
-   on an older one.
-6. On a machine with the package installed, check that `vaultctl doctor`
+5. The tag starts the release workflow, `.github/workflows/release.yml`.
+   It builds the packages for Debian 13, Ubuntu 26.04, Fedora and Arch,
+   each in a container of its distribution with `dist/package.sh`, and
+   publishes them with `SHA256SUMS` as a GitHub release whose text is
+   the version's section of `CHANGELOG.md`. To try the packaging before
+   tagging, start the workflow by hand: it builds the packages and keeps
+   them as the run's artifacts.
+6. Put the checksum of the tag's archive into `sha256sums` in
+   `dist/arch/PKGBUILD`, for whoever builds it with makepkg.
+7. On a machine with the package installed, check that `vaultctl doctor`
    reports no problem and that a store made by the previous release
    opens.
 
