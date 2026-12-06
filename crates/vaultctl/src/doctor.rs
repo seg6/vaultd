@@ -254,6 +254,50 @@ fn kernel(report: &mut Report) {
              secretmem.enable=1 turns it on.",
         );
     }
+
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").ok();
+    let (level, text, detail) = ptrace(scope.as_deref().map(str::trim));
+    report.add(level, text, detail, None);
+}
+
+/// What the kernel's ptrace rule, Yama's `ptrace_scope`, means for the
+/// programs vaultd hands secrets to. The core itself is closed to tracing
+/// either way: by its file capability, or in system mode by being another
+/// user's.
+fn ptrace(scope: Option<&str>) -> (Level, String, &'static str) {
+    const OPEN: &str = "Any program of yours can attach to another one, read its memory and \
+                        make it run code of its choosing. A program that vaultd gave a \
+                        secret to holds that secret in its memory, and a program it trusts \
+                        can be made to ask for more. Setting kernel.yama.ptrace_scope to 1 \
+                        lets a program trace only what it started itself.";
+    const CHILDREN: &str = "A program can trace only the programs it started itself, so it \
+                            cannot read the memory of a browser that is already running. It can \
+                            still start one and trace that. Level 2 leaves tracing to root, at \
+                            the cost that debuggers such as gdb and strace need sudo.";
+    const ROOT: &str = "Only root can trace a program, so no program of yours can read the \
+                        memory of another.";
+    match scope {
+        Some("1") => (
+            Level::Ok,
+            "tracing is limited to a program's own children (ptrace_scope 1)".into(),
+            CHILDREN,
+        ),
+        Some(level @ ("2" | "3")) => (
+            Level::Ok,
+            format!("only root can trace programs (ptrace_scope {level})"),
+            ROOT,
+        ),
+        Some(level) => (
+            Level::Note,
+            format!("any program can trace any other of yours (ptrace_scope {level})"),
+            OPEN,
+        ),
+        None => (
+            Level::Note,
+            "any program can trace any other of yours (no Yama ptrace_scope)".into(),
+            OPEN,
+        ),
+    }
 }
 
 /// Says hello to whatever answers on the core's socket. Gives the state
@@ -1053,7 +1097,7 @@ fn pam_services(dirs: &[PathBuf]) -> Vec<String> {
     services
 }
 
-fn pam(report: &mut Report) {
+fn pam(report: &mut Report, system: bool) {
     let mut places = vec![
         PathBuf::from("/usr/lib/security"),
         PathBuf::from("/usr/lib64/security"),
@@ -1069,10 +1113,24 @@ fn pam(report: &mut Report) {
                 the login manager. Without them the store is unlocked at the first \
                 prompt or with `vaultctl unlock`.";
     match (installed, services.is_empty()) {
-        (true, false) => report.ok(format!(
-            "login through {} unlocks the store",
-            services.join(", ")
-        )),
+        (true, false) => {
+            report.ok(format!(
+                "login through {} unlocks the store",
+                services.join(", ")
+            ));
+            if !system {
+                report.note(
+                    "login hands your login password to a core that runs as you",
+                    "In user mode the core's socket is in a directory of yours, so any \
+                     program of yours could listen there first and be given the password \
+                     when you log in or unlock the screen. That is usually your sudo \
+                     password too. vaultctl cannot tell the real core from such a program, \
+                     because the kernel keeps the real one closed to your programs. In \
+                     system mode the socket is in a directory of root's: \
+                     `sudo vaultd-system on \"$USER\"`.",
+                );
+            }
+        }
         (true, true) => report.note(
             "login does not unlock the store",
             &format!("pam_vaultd.so is installed, but no PAM service uses it. {hint}"),
@@ -1229,7 +1287,7 @@ pub fn run(socket: &Path, address: Option<&str>, verbose: bool) -> Result<()> {
     report.section("services");
     units(&mut report, system);
     report.section("login");
-    pam(&mut report);
+    pam(&mut report, system);
     report.section("prompt");
     prompter(&mut report);
     report.section("flatpak");
@@ -1297,6 +1355,18 @@ mod tests {
         assert!(newer(1003.0, 1000.0));
         assert!(!newer(1001.5, 1000.0));
         assert!(!newer(900.0, 1000.0));
+    }
+
+    #[test]
+    fn the_ptrace_scope_says_who_can_read_a_programs_memory() {
+        assert_eq!(ptrace(Some("0")).0, Level::Note);
+        assert_eq!(ptrace(None).0, Level::Note);
+        assert_eq!(ptrace(Some("1")).0, Level::Ok);
+        assert!(ptrace(Some("1")).1.contains("own children"));
+        assert_eq!(ptrace(Some("2")).0, Level::Ok);
+        assert!(ptrace(Some("3")).1.contains("only root"));
+        // A value the kernel does not have is not taken for a safe one.
+        assert_eq!(ptrace(Some("7")).0, Level::Note);
     }
 
     #[test]
