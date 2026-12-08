@@ -74,10 +74,14 @@ fn main() -> ExitCode {
     // once the core has seen which program it is: a process that hides
     // its memory from its own user hides its executable from the core's
     // look as well. It holds nothing worth reading before that.
+    //
+    // The desktop is asked for light or dark first: once hardened, the
+    // portal will not answer this process.
+    let theme = theme::system_theme();
     if !std::env::args().any(|arg| arg == "--attach") {
         harden();
     }
-    match run() {
+    match run(theme) {
         Ok(code) => code,
         Err(message) => {
             eprintln!("vault-prompt: {message}");
@@ -86,7 +90,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "-h" || arg == "--help")
@@ -157,7 +161,7 @@ fn run() -> Result<ExitCode, String> {
 
     // Everything that does not need a window happens first: fonts, the
     // requester's name and icon, and how tall the prompt will be.
-    let fonts = theme::Fonts::find();
+    let fonts = theme::Fonts::find(theme);
     let known = app::lookup(&request.subject);
     // A sandboxed app goes by its app id, which is what its sandbox gives
     // and the caution names. The Name of its desktop entry only picks the

@@ -119,15 +119,13 @@ impl Fonts {
     /// Finds the desktop's interface font, so the prompt reads like the rest
     /// of the user's system instead of like a toolkit demo. Scripts that
     /// font lacks come from whatever else the system has.
-    pub fn find() -> Fonts {
-        // The desktop is asked for its colour scheme while the fonts load.
-        let theme = system_theme();
+    pub fn find(theme: Option<egui::Theme>) -> Fonts {
         let (strong, inserts) = system_font().unwrap_or((Strong::Plain, Vec::new()));
         Fonts {
             strong,
             inserts,
             fallback: std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()),
-            theme: theme.recv_timeout(THEME_WAIT).ok().flatten(),
+            theme,
         }
     }
 
@@ -164,19 +162,23 @@ impl Fonts {
 const THEME_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Asks for light or dark: `VAULT_PROMPT_THEME` if set, else the desktop's
-/// settings portal. The answer arrives on the returned channel.
-fn system_theme() -> std::sync::mpsc::Receiver<Option<egui::Theme>> {
-    let (tx, rx) = std::sync::mpsc::channel();
+/// settings portal. `None` when neither says, or the portal is slow.
+///
+/// This has to come before the process makes itself undumpable: that
+/// leaves its `/proc` entry to root, and the portal, which reads it to
+/// learn who is asking, then refuses to answer.
+pub fn system_theme() -> Option<egui::Theme> {
     match std::env::var("VAULT_PROMPT_THEME").as_deref() {
-        Ok("light") => drop(tx.send(Some(egui::Theme::Light))),
-        Ok("dark") => drop(tx.send(Some(egui::Theme::Dark))),
+        Ok("light") => Some(egui::Theme::Light),
+        Ok("dark") => Some(egui::Theme::Dark),
         _ => {
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _ = tx.send(portal_theme());
             });
+            rx.recv_timeout(THEME_WAIT).ok().flatten()
         }
     }
-    rx
 }
 
 fn portal_theme() -> Option<egui::Theme> {

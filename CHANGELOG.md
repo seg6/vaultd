@@ -5,6 +5,15 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
+## Unreleased
+
+### Fixed
+
+- The prompt follows the desktop's light or dark setting. It was always
+  dark: it asked the settings portal only after it had made itself
+  undumpable, and the portal refuses a process whose `/proc` entry it
+  cannot read.
+
 ## 0.1.0 - 2026-12-06
 
 The first release.
