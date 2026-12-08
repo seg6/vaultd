@@ -80,7 +80,7 @@ many collections and items the store holds.
 .B whoami
 Show how the core sees this process.
 .TP
-.BR unlock " [" \-\-recovery "] [" \-\-if\-locked ]
+.BR unlock " [" \-\-recovery " | " \-\-key "] [" \-\-if\-locked ]
 Unlock the store with the password.
 .RS
 .TP
@@ -88,6 +88,10 @@ Unlock the store with the password.
 Use the recovery code instead of the password. vaultctl then reminds on
 standard error to set a new password with
 .BR "passwd \-\-recovery" .
+.TP
+.B \-\-key
+Use a security key instead of the password. vaultctl asks for the key's
+PIN if it wants one.
 .TP
 .B \-\-if\-locked
 Do nothing, and read no password, unless the store is locked.
@@ -103,6 +107,32 @@ Change the store password. vaultctl asks for the old password first.
 .B \-\-recovery
 Prove ownership with the recovery code instead of the old password.
 .RE
+.SS Security keys
+FIDO2 keys with hmac\-secret, such as a YubiKey 5 or Bio. A key that was
+added unlocks the store on its own, with its fingerprint or PIN.
+.TP
+.B key list
+List the keys with their ids, models and when they were last used.
+.TP
+.BR "key add" " [" \-\-label
+.IR LABEL ]
+Add a key. It takes two touches: one makes a credential on the key, the
+other proves it. Takes the password.
+.TP
+.B key test
+Touch a key to check that it is one of the store's.
+.TP
+.BI "key rm " KEY
+Remove a key, named by label or id.
+.TP
+.BR "key consent on" | off
+With
+.BR on ,
+consent takes a touch of one of the keys: at the prompt, for
+.BR "consent allow" ,
+and for everything that takes the password a moment before. The password
+then only unlocks the store. The recovery code still counts as a key, for
+when one is lost. Removing the last key turns this off.
 .SS Collections
 .TP
 .B collection list

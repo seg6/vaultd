@@ -29,7 +29,7 @@ pamdir=${PAMDIR:-$prefix/lib/security}
 share=$dest$prefix/share
 
 install -Dm755 -t "$dest$prefix/bin" \
-    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" \
+    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" "$out/vault-token" \
     "$out/git-credential-vaultd" "$out/docker-credential-vaultd" \
     dist/vaultd-system
 install -Dm755 "$out/libpam_vaultd.so" "$dest$pamdir/pam_vaultd.so"
@@ -39,6 +39,7 @@ install -Dm644 -t "$dest$prefix/lib/systemd/user" \
 # For root to enable for a user, with `vaultd-system on`.
 install -Dm644 -t "$dest$prefix/lib/systemd/system" \
     dist/systemd/vaultd@.socket dist/systemd/vaultd@.service
+install -Dm644 -t "$dest$prefix/lib/udev/rules.d" dist/udev/70-vaultd-keys.rules
 install -Dm644 -t "$share/dbus-1/services" \
     dist/dbus/org.freedesktop.impl.portal.desktop.vaultd.service
 install -Dm644 -t "$share/xdg-desktop-portal/portals" dist/portal/vaultd.portal
@@ -59,7 +60,7 @@ install -Dm644 -t "$share/vaultd" \
     dist/pam/vaultd.example
 
 install -Dm644 -t "$share/man/man1" \
-    man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1 \
+    man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1 man/vault-token.1 \
     man/git-credential-vaultd.1 man/docker-credential-vaultd.1
 install -Dm644 -t "$share/man/man8" man/pam_vaultd.8 man/vaultd-system.8
 

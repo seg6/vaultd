@@ -15,6 +15,7 @@ use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
 use vaultd::owner::{self, Readers};
 use vaultd::subject::Inspector;
+use vaultd::token::Tokens;
 use vaultd::{agent, secmem, server};
 
 /// Threads that look at callers, in a core that is not the store's owner.
@@ -560,6 +561,7 @@ fn run(options: Options, secure_exec: bool) -> Result<(), String> {
             },
             consent: Settings {
                 prompter,
+                tokens: installed("vault-token").map_or(Tokens::None, Tokens::Program),
                 ..Settings::default()
             },
             relayers: options

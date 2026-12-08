@@ -22,7 +22,7 @@ tested.
 | SSH agent | done, Ed25519 only |
 | git credential helper, `vaultctl run` | done |
 | KWallet's own D-Bus interface | done |
-| Hardware keys | not started |
+| Security keys: unlock, consent by touch | done, not yet tried with real keys |
 
 For what was run with which program, desktop and distribution, see
 [compat.md](compat.md).
@@ -53,12 +53,10 @@ Getting there leaves this work open:
 
 ## Later
 
-The largest weakness vaultd has today is the look-alike prompt: a
-program running as you can draw a window that looks like the real one.
-FIDO2 keyslots, with a touch on a hardware key as a consent level, would
-remove that weakness, because a look-alike window cannot fake a touch.
+Planned for after 1.0:
 
-Also planned for after 1.0:
+- collections that take a touch for every read, with their key wrapped
+  under the security key alone (`gesture` protection)
 
 - a TPM-bound keyslot, for machines that log in without a password
 - RSA and ECDSA keys in the SSH agent, if there is demand

@@ -34,7 +34,7 @@ debian | ubuntu)
     apt-get update
     apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl debhelper dpkg-dev fakeroot \
-        libpam0g-dev libxkbcommon-dev pkgconf
+        libfido2-dev libpam0g-dev libxkbcommon-dev pkgconf
     if [ "$kind" = ubuntu ]; then
         apt-get install -y --no-install-recommends cargo-1.97 rustc-1.97
         path=/usr/lib/rust-1.97/bin:/usr/bin:/bin
@@ -62,7 +62,7 @@ fedora)
     ;;
 arch)
     pacman -Syu --noconfirm --needed base-devel rust pam libcap dbus \
-        libxkbcommon pkgconf procps-ng util-linux
+        libfido2 libxkbcommon pkgconf procps-ng util-linux
     # The PKGBUILD fetches the tag's archive from GitHub; here it is given.
     tar xOf "$archive" "$name/dist/arch/PKGBUILD" > "$work/PKGBUILD"
     tar xOf "$archive" "$name/dist/arch/vaultd.install" > "$work/vaultd.install"

@@ -1,0 +1,41 @@
+.TH VAULT\-TOKEN 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vault\-token \- the security key helper of vaultd
+.SH SYNOPSIS
+.B vault\-token
+.B \-\-fd
+.I N
+.SH DESCRIPTION
+.B vault\-token
+talks to FIDO2 security keys for
+.BR vaultd (1),
+through libfido2. The core starts it for each request with one end of a
+socket pair. It finds the key, waits for a touch or a fingerprint, and
+sends back what the key gave. With several keys plugged in, the first
+one touched is used.
+.PP
+The core believes none of it. It checks each signature against the public
+key it stored when the key was added, and a wrong hmac\-secret output
+unlocks nothing. The helper is a process of its own so that parsing what
+comes off USB happens away from the core's keys.
+.PP
+There is no reason to run vault\-token by hand. Keys are added and used
+with
+.BR "vaultctl key" .
+.SH OPTIONS
+.TP
+.BI \-\-fd " N"
+Read the request from file descriptor
+.IR N ,
+a socket inherited from vaultd.
+.SH FILES
+.TP
+.I /usr/lib/udev/rules.d/70\-vaultd\-keys.rules
+Gives the group vaultd\-keys access to security keys. In system mode the
+core runs as a user of its own, which
+.B vaultd\-system on
+puts in that group.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vaultctl (1),
+.BR vaultd\-system (8)

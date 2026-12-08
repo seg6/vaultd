@@ -7,6 +7,7 @@ members = [
     "crates/docker-credential-vaultd",
     "crates/vault-prompt",
     "crates/vault-session",
+    "crates/vault-token",
     "crates/pam-vaultd",
     "crates/pam-vaultd/fixtures/asker",
 ]
@@ -22,6 +23,7 @@ default-members = [
     "crates/docker-credential-vaultd",
     "crates/vault-prompt",
     "crates/vault-session",
+    "crates/vault-token",
     "crates/pam-vaultd",
 ]
 resolver = "3"
@@ -58,6 +60,8 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 hkdf = "0.13"
 hmac = "0.13"
 libc = "0.2"
+# ECDSA on P-256, to check what a security key signed.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 raw-window-handle = "0.6"
 rpassword = "7.5"
 rusqlite = { version = "0.43", features = ["bundled"] }

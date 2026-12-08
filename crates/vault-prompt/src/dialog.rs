@@ -11,7 +11,8 @@ use eframe::egui::Ui;
 use vaultd_proto::frame;
 use vaultd_proto::prompt::{PromptAnswer, PromptVerdict};
 
-use crate::view::{Action, State, View};
+use crate::view::{Action, KeyNote, State, View};
+use vaultd_proto::token::TokenError;
 
 /// How the prompt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,9 @@ impl Dialog {
             Ok(()) => {
                 self.view.state = State::Checking;
                 self.view.wrong = false;
+                if self.view.key {
+                    self.view.key_note = KeyNote::Ready;
+                }
             }
             Err(_) => self.finish(Ending::Closed),
         }
@@ -136,6 +140,27 @@ impl Dialog {
                     let until = Instant::now() + Duration::from_secs(u64::from(seconds));
                     self.view.state = State::Throttled(until);
                     self.view.wrong = false;
+                }
+                Some(PromptVerdict::Insert) => self.view.key_note = KeyNote::Insert,
+                Some(PromptVerdict::Touch) => self.view.key_note = KeyNote::Touch,
+                Some(PromptVerdict::NeedsKey) => {
+                    self.view.state = State::Editing;
+                    self.view.key = true;
+                    self.view.pin = false;
+                    self.view.key_note = KeyNote::Needed;
+                }
+                Some(PromptVerdict::KeyFailed(why)) => {
+                    self.view.state = State::Editing;
+                    if matches!(
+                        why,
+                        TokenError::PinRequired
+                            | TokenError::PinWrong { .. }
+                            | TokenError::UvBlocked
+                    ) {
+                        self.view.pin = true;
+                        self.view.focus_field = true;
+                    }
+                    self.view.key_note = KeyNote::Failed(why);
                 }
                 Some(PromptVerdict::Closed) | None => self.finish(Ending::Closed),
             }

@@ -7,6 +7,19 @@ The README says what stays compatible between releases under
 
 ## Unreleased
 
+### Added
+
+- Security keys (FIDO2, with `hmac-secret`), such as a YubiKey. A key
+  that was added unlocks the store on its own: `vaultctl key add`,
+  `vaultctl unlock --key`.
+- `vaultctl key consent on`: prompts and everything else that took the
+  password take a touch of a key instead, and the password only unlocks
+  the store. The prompt asks for the touch, and for the key's PIN when
+  it wants one.
+- The policy level `touch`, for rules that want a key for some items.
+- `vault-token`, the helper the core talks to keys through. It needs
+  libfido2.
+
 ### Fixed
 
 - The prompt follows the desktop's light or dark setting. It was always

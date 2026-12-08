@@ -241,6 +241,7 @@ fn await_request(admin: &mut Client) -> ConsentInfo {
 fn answer(admin: &mut Client, request: &ConsentInfo, allow: bool, lifetime: Lifetime) {
     admin
         .call(Call::AnswerConsent(AnswerConsent {
+            key: None,
             id: request.id,
             password: allow.then(|| Secret::from("pw")),
             lifetime: allow.then_some(lifetime),

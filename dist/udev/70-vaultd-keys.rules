@@ -1,0 +1,4 @@
+# Security keys, for vaultd in system mode. The core there runs as a user
+# of its own, vaultd-<uid>, which `vaultd-system on` puts in the group
+# vaultd-keys. The user at the seat keeps the access systemd gives them.
+ACTION!="remove", SUBSYSTEM=="hidraw", ENV{ID_FIDO_TOKEN}=="1", GROUP="vaultd-keys", MODE="0660"

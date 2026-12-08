@@ -99,6 +99,14 @@ and it can answer a prompt in your place. In user mode that answer can
 leave a permission that lasts. In system mode the permission lasts until
 the store locks, and anything longer is given at the prompt or by root.
 
+With a security key for consent (`vaultctl key consent on`), the
+password only unlocks the store. Reading a secret, answering a prompt
+and every change take a touch of the key, which a look-alike window
+cannot fake. What a program running as you can still do then: in user
+mode, copy the database and open it with a password it caught; in both
+modes, ask for a touch at the moment you expect one, which wins it one
+answer.
+
 Offline guessing runs at the speed Argon2id allows. A program with the
 database and `service.key` can also test guesses of an item's
 attributes, which reveals nothing about secrets.

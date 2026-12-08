@@ -169,6 +169,7 @@ fn a_prompt_with_no_display_leaves_the_request_to_a_terminal() {
     };
     assert_eq!(waiting.len(), 1);
     consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: Some(Secret::from("pw")),
         lifetime: None,

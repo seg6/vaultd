@@ -90,12 +90,6 @@ pub fn validate(policy: &Policy) -> Result<()> {
         if subject.exe.as_ref().is_some_and(String::is_empty) {
             return Err(bad("subject.exe must not be empty"));
         }
-        if rule.level == Some(Level::Touch) {
-            return Err(Error::Unsupported(format!(
-                "rule {}: touch consent requires a FIDO2 keyslot, which this build does not support",
-                index + 1
-            )));
-        }
     }
     Ok(())
 }
@@ -353,10 +347,7 @@ mod tests {
     fn validation_rejects_what_cannot_work() {
         let mut touch = rule(Action::Ask);
         touch.level = Some(Level::Touch);
-        assert!(matches!(
-            validate(&Policy { rules: vec![touch] }),
-            Err(Error::Unsupported(_))
-        ));
+        assert!(validate(&Policy { rules: vec![touch] }).is_ok());
 
         let mut empty = rule(Action::Allow);
         empty.subject.class = Some(Vec::new());

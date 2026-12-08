@@ -141,6 +141,41 @@ pub fn wrong_password() -> String {
     plain("wrong-password")
 }
 
+pub fn use_key() -> String {
+    plain("use-key")
+}
+
+pub fn use_password() -> String {
+    plain("use-password")
+}
+
+pub fn pin() -> String {
+    plain("pin")
+}
+
+pub fn key_ready(request: &PromptRequest) -> String {
+    plain(match request.what {
+        PromptWhat::Unlock => "key-ready-unlock",
+        PromptWhat::Access(_) => "key-ready",
+    })
+}
+
+pub fn key_touch() -> String {
+    plain("key-touch")
+}
+
+pub fn key_insert() -> String {
+    plain("key-insert")
+}
+
+pub fn key_needed() -> String {
+    plain("key-needed")
+}
+
+pub fn key_pin() -> String {
+    plain("key-pin")
+}
+
 pub fn window_title(request: &PromptRequest) -> String {
     plain(match request.what {
         PromptWhat::Unlock => "window-unlock",
@@ -421,6 +456,7 @@ mod tests {
             lifetimes: Vec::new(),
             lifetime: Lifetime::Once,
             timeout: 120,
+            key: Default::default(),
         }
     }
 

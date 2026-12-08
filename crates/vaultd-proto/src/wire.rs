@@ -94,6 +94,13 @@ pub enum Call {
     Import(Import),
     SshGenerate(SshGenerate),
     SshList,
+    KeyAdd(KeyAdd),
+    KeyList,
+    KeyRemove(ById),
+    /// Proves the user is here with a touch of a security key: what
+    /// [`Call::Authenticate`] does with the password.
+    AuthenticateKey(AuthenticateKey),
+    SetKeyConsent(SetKeyConsent),
 }
 
 impl Call {
@@ -105,6 +112,11 @@ impl Call {
             Call::Import(_) => "Import",
             Call::SshGenerate(_) => "SshGenerate",
             Call::SshList => "SshList",
+            Call::KeyAdd(_) => "KeyAdd",
+            Call::KeyList => "KeyList",
+            Call::KeyRemove(_) => "KeyRemove",
+            Call::AuthenticateKey(_) => "AuthenticateKey",
+            Call::SetKeyConsent(_) => "SetKeyConsent",
             Call::Hello(_) => "Hello",
             Call::Confirm(_) => "Confirm",
             Call::Status => "Status",
@@ -170,6 +182,8 @@ pub enum Reply {
     Imported(Imported),
     SshKey(SshKeyInfo),
     SshKeys(Vec<SshKeyInfo>),
+    Key(KeyInfo),
+    Keys(KeysReply),
 }
 
 /// Something the core tells a connection without being asked.
@@ -258,6 +272,9 @@ pub struct ErrorBody {
     /// item to ask for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<Id>,
+    /// Why a security key gave nothing, when that is why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<crate::token::TokenError>,
 }
 
 impl ErrorBody {
@@ -267,6 +284,7 @@ impl ErrorBody {
             msg: msg.into(),
             level: None,
             item: None,
+            token: None,
         }
     }
 }
@@ -333,6 +351,13 @@ pub struct StatusReply {
     pub items: u64,
     /// Whether this connection holds a fresh password authentication.
     pub authenticated: bool,
+    /// Security keys that unlock the store.
+    #[serde(default)]
+    pub keys: u32,
+    /// Whether consent takes a security key instead of the password.
+    /// Known only while the store is unlocked.
+    #[serde(default)]
+    pub touch: bool,
 }
 
 // --- keys ------------------------------------------------------------------
@@ -353,6 +378,16 @@ pub struct InitReply {
 pub enum Credential {
     Password(Secret),
     Recovery(Secret),
+    /// A touch of one of the store's security keys.
+    Key(KeyPin),
+}
+
+/// The PIN a security key without a fingerprint reader wants. Most keys
+/// ask for it; leave it out to learn whether this one does.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct KeyPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Secret>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -697,6 +732,50 @@ pub struct SshGenerate {
     pub label: String,
 }
 
+// --- security keys -------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyAdd {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Secret>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AuthenticateKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<Secret>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetKeyConsent {
+    /// Whether consent takes a touch of a security key, and the password
+    /// only unlocks.
+    pub touch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyInfo {
+    pub id: Id,
+    pub label: String,
+    /// What the key called itself when it was added.
+    pub product: String,
+    /// The model, as its maker's identifier, in hex.
+    pub aaguid: String,
+    /// Unix seconds.
+    pub added: i64,
+    /// Unix seconds, if it was used after being added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeysReply {
+    pub keys: Vec<KeyInfo>,
+    /// Whether consent takes a touch of one of them.
+    pub touch: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKeyInfo {
     pub id: Id,
@@ -818,9 +897,13 @@ pub struct ConsentInfo {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AnswerConsent {
     pub id: Id,
-    /// The store password. `None` declines the request.
+    /// The store password. `None`, without `key`, declines the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<Secret>,
+    /// Answer with a touch of a security key instead, giving its PIN if
+    /// it wants one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyPin>,
     /// Defaults to the shortest lifetime on offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<Lifetime>,

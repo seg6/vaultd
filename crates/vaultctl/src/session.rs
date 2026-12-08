@@ -8,9 +8,10 @@ use std::path::Path;
 
 use zeroize::Zeroize;
 
+use vaultd_proto::token::TokenError;
 use vaultd_proto::{
-    Authenticate, Call, Client, ClientError, Credential, ErrorCode, HelloReply, Level, Reply,
-    Secret, Unlock,
+    Authenticate, AuthenticateKey, Call, Client, ClientError, Credential, ErrorBody, ErrorCode,
+    HelloReply, KeyInfo, KeyPin, Level, Reply, Secret, StoreState, Unlock,
 };
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -249,9 +250,18 @@ impl Session {
     }
 
     /// Presents the password, unlocking the store if it is locked. Asks at
-    /// most once per run.
+    /// most once per run. Where the store takes a security key for consent,
+    /// the password only unlocks it, and a touch is asked for after.
     pub fn elevate(&mut self) -> Result<()> {
         if self.elevated {
+            return Ok(());
+        }
+        let status = match self.call(Call::Status)? {
+            Reply::Status(status) => status,
+            _ => return Err(Failure::new("vaultd sent an unexpected reply")),
+        };
+        if status.state == StoreState::Unlocked && status.touch {
+            self.touch_key()?;
             return Ok(());
         }
         let password = self.password("Password")?;
@@ -261,10 +271,85 @@ impl Session {
             Ok(_) => self.elevated = true,
             Err(ClientError::Server(body)) if body.code == ErrorCode::Locked => {
                 self.unlock(Credential::Password(copy(&password)))?;
+                // The store was locked, so whether it takes a key was not
+                // known until now.
+                if let Reply::Status(status) = self.call(Call::Status)?
+                    && status.touch
+                {
+                    self.touch_key()?;
+                }
+            }
+            Err(ClientError::Server(body))
+                if body.code == ErrorCode::NeedsConsent && body.level == Some(Level::Touch) =>
+            {
+                self.touch_key()?;
             }
             Err(err) => return Err(err.into()),
         }
         self.presented = Some(password);
+        Ok(())
+    }
+
+    /// Runs a call that waits for a security key, asking for the key's PIN
+    /// when it wants one.
+    pub fn with_key<T>(
+        &mut self,
+        say: &str,
+        mut make: impl FnMut(Option<Secret>) -> Call,
+        mut take: impl FnMut(Reply) -> Option<T>,
+    ) -> Result<T> {
+        let mut pin: Option<Secret> = None;
+        for _ in 0..4 {
+            eprintln!("{say}");
+            match self.client.call(make(pin.as_ref().map(copy))) {
+                Ok(reply) => {
+                    return take(reply)
+                        .ok_or_else(|| Failure::new("vaultd sent an unexpected reply"));
+                }
+                Err(ClientError::Server(ErrorBody {
+                    token: Some(why), ..
+                })) if matches!(
+                    why,
+                    TokenError::PinRequired | TokenError::PinWrong { .. } | TokenError::UvBlocked
+                ) =>
+                {
+                    if pin.is_some() || !matches!(why, TokenError::PinRequired) {
+                        eprintln!("vaultctl: {why}");
+                    }
+                    pin = Some(self.password("Security key PIN")?);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(Failure::new("giving up on the security key"))
+    }
+
+    /// Proves presence with a touch of one of the store's keys.
+    pub fn touch_key(&mut self) -> Result<KeyInfo> {
+        let key = self.with_key(
+            "Touch your security key.",
+            |pin| Call::AuthenticateKey(AuthenticateKey { pin }),
+            |reply| match reply {
+                Reply::Key(key) => Some(key),
+                _ => None,
+            },
+        )?;
+        self.elevated = true;
+        Ok(key)
+    }
+
+    /// Unlocks with a touch of one of the store's keys.
+    pub fn unlock_key(&mut self) -> Result<()> {
+        self.with_key(
+            "Touch your security key.",
+            |pin| {
+                Call::Unlock(Unlock {
+                    credential: Credential::Key(KeyPin { pin }),
+                })
+            },
+            |reply| matches!(reply, Reply::Done).then_some(()),
+        )?;
+        self.elevated = true;
         Ok(())
     }
 
@@ -299,6 +384,14 @@ impl Session {
     ) -> std::result::Result<Reply, ClientError> {
         match self.client.call_with_fd(make(), file) {
             Err(ClientError::Server(body))
+                if body.code == ErrorCode::NeedsConsent && body.level == Some(Level::Touch) =>
+            {
+                self.touch_key().map_err(|failure| {
+                    ClientError::Server(ErrorBody::new(ErrorCode::Denied, failure.0))
+                })?;
+                self.client.call_with_fd(make(), file)
+            }
+            Err(ClientError::Server(body))
                 if body.code == ErrorCode::NeedsConsent && self.presented.is_some() =>
             {
                 let password = self.presented.as_ref().map(copy).expect("checked above");
@@ -324,9 +417,7 @@ impl Session {
         match self.client.call(make()) {
             Err(ClientError::Server(body))
                 if !self.elevated
-                    && (body.code == ErrorCode::Locked
-                        || (body.code == ErrorCode::NeedsConsent
-                            && body.level != Some(Level::Touch))) =>
+                    && (body.code == ErrorCode::Locked || body.code == ErrorCode::NeedsConsent) =>
             {
                 self.elevate()?;
                 Ok(self.client.call(make())?)

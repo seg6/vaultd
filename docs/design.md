@@ -148,6 +148,7 @@ the user.
 | `docker-credential-vaultd` | user | no | none | implemented |
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
+| `vault-token` | as the core | no | none | implemented |
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
 | `vaultd-system` | root | no | none | implemented |
 
@@ -638,7 +639,7 @@ allow".
 | Level | How the core checks it | State |
 |---|---|---|
 | `password` | The core verifies the bytes by unwrapping the password keyslot. Failed attempts are rate limited. | implemented |
-| `touch` | The core talks to a FIDO2 token itself and requires user verification. | planned |
+| `touch` | A FIDO2 key signs a challenge the core just made, with user presence and user verification. The core checks the signature against the public key it sealed when the key was added. | implemented |
 
 Input injection can produce a click on every current compositor. A click
 therefore proves nothing, and the core does not offer it.
@@ -791,7 +792,7 @@ because any program can put up its own overlay.
 Any program of the same user can draw an identical window and ask for
 the password. It can also start its own core and point that core at a
 display of its choosing. Both stay possible until consent can be a
-hardware touch.
+hardware touch, for a store that takes one (section 11.3).
 
 ## 6. Grants
 
@@ -926,7 +927,9 @@ Other notes:
 - While the store is unlocked, the core reads which collection has an
   alias from the collections' sealed descriptions. It does not use the
   copy that the database keeps in the clear for a locked store.
-- The core rejects `level = "touch"` until FIDO2 keyslots exist.
+- The core rejects `level = "touch"` in a store without a security key.
+  A store that takes a key for consent (11.3) raises every rule to
+  `touch`.
 - Storing a new item needs no consent, because it discloses nothing. A
   `deny` rule on `write` still applies.
 
@@ -1001,7 +1004,7 @@ every sensitive column before it reaches SQLite.
 ```
 password ──Argon2id──▶ KEK ──unwrap──▶ MK                    (password keyslot)
 recovery code ──HKDF──▶ KEK ──unwrap──▶ MK                   (recovery keyslot)
-FIDO2 hmac-secret ──HKDF──▶ KEK ──unwrap──▶ MK or CK         (planned)
+FIDO2 hmac-secret ──HKDF──▶ KEK ──unwrap──▶ MK                (key keyslot)
 
 MK ──HKDF "meta"────▶ metadata key     (labels, attributes)
 MK ──HKDF "sealed"──▶ sealed-blob key  (policy)
@@ -1024,7 +1027,7 @@ A collection's protection decides which keyslots can unwrap its CK:
 | Protection | CK is wrapped under | State |
 |---|---|---|
 | `login` | MK | implemented |
-| `gesture` | a hardware keyslot only | planned |
+| `gesture` | a security key only | planned |
 
 SK protects no secrets. It exists so that the core can match attributes
 and write audit records while the store is locked.
@@ -1672,9 +1675,59 @@ A second session of the same user, such as a console next to the
 desktop, keeps the user logged in, so logging out of one of the sessions
 leaves the store open.
 
-### 11.3 Planned
+### 11.3 Security keys
 
-FIDO2 keyslots using `hmac-secret` with user verification.
+```
+vaultctl key add
+vaultctl key consent on
+```
+
+A security key is a FIDO2 credential the core makes for the store: ES256,
+not discoverable, usable only with user verification (credProtect 3),
+with the `hmac-secret` extension. The relying party is `vaultd:` and the
+store id in hex. Adding one takes a fresh password and two touches: one
+makes the credential, one gets its `hmac-secret` output for the store's
+unlock salt, SHA-256 of `vaultd unlock` and the store id. That output,
+through HKDF, wraps MK in a keyslot of the key's own (8.1). The
+credential id, the public key, the signature counter and the key's name
+go into a sealed record.
+
+The key is used two ways:
+
+- To unlock, the core asks for the `hmac-secret` output and unwraps MK
+  with it. An authenticator gives a different output without user
+  verification, so a touch alone opens nothing.
+- For consent and freshness, the core makes up a challenge and the key
+  signs it. The core checks the relying party, the user-present and
+  user-verified flags, the signature against the sealed public key, and
+  that the counter moved forward.
+
+The core reaches keys through `vault-token`, a helper it starts for each
+request with a socket pair, as it does the prompt. The helper links
+libfido2, finds the key, picks the first one touched when there are
+several, and reports when it waits for a touch. The core believes
+nothing it says: a signature has to verify, and a wrong `hmac-secret`
+output unwraps nothing.
+
+With `vaultctl key consent on` the store takes a key for consent. The
+setting is in the sealed record, so it is known only while the store is
+unlocked. Then:
+
+- The password unlocks the store and gives nothing else. `Authenticate`
+  with it is refused with `needs_consent` at level `touch`, and an
+  unlock with it leaves the connection not fresh.
+- `AuthenticateKey` makes a connection fresh, and so does the recovery
+  code, which stands in for a lost key.
+- A prompt asks for a touch only. A prompt for a locked store offers the
+  password or a key: the password opens the store and the prompt then
+  asks for the touch, and a key does both at once.
+- Grants made by a touch have level `touch`.
+
+Removing the last key turns the setting off. Changing keys or the
+setting takes what a change to the policy takes (12.3).
+
+Collections that take a touch for every read (`gesture`, 8.1) are
+planned.
 
 ## 12. System mode
 
@@ -1826,8 +1879,10 @@ System mode does not change the following.
   It cannot take a copy of the store, give a program a standing grant by
   path, or change the policy (12.3). The prompt runs as the user, where
   the display is, and a program of the user's can watch or replace it.
-  This ends when consent can be a touch on a hardware key that the core
-  talks to itself.
+  With a security key for consent (11.3) the password only unlocks the
+  store: reading, answering and every change take a touch, which a
+  look-alike window cannot fake. The core's user is put in the group
+  `vaultd-keys`, which a udev rule gives the keys to.
 - Identity is as good as its source (4.3). The message bus still names
   whoever opened a connection, a sandbox's identity is still
   self-declared, and the front end is still a program of the user's that
@@ -2107,8 +2162,8 @@ a grant, but labels and attributes cannot be enumerated without a grant.
 
 A click proves nothing against input injection. With the creator rule
 and package-matched grants, prompts are rare enough that asking for the
-password is tolerable, and the same goes for a touch once a token is
-enrolled.
+password is tolerable, and the same goes for a touch of a security
+key.
 
 ### Per-caller lock state on D-Bus
 

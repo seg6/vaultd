@@ -19,7 +19,9 @@ use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
 use vaultd::server;
 use vaultd::subject::pidfd_open;
-use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptVerdict, PromptWhat};
+use vaultd::token::Tokens;
+use vaultd::token::soft::SoftKey;
+use vaultd_proto::prompt::{PromptAnswer, PromptKey, PromptRequest, PromptVerdict, PromptWhat};
 use vaultd_proto::*;
 
 const SOON: Option<Duration> = Some(Duration::from_secs(10));
@@ -28,6 +30,8 @@ const SOON: Option<Duration> = Some(Duration::from_secs(10));
 #[derive(Clone)]
 enum Step {
     Password(&'static str, Lifetime),
+    /// Answer with a touch of a security key.
+    Key(Lifetime),
     Cancel,
     /// Do nothing until the test says to go on, like a user who has not
     /// answered yet.
@@ -143,7 +147,7 @@ impl Launch for Stub {
             let verdict = || -> Option<PromptVerdict> {
                 let message = frame::recv(sock.as_fd()).ok()??;
                 let verdict: PromptVerdict = frame::decode(&message.payload).unwrap();
-                seen.lock().unwrap().verdicts.push(verdict);
+                seen.lock().unwrap().verdicts.push(verdict.clone());
                 note(format!("{verdict:?}"));
                 Some(verdict)
             };
@@ -182,9 +186,28 @@ impl Launch for Stub {
                         }
                         match verdict() {
                             Some(
-                                PromptVerdict::WrongPassword | PromptVerdict::Throttled { .. },
+                                PromptVerdict::WrongPassword
+                                | PromptVerdict::Throttled { .. }
+                                | PromptVerdict::NeedsKey,
                             ) => {}
                             _ => return Some(0),
+                        }
+                    }
+                    Step::Key(lifetime) => {
+                        let answer = frame::encode(&PromptAnswer::Key {
+                            lifetime,
+                            pin: None,
+                        })
+                        .unwrap();
+                        if frame::send(sock.as_fd(), &answer, None).is_err() {
+                            return Some(0);
+                        }
+                        loop {
+                            match verdict() {
+                                Some(PromptVerdict::Touch | PromptVerdict::Insert) => {}
+                                Some(PromptVerdict::KeyFailed(_)) => break,
+                                _ => return Some(0),
+                            }
                         }
                     }
                 }
@@ -612,6 +635,7 @@ fn without_a_display_the_request_waits_for_a_terminal() {
     let (mut relay, _) = Client::connect_on(&daemon.socket, "relay", Channel::Relayed).unwrap();
     let answer = |password: &str| {
         Call::AnswerConsent(AnswerConsent {
+            key: None,
             id: ticket.id,
             password: Some(Secret::from(password)),
             lifetime: None,
@@ -663,6 +687,7 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
 
     let ticket = consent(client.call(access(&[item])));
     let declined = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: None,
         lifetime: None,
@@ -676,6 +701,7 @@ fn without_a_prompter_a_terminal_can_grant_or_decline() {
 
     let ticket = consent(client.call(access(&[item])));
     let granted = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: Some(Secret::from("pw")),
         lifetime: Some(Lifetime::Persistent),
@@ -1056,6 +1082,7 @@ fn an_answer_from_a_terminal_takes_the_prompt_down() {
     let ticket = consent(client.call(access(&[item])));
     stub.await_prompts(1);
     let done = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: Some(Secret::from("pw")),
         lifetime: Some(Lifetime::Session),
@@ -1362,6 +1389,7 @@ fn password(password: &str) -> PromptAnswer {
 
 fn answer_at_a_terminal(admin: &mut Client, ticket: &ConsentInfo) -> ConsentInfo {
     consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: Some(Secret::from("pw")),
         lifetime: None,
@@ -1576,4 +1604,79 @@ fn a_prompt_names_programs_by_what_they_run() {
     let log = consent_log(&mut admin);
     let relayed = format!("relayed by {}", own.display());
     assert!(log[0].contains(&relayed), "{log:?}");
+}
+
+/// A store that takes a key for consent, its key, and an item nobody may
+/// read yet.
+fn touch_store(name: &str, stub: &Stub) -> (Daemon, Client, Arc<SoftKey>, Id) {
+    let key = Arc::new(SoftKey::new());
+    let settings = Settings {
+        tokens: Tokens::Custom(key.clone()),
+        ..stub.settings()
+    };
+    let (daemon, mut admin) = Daemon::start(name, settings);
+    let item = orphan(&mut admin, "x");
+    admin
+        .call(Call::KeyAdd(KeyAdd {
+            label: "desk".into(),
+            pin: None,
+        }))
+        .unwrap();
+    admin
+        .call(Call::SetKeyConsent(SetKeyConsent { touch: true }))
+        .unwrap();
+    (daemon, admin, key, item)
+}
+
+#[test]
+fn where_consent_takes_a_key_the_prompt_asks_for_a_touch() {
+    let stub = Stub::playing(&[&[Step::Key(Lifetime::Session)]]);
+    let (daemon, _admin, _key, item) = touch_store("prompt-touch", &stub);
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    assert_eq!(done.lifetime, Some(Lifetime::Session));
+    assert_eq!(stub.seen().requests[0].key, PromptKey::Only);
+    stub.await_verdict(PromptVerdict::Accepted);
+    assert!(stub.seen().verdicts.contains(&PromptVerdict::Touch));
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+}
+
+#[test]
+fn the_password_opens_a_locked_store_and_a_touch_then_allows() {
+    let stub = Stub::playing(&[&[
+        Step::Password("pw", Lifetime::Once),
+        Step::Key(Lifetime::Once),
+    ]]);
+    let (daemon, mut admin, _key, item) = touch_store("prompt-locked", &stub);
+    admin.call(Call::Lock).unwrap();
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    // Locked, the store could not say it takes a key; it has one, though.
+    assert_eq!(stub.seen().requests[0].key, PromptKey::Offer);
+    stub.await_verdict(PromptVerdict::Accepted);
+    let verdicts = stub.seen().verdicts.clone();
+    assert_eq!(verdicts.first(), Some(&PromptVerdict::NeedsKey));
+    assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+}
+
+#[test]
+fn a_touch_alone_opens_a_locked_store_and_allows() {
+    let stub = Stub::playing(&[&[Step::Key(Lifetime::Once)]]);
+    let (daemon, mut admin, key, item) = touch_store("prompt-key-unlock", &stub);
+    admin.call(Call::Lock).unwrap();
+    let before = key.requests();
+    let mut client = daemon.connect();
+
+    let ticket = consent(client.call(access(&[item])));
+    let done = outcome(&mut client, &ticket.id);
+    assert_eq!(done.state, ConsentState::Granted);
+    // One touch did both.
+    assert_eq!(key.requests(), before + 1);
+    assert_eq!(state(&mut client), StoreState::Unlocked);
 }

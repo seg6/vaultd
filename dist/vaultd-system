@@ -112,14 +112,19 @@ need_root() {
     [ "$(id -u)" -eq 0 ] || die "must be run as root"
 }
 
-# Makes the user the core runs as, if there is none yet. Written down
-# where the system's users are declared, so it is made again on a machine
-# whose user database is rebuilt; the unit hands the store to it.
+# Makes the user the core runs as, if there is none yet, and puts it in
+# the group that may use security keys (dist/udev/70-vaultd-keys.rules).
+# Written down where the system's users are declared, so it is made again
+# on a machine whose user database is rebuilt; the unit hands the store to
+# it. Run again for a user that is there, it adds what an older version
+# left out.
 make_core_user() {
-    getent passwd "$service_user" > /dev/null && return
     install -d -m 0755 /etc/sysusers.d
-    printf 'u %s - "vaultd store of user %s" %s\n' "$service_user" "$uid" "$kept" \
-        > "/etc/sysusers.d/$service_user.conf"
+    {
+        printf 'u %s - "vaultd store of user %s" %s\n' "$service_user" "$uid" "$kept"
+        printf 'g vaultd-keys -\n'
+        printf 'm %s vaultd-keys\n' "$service_user"
+    } > "/etc/sysusers.d/$service_user.conf"
     systemd-sysusers "$service_user.conf" || true
     getent passwd "$service_user" > /dev/null ||
         die "systemd-sysusers did not create the user $service_user"

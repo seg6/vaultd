@@ -425,6 +425,7 @@ fn a_locked_store_is_asked_to_open_and_git_goes_on_without_it_otherwise() {
         };
         assert!(waiting[0].unlock);
         let _ = client.call(Call::AnswerConsent(AnswerConsent {
+            key: None,
             id: waiting[0].id,
             password: password.map(|password| Secret::new(password.as_bytes().to_vec())),
             lifetime: None,

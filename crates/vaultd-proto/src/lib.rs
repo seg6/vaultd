@@ -10,6 +10,7 @@ mod id;
 pub mod prompt;
 mod secret;
 pub mod shown;
+pub mod token;
 mod wire;
 
 pub use backup::*;

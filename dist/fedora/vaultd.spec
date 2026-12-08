@@ -16,6 +16,7 @@ BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc
 BuildRequires:  pam-devel
+BuildRequires:  libfido2-devel
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 Requires:       dbus
@@ -79,6 +80,8 @@ fi
 %{_bindir}/vaultctl
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt
+%{_bindir}/vault-token
+%{_udevrulesdir}/70-vaultd-keys.rules
 %{_bindir}/git-credential-vaultd
 %{_bindir}/docker-credential-vaultd
 %{_libdir}/security/pam_vaultd.so
@@ -92,6 +95,7 @@ fi
 %{_mandir}/man1/vaultctl.1*
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
+%{_mandir}/man1/vault-token.1*
 %{_mandir}/man1/git-credential-vaultd.1*
 %{_mandir}/man1/docker-credential-vaultd.1*
 %{_mandir}/man8/pam_vaultd.8*

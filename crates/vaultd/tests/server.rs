@@ -503,7 +503,8 @@ fn a_deny_rule_beats_a_grant_and_policy_survives_a_lock() {
         code(client.call(Call::SetPolicy(SetPolicy {
             policy: Policy { rules: vec![touch] },
         }))),
-        ErrorCode::Unsupported
+        ErrorCode::Invalid,
+        "a touch rule needs a security key on the store"
     );
 
     let mut deny = rule(Action::Deny);

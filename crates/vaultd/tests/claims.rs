@@ -297,6 +297,7 @@ fn a_process_that_simply_asks_for_every_secret_gets_nothing_without_the_store_pa
     assert_eq!(asked.state, ConsentState::Pending);
     assert_eq!(
         code(asker.call(Call::AnswerConsent(AnswerConsent {
+            key: None,
             id: asked.id,
             password: Some(Secret::from("guess")),
             lifetime: Some(Lifetime::Persistent),
@@ -944,6 +945,7 @@ fn a_rule_that_asks_every_time_is_not_met_by_standing_permission() {
         assert_eq!(asked.lifetimes, [Lifetime::Once]);
         asker
             .call(Call::AnswerConsent(AnswerConsent {
+                key: None,
                 id: asked.id,
                 password: Some(Secret::from("pw")),
                 lifetime: None,

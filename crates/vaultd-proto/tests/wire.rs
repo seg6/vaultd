@@ -93,6 +93,7 @@ fn responses_round_trip() {
             msg: "password required".into(),
             level: Some(Level::Password),
             item: None,
+            token: None,
         }),
     })
     .unwrap();

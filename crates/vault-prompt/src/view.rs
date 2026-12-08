@@ -9,7 +9,8 @@ use eframe::egui::{
     self, Key, Label, Margin, RichText, TextStyle, TextWrapMode, Ui, Vec2, WidgetText, vec2,
 };
 use vaultd_proto::Lifetime;
-use vaultd_proto::prompt::{PromptAnswer, PromptRequest, PromptWhat};
+use vaultd_proto::prompt::{PromptAnswer, PromptKey, PromptRequest, PromptWhat};
+use vaultd_proto::token::TokenError;
 
 use crate::field::PasswordField;
 use crate::text;
@@ -25,6 +26,17 @@ pub enum State {
     Checking,
     /// No answer is taken until this instant.
     Throttled(Instant),
+}
+
+/// What a security key is doing, or did last.
+pub enum KeyNote {
+    /// Nothing yet: the user is to choose the button and then touch.
+    Ready,
+    Insert,
+    Touch,
+    /// The password opened the store; what is asked takes a key too.
+    Needed,
+    Failed(TokenError),
 }
 
 /// What the user did in a frame.
@@ -54,6 +66,11 @@ pub struct View {
     /// How wide the prompt is: [`WIDTH`], or wider where the choice of
     /// lifetimes needs it.
     width: f32,
+    /// The answer is a touch of a security key, not the password.
+    pub key: bool,
+    /// The key wants its PIN, and the field is for that.
+    pub pin: bool,
+    pub key_note: KeyNote,
 }
 
 impl View {
@@ -77,8 +94,16 @@ impl View {
             face,
             round,
             width,
+            key: request.key == PromptKey::Only,
+            pin: false,
+            key_note: KeyNote::Ready,
             request,
         }
+    }
+
+    /// Whether the user may switch between the password and a key.
+    fn can_switch(&self) -> bool {
+        self.request.key == PromptKey::Offer
     }
 
     /// The request in one breath, for a screen reader: what the heading,
@@ -121,6 +146,13 @@ impl View {
 
     /// The answer the user has entered. Wipes the field.
     pub fn answer(&mut self) -> PromptAnswer {
+        if self.key {
+            let pin = self.pin.then(|| self.field.take());
+            return PromptAnswer::Key {
+                lifetime: self.lifetime,
+                pin,
+            };
+        }
         PromptAnswer::Password {
             password: self.field.take(),
             lifetime: self.lifetime,
@@ -340,7 +372,14 @@ impl View {
         } else {
             16.0
         });
-        let field = self.field.show(ui, look, editing, &text::password());
+        // With a key, the field is there only for its PIN.
+        let shows_field = !self.key || self.pin;
+        let label = if self.key {
+            text::pin()
+        } else {
+            text::password()
+        };
+        let field = self.field.show(ui, look, editing && shows_field, &label);
         // The window opens with the field focused, and the field is all a
         // screen reader then reads out. Who is asking for what goes with it.
         let asked = self.spoken();
@@ -351,18 +390,28 @@ impl View {
         // another control: at the start, after a wrong password, and when
         // focus was dropped by a click on nothing or by the window losing it.
         let nothing_focused = ui.memory(|memory| memory.focused().is_none());
-        if editing && (self.focus_field || nothing_focused) {
+        if editing && shows_field && (self.focus_field || nothing_focused) {
             field.request_focus();
             self.focus_field = false;
         }
 
         let status = match self.state {
+            State::Checking if self.key => Some(match &self.key_note {
+                KeyNote::Insert => (text::key_insert(), palette.text),
+                _ => (text::key_touch(), palette.text),
+            }),
             State::Checking => Some((text::checking(), palette.muted)),
             State::Throttled(until) => {
                 let left = until.saturating_duration_since(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
                 Some((text::throttled(left.as_secs() + 1), palette.error))
             }
+            State::Editing if self.key => Some(match &self.key_note {
+                KeyNote::Failed(TokenError::PinRequired) => (text::key_pin(), palette.text),
+                KeyNote::Failed(why) => (why.to_string(), palette.error),
+                KeyNote::Needed => (text::key_needed(), palette.text),
+                _ => (text::key_ready(&self.request), palette.muted),
+            }),
             State::Editing if self.wrong => Some((text::wrong_password(), palette.error)),
             State::Editing => {
                 let left = self.deadline.saturating_duration_since(Instant::now());
@@ -382,10 +431,34 @@ impl View {
             PromptWhat::Unlock => (text::cancel(), text::unlock()),
             PromptWhat::Access(_) => (text::deny(), text::allow()),
         };
-        let ready = editing && !self.field.is_empty();
+        let ready = editing && (!shows_field || !self.field.is_empty());
         let mut submit =
             ready && field.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         let mut cancel = false;
+        if self.can_switch() {
+            let other = if self.key {
+                text::use_password()
+            } else {
+                text::use_key()
+            };
+            let switch = ui
+                .vertical_centered(|ui| {
+                    ui.add_enabled(
+                        editing,
+                        egui::Button::new(RichText::new(other).size(SMALL)).frame(false),
+                    )
+                })
+                .inner;
+            if switch.clicked() {
+                self.key = !self.key;
+                self.pin = false;
+                self.key_note = KeyNote::Ready;
+                self.wrong = false;
+                self.field.clear();
+                self.focus_field = true;
+            }
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             let width = (ui.available_width() - 10.0) / 2.0;

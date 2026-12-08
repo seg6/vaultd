@@ -1,5 +1,6 @@
 //! The core's error type and its mapping onto protocol errors.
 
+use vaultd_proto::token::TokenError;
 use vaultd_proto::{ErrorBody, ErrorCode, Id, Level};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +34,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Internal(String),
+    /// A security key gave nothing.
+    #[error("{0}")]
+    Token(TokenError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,7 +59,7 @@ impl Error {
             Error::NeedsConsent(level) | Error::NeedsConsentFor(level, _) => {
                 (ErrorCode::NeedsConsent, Some(*level))
             }
-            Error::Denied(_) => (ErrorCode::Denied, None),
+            Error::Denied(_) | Error::Token(_) => (ErrorCode::Denied, None),
             Error::NotFound(_) => (ErrorCode::NotFound, None),
             Error::Exists(_) => (ErrorCode::Exists, None),
             Error::RateLimited(_) => (ErrorCode::RateLimited, None),
@@ -75,6 +79,10 @@ impl Error {
             msg,
             level,
             item,
+            token: match self {
+                Error::Token(why) => Some(why.clone()),
+                _ => None,
+            },
         }
     }
 

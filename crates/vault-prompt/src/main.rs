@@ -38,7 +38,7 @@ const USAGE: &str = "\
 Usage: vault-prompt [OPTIONS] --fd N
        vault-prompt [OPTIONS] --attach SOCKET
        vault-prompt [OPTIONS] --demo KIND[:CLASS] [--creator NAME] [--script PATH]
-                    [--collection LABEL] [LABEL...]
+                    [--collection LABEL] [--key offer|only] [LABEL...]
 
 Show one consent prompt for vaultd.
 
@@ -59,7 +59,9 @@ Options:
                            --creator NAME, --script PATH and --collection
                            LABEL set the program that created the items, the
                            script an interpreter runs and the collection the
-                           items are in. The password is \"demo\"
+                           items are in. --key offer|only lets a security key
+                           answer too, or alone. The password is \"demo\",
+                           the key's PIN \"1234\"
   -h, --help               Print help
   -V, --version            Print version
 ";

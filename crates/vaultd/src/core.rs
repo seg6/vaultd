@@ -25,7 +25,9 @@ use crate::events::Sink;
 use crate::grants::{Grants, NewGrant};
 use crate::policy::{self, Decision, Query};
 use crate::subject::{Inspector, Subject};
-use crate::vault::Vault;
+use crate::token;
+use crate::vault::{KeyRecords, Vault};
+use vaultd_proto::token::TokenRequest;
 
 /// How long a password stays good for on the connection that presented it.
 const FRESH: Duration = Duration::from_secs(60);
@@ -59,8 +61,9 @@ pub struct Session {
     hello: bool,
     pub(crate) channel: Channel,
     client: String,
-    /// When the password was last presented here, and the lock epoch then.
-    authenticated: Option<(Instant, u64)>,
+    /// When the password, or a key, was last presented here, the lock
+    /// epoch then, and which of the two it was.
+    authenticated: Option<(Instant, u64, Level)>,
     /// The connection came in on the socket that answers root.
     admin: bool,
     /// Where events for this connection go.
@@ -113,9 +116,14 @@ impl Session {
         &self.client
     }
 
-    fn fresh(&self, epoch: u64) -> bool {
+    fn fresh(&self, epoch: u64) -> Option<Level> {
         self.authenticated
-            .is_some_and(|(at, then)| then == epoch && at.elapsed() < FRESH)
+            .filter(|(at, then, _)| *then == epoch && at.elapsed() < FRESH)
+            .map(|(_, _, level)| level)
+    }
+
+    pub(crate) fn authenticate(&mut self, epoch: u64, level: Level) {
+        self.authenticated = Some((Instant::now(), epoch, level));
     }
 }
 
@@ -160,7 +168,7 @@ pub(crate) struct State {
     pub(crate) audit: Audit,
     pub(crate) failures: VecDeque<Instant>,
     /// Bumped on every lock, so a password presented before it stops counting.
-    epoch: u64,
+    pub(crate) epoch: u64,
     pub(crate) consents: Consents,
     /// What a requester waits after being turned down for the first time.
     pub(crate) consents_cooldown: Duration,
@@ -177,21 +185,27 @@ pub(crate) struct State {
     /// Alerts told lately, so a marked script that reads every minute is
     /// one notification.
     repeats: RefCell<Repeats>,
+    /// The store's security keys, while it is unlocked.
+    pub(crate) keys: KeyRecords,
 }
 
 /// One request as the handlers see it.
 pub(crate) struct Cx<'a> {
     pub(crate) session: &'a Session,
     pub(crate) caller: &'a Caller<'a>,
-    pub(crate) fresh: bool,
+    /// What was presented on the connection lately, if anything.
+    pub(crate) fresh: Option<Level>,
+    /// What the store takes for consent.
+    pub(crate) level: Level,
 }
 
 /// Who a decision is about.
 pub(crate) struct Who<'a> {
     pub(crate) subject: &'a Subject,
     pub(crate) channel: Channel,
-    /// The password was just presented on the subject's own connection.
-    pub(crate) fresh: bool,
+    /// The password, or a key, was just presented on the subject's own
+    /// connection.
+    pub(crate) fresh: Option<Level>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -303,11 +317,15 @@ impl Cx<'_> {
     }
 
     pub(crate) fn require_fresh(&self) -> Result<()> {
-        if self.fresh {
+        if self.is_fresh() {
             Ok(())
         } else {
-            Err(Error::NeedsConsent(Level::Password))
+            Err(Error::NeedsConsent(self.level))
         }
+    }
+
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.fresh >= Some(self.level)
     }
 }
 
@@ -344,6 +362,7 @@ impl Core {
             apart: inspector.apart(),
             sweeps: RefCell::default(),
             repeats: RefCell::default(),
+            keys: KeyRecords::default(),
         };
         // Once now, and then about daily while requests come in.
         state.prune_audit();
@@ -534,6 +553,8 @@ impl Inner {
                 Ok(Reply::Done)
             }
             Call::AddGrant(new) => self.add_grant(session, caller, new),
+            Call::KeyAdd(add) => self.key_add(session, caller, add),
+            Call::AuthenticateKey(auth) => self.authenticate_key(session, caller, auth.pin),
             Call::Export(export) => self.export(session, caller, export),
             Call::Import(import) => self.import(session, caller, import),
             other => {
@@ -591,6 +612,10 @@ impl Inner {
 
     /// Checks a credential. The slow part runs without the state lock, so a
     /// password check never stalls other connections.
+    ///
+    /// Where the store takes a key for consent, the password still unlocks
+    /// it but proves nothing else: only a key, or the recovery code, makes
+    /// the connection fresh.
     fn present(
         &self,
         session: &mut Session,
@@ -599,7 +624,10 @@ impl Inner {
         unlock: bool,
     ) -> Result<Reply> {
         let event = if unlock { "Unlock" } else { "Authenticate" };
-        let _turn = self.turn_to_guess();
+        // Guesses at a password are made one at a time. A key cannot be
+        // guessed at, and waits for a touch, so it does not hold the turn.
+        let is_key = matches!(credential, Credential::Key(_));
+        let _turn = (!is_key).then(|| self.turn_to_guess());
         let material = {
             let mut state = self.lock();
             if !unlock {
@@ -613,12 +641,47 @@ impl Inner {
                     StoreState::Locked => return Err(Error::Locked),
                     StoreState::Uninitialised => return Err(Error::Uninitialised),
                 }
+                if state.consent_level() == Level::Touch
+                    && matches!(credential, Credential::Password(_))
+                {
+                    return Err(Error::NeedsConsent(Level::Touch));
+                }
             }
             state.throttle()?;
             state.vault.unlock_material()?
         };
 
-        let master = material.try_credential(&credential);
+        let master = match &credential {
+            Credential::Key(key) => {
+                let credentials = material.key_credentials();
+                if credentials.is_empty() {
+                    return Err(Error::invalid("the store has no security key"));
+                }
+                let asserted = self
+                    .consent
+                    .tokens
+                    .assert(
+                        TokenRequest::Assert {
+                            rp: token::rp(material.store_id()),
+                            credentials,
+                            challenge: token::challenge(material.store_id(), "unlock").to_vec(),
+                            salt: Some(token::unlock_salt(material.store_id()).to_vec()),
+                            pin: key
+                                .pin
+                                .as_ref()
+                                .map(|pin| Secret::new(pin.expose().to_vec())),
+                        },
+                        &mut |_| {},
+                        &|| false,
+                    )
+                    .map_err(Error::Token)?;
+                asserted
+                    .hmac
+                    .as_ref()
+                    .and_then(|hmac| material.try_key(&asserted.credential, hmac.expose()))
+            }
+            other => material.try_credential(other),
+        };
 
         let mut state = self.lock();
         let cx = state.cx(session, caller);
@@ -641,29 +704,41 @@ impl Inner {
                 _ => return Err(Error::Locked),
             },
         };
+        let how = match credential {
+            Credential::Password(_) => None,
+            Credential::Recovery(_) => Some("recovery code"),
+            Credential::Key(_) => Some("security key"),
+        };
         if !accepted {
             state.failures.push_back(Instant::now());
             let mut record = cx.record(event, "failed");
-            if matches!(credential, Credential::Recovery(_)) {
-                note(&mut record, "recovery code");
+            if let Some(how) = how {
+                note(&mut record, how);
             }
             state.log(record);
             return Err(Error::Denied(
                 match credential {
                     Credential::Password(_) => "wrong password",
                     Credential::Recovery(_) => "wrong recovery code",
+                    Credential::Key(_) => "that security key does not open the store",
                 }
                 .into(),
             ));
         }
         state.failures.clear();
         let mut record = cx.record(event, "ok");
-        if matches!(credential, Credential::Recovery(_)) {
-            note(&mut record, "recovery code");
+        if let Some(how) = how {
+            note(&mut record, how);
         }
         state.log(record);
         if session.channel == Channel::Direct {
-            session.authenticated = Some((Instant::now(), state.epoch));
+            // The recovery code stands in for a lost key.
+            let level = match credential {
+                Credential::Password(_) => Level::Password,
+                Credential::Recovery(_) | Credential::Key(_) => Level::Touch,
+            };
+            let epoch = state.epoch;
+            session.authenticate(epoch, level);
         }
         Ok(Reply::Done)
     }
@@ -675,6 +750,7 @@ impl State {
             session,
             caller,
             fresh: session.fresh(self.epoch),
+            level: self.consent_level(),
         }
     }
 
@@ -870,12 +946,23 @@ impl State {
             Some(bytes) => decode(&bytes).map_err(|_| Error::Corrupt("policy"))?,
             None => policy::default_policy(),
         };
+        self.keys = self.vault.key_records()?;
         Ok(())
+    }
+
+    /// What consent takes: the password, or a touch of a key.
+    pub(crate) fn consent_level(&self) -> Level {
+        if self.keys.touch {
+            Level::Touch
+        } else {
+            Level::Password
+        }
     }
 
     pub(crate) fn relock(&mut self) {
         self.vault.lock();
         self.grants.clear();
+        self.keys = KeyRecords::default();
         self.policy = policy::default_policy();
         self.epoch += 1;
         // A lock ends everything that was waiting on the user.
@@ -909,7 +996,7 @@ impl State {
         })?;
         self.grants.clear();
         self.policy = policy::default_policy();
-        session.authenticated = Some((Instant::now(), self.epoch));
+        session.authenticate(self.epoch, Level::Password);
         Ok(Reply::Init(InitReply {
             recovery_code,
             default_collection,
@@ -968,10 +1055,18 @@ impl State {
                     mode: Mode::User,
                     collections,
                     items,
-                    authenticated: cx.fresh,
+                    authenticated: cx.is_fresh(),
+                    keys: match self.vault.state() {
+                        StoreState::Uninitialised => 0,
+                        _ => self.vault.key_count()?,
+                    },
+                    touch: self.keys.touch,
                 }))
             }
             Call::Whoami => Ok(Reply::Whoami(caller.subject.summary())),
+            Call::KeyList => self.key_list(),
+            Call::KeyRemove(id) => self.key_remove(&cx, &id.id),
+            Call::SetKeyConsent(set) => self.set_key_consent(&cx, set),
             Call::Lock | Call::LockWith(_) => {
                 let reason = match call {
                     Call::LockWith(lock) => Some(lock.reason),
@@ -1127,6 +1222,19 @@ impl State {
                 self.require_root(&cx)?;
                 cx.require_fresh()?;
                 policy::validate(&new.policy)?;
+                // A rule nothing can answer would lock its items away.
+                if self.keys.keys.is_empty()
+                    && new
+                        .policy
+                        .rules
+                        .iter()
+                        .any(|rule| rule.level == Some(Level::Touch))
+                {
+                    return Err(Error::invalid(
+                        "a rule asks for a security key, and the store has none. \
+                         Add one with `vaultctl key add` first.",
+                    ));
+                }
                 let sealed = encode(&new.policy)?;
                 let mut record = cx.record("SetPolicy", "ok");
                 note(&mut record, format!("{} rules", new.policy.rules.len()));
@@ -1170,7 +1278,9 @@ impl State {
             | Call::ShowConsent
             | Call::Export(_)
             | Call::Import(_)
-            | Call::AddGrant(_) => Err(Error::Internal(
+            | Call::AddGrant(_)
+            | Call::KeyAdd(_)
+            | Call::AuthenticateKey(_) => Err(Error::Internal(
                 "request routed to the wrong handler".into(),
             )),
         }
@@ -1261,6 +1371,11 @@ impl State {
                 op,
             },
         );
+        // A store that takes a key for consent takes one for everything.
+        let decision = Decision {
+            level: decision.level.max(self.consent_level()),
+            ..decision
+        };
         let mut verdict = Verdict {
             outcome: Outcome::Ask,
             grant: None,
@@ -1275,7 +1390,7 @@ impl State {
             if let Some(grant) = self.grants.find_once(who.subject, item, collection, op) {
                 verdict.outcome = Outcome::Allow;
                 verdict.grant = Some(grant.id);
-            } else if who.fresh && decision.level == Level::Password {
+            } else if who.fresh >= Some(decision.level) {
                 verdict.outcome = Outcome::Allow;
                 verdict.inline = true;
             }
@@ -1284,7 +1399,7 @@ impl State {
             verdict.grant = Some(grant.id);
         } else if decision.action == Action::Allow {
             verdict.outcome = Outcome::Allow;
-        } else if who.fresh && decision.level == Level::Password {
+        } else if who.fresh >= Some(decision.level) {
             verdict.outcome = Outcome::Allow;
             verdict.inline = true;
         }
@@ -1629,7 +1744,8 @@ impl State {
     /// subject and each of them.
     ///
     /// `consented` says the user has just agreed to the request through a
-    /// prompt, which is worth what a password on the connection is worth.
+    /// prompt, with the password or a key, which is worth what the same on
+    /// the connection is worth.
     /// Items that have been deleted meanwhile are then passed over.
     pub(crate) fn plan_access(
         &self,
@@ -1637,7 +1753,7 @@ impl State {
         items: &[Id],
         ops: &[Op],
         lifetime: Lifetime,
-        consented: bool,
+        consented: Option<Level>,
     ) -> Result<Plan> {
         let mut plan = Plan {
             granted: Vec::new(),
@@ -1650,7 +1766,7 @@ impl State {
         for item in items {
             let collection = match self.vault.item_collection(item) {
                 Ok(collection) => collection,
-                Err(Error::NotFound(_)) if consented => continue,
+                Err(Error::NotFound(_)) if consented.is_some() => continue,
                 Err(err) => return Err(err),
             };
             let mut lifetime = lifetime;
@@ -1663,7 +1779,7 @@ impl State {
                 match verdict.outcome {
                     Outcome::Deny => denied = true,
                     Outcome::Allow if !verdict.inline => {}
-                    Outcome::Ask if !(consented && level == Level::Password) => {
+                    Outcome::Ask if consented < Some(level) => {
                         asking = true;
                         plan.needs = Some(plan.needs.map_or(level, |known| known.max(level)));
                         plan.cap = plan.cap.min(verdict.decision.max_lifetime);
@@ -1716,7 +1832,7 @@ impl State {
             refused,
             needs,
             ..
-        } = self.plan_access(&cx.who(), &request.items, &ops, request.lifetime, false)?;
+        } = self.plan_access(&cx.who(), &request.items, &ops, request.lifetime, None)?;
         if let Some(level) = needs {
             let mut record = cx.record("RequestAccess", "needs-consent");
             record.items = request.items.clone();
@@ -1736,7 +1852,7 @@ impl State {
                         pidfd: cx.caller.pidfd,
                         object: ObjectMatch::Item(item),
                         ops: request.ops,
-                        level: Some(Level::Password),
+                        level: cx.fresh,
                         lifetime,
                         origin: Origin::Consent,
                     },
@@ -1745,7 +1861,7 @@ impl State {
                 granted.push(item);
             }
             record.items = granted.clone();
-            record.level = Some(Level::Password);
+            record.level = cx.fresh;
             if shortest != Lifetime::Once {
                 note(&mut record, consent::lifetime_word(shortest));
             }

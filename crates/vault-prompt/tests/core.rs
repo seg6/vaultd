@@ -76,6 +76,7 @@ fn without_a_display_the_prompter_bows_out_and_a_terminal_answers() {
 
     let started = Instant::now();
     let done = consent(admin.call(Call::AnswerConsent(AnswerConsent {
+        key: None,
         id: ticket.id,
         password: Some(Secret::from("pw")),
         lifetime: None,

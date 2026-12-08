@@ -18,6 +18,19 @@ unlock = Unlock
 checking = Checking…
 wrong-password = Wrong password.
 
+# Security keys. The store may take a key instead of the password, or as
+# well as it.
+use-key = Use security key
+use-password = Use password
+# The label of the field a key's PIN goes in.
+pin = Security key PIN
+key-ready = Choose Allow, then touch your security key.
+key-ready-unlock = Choose Unlock, then touch your security key.
+key-touch = Touch your security key.
+key-insert = Plug in your security key.
+key-needed = The store is open. This needs your security key as well.
+key-pin = Enter the key's PIN.
+
 # The heading. For a request about one item it is the item's label and
 # needs no message. For several, or for items without a name here:
 heading-unlock = Unlock the store

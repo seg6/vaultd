@@ -19,8 +19,9 @@ use vaultd_proto::client::unexpected;
 use vaultd_proto::{
     Access, AnswerConsent, Attrs, AuditTail, ById, Call, CollectionInfo, CollectionRef,
     ConsentInfo, ConsentState, CreateCollection, CreateItem, Credential, GetSecretFor, Id, Init,
-    ItemRef, Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply, Search, Secret,
-    SetAlias, SetPassword, SetPolicy, SshGenerate, SshKeyInfo, StoreState, UpdateItem,
+    ItemRef, KeyAdd, KeyPin, Lifetime, ListItems, MetadataMode, ObjectMatch, Ops, Policy, Reply,
+    Search, Secret, SetAlias, SetKeyConsent, SetPassword, SetPolicy, SshGenerate, SshKeyInfo,
+    StoreState, UpdateItem,
 };
 
 use crate::output::{Paint, fields, short, table, time, word};
@@ -83,8 +84,11 @@ enum Command {
     /// Unlock the store
     Unlock {
         /// Use the recovery code instead of the password
-        #[arg(long)]
+        #[arg(long, conflicts_with = "key")]
         recovery: bool,
+        /// Use a security key instead of the password
+        #[arg(long)]
+        key: bool,
         /// Do nothing unless the store is locked (no password is read)
         #[arg(long)]
         if_locked: bool,
@@ -109,6 +113,10 @@ enum Command {
     /// Answer pending consent requests
     #[command(subcommand)]
     Consent(ConsentCommand),
+    /// Manage the security keys (FIDO2) that unlock the store and can
+    /// answer for consent
+    #[command(subcommand)]
+    Key(KeyCommand),
     /// List, add and revoke grants (standing permissions)
     #[command(subcommand)]
     Grant(GrantCommand),
@@ -351,6 +359,37 @@ enum SshCommand {
     },
     /// Print the path of the SSH agent socket, the value for SSH_AUTH_SOCK
     Socket,
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// List the store's security keys
+    List,
+    /// Add a security key. It takes two touches
+    Add {
+        /// Name for the key. Defaults to what the key calls itself
+        #[arg(long, default_value = "")]
+        label: String,
+    },
+    /// Touch a key to check that it is one of the store's
+    Test,
+    /// Remove a key
+    Rm {
+        /// Key id or label
+        key: String,
+    },
+    /// Whether consent takes a touch of a key instead of the password.
+    /// With `on` the password still unlocks the store, and nothing more
+    Consent {
+        #[arg(value_enum)]
+        setting: OnOff,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -883,6 +922,16 @@ fn run(cli: Cli) -> Result<()> {
                 ("mode", word(status.mode)),
                 ("collections", status.collections.to_string()),
                 ("items", status.items.to_string()),
+                ("security keys", status.keys.to_string()),
+                (
+                    "consent",
+                    if status.touch {
+                        "security key"
+                    } else {
+                        "password"
+                    }
+                    .to_owned(),
+                ),
             ]),
             other => return Err(unexpected(&other).into()),
         },
@@ -892,10 +941,14 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Unlock {
             recovery,
+            key,
             if_locked,
         } => {
             if if_locked && session.hello.state != StoreState::Locked {
                 return Ok(());
+            }
+            if key {
+                return session.unlock_key();
             }
             let credential = if recovery {
                 Credential::Recovery(session.password("Recovery code")?)
@@ -924,6 +977,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Item(command) => item(&mut session, command)?,
         Command::Ssh(command) => ssh(&mut session, command)?,
         Command::Consent(command) => consent(&mut session, command)?,
+        Command::Key(command) => key(&mut session, command)?,
         Command::Grant(command) => grant(&mut session, command)?,
         Command::Policy(command) => policy(&mut session, command)?,
         Command::Audit(AuditCommand::Tail { count, verbose }) => {
@@ -1320,20 +1374,43 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
             offered.join(", ")
         )));
     }
-    let password = if answer {
-        // What is being agreed to, before the password is asked for.
+    // A store that takes a key for consent says so only while unlocked.
+    let touch =
+        answer && matches!(session.call(Call::Status)?, Reply::Status(status) if status.touch);
+    let done = if touch {
         output::consent(&info);
-        Some(session.password("Password")?)
+        session.with_key(
+            "Touch your security key to allow it.",
+            |pin| {
+                Call::AnswerConsent(AnswerConsent {
+                    id: info.id,
+                    password: None,
+                    key: Some(KeyPin { pin }),
+                    lifetime,
+                })
+            },
+            |reply| match reply {
+                Reply::Consent(done) => Some(done),
+                _ => None,
+            },
+        )?
     } else {
-        None
-    };
-    let done = match session.call(Call::AnswerConsent(AnswerConsent {
-        id: info.id,
-        password,
-        lifetime,
-    }))? {
-        Reply::Consent(done) => done,
-        other => return Err(unexpected(&other).into()),
+        let password = if answer {
+            // What is being agreed to, before the password is asked for.
+            output::consent(&info);
+            Some(session.password("Password")?)
+        } else {
+            None
+        };
+        match session.call(Call::AnswerConsent(AnswerConsent {
+            id: info.id,
+            password,
+            key: None,
+            lifetime,
+        }))? {
+            Reply::Consent(done) => done,
+            other => return Err(unexpected(&other).into()),
+        }
     };
     match (done.state, answer) {
         (ConsentState::Granted, _) | (ConsentState::Dismissed, false) => {}
@@ -1346,6 +1423,88 @@ fn consent(session: &mut Session, command: ConsentCommand) -> Result<()> {
             return Err(Failure::new(
                 "the request was closed before it could be allowed",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn key(session: &mut Session, command: KeyCommand) -> Result<()> {
+    let list = |session: &mut Session| match session.request(|| Call::KeyList)? {
+        Reply::Keys(keys) => Ok(keys),
+        other => Err(Failure::from(unexpected(&other))),
+    };
+    match command {
+        KeyCommand::List => {
+            let keys = list(session)?;
+            let rows: Vec<Vec<String>> = keys
+                .keys
+                .into_iter()
+                .map(|key| {
+                    vec![
+                        key.label,
+                        short(key.id),
+                        key.product,
+                        time(key.added),
+                        time(key.last_used.unwrap_or(0)),
+                    ]
+                })
+                .collect();
+            table(
+                &["LABEL", "KEY", "MODEL", "ADDED", "LAST USED"],
+                &rows,
+                "no security keys",
+            );
+            if keys.touch {
+                output::note("consent takes a touch of one of these keys");
+            }
+        }
+        KeyCommand::Add { label } => {
+            session.elevate()?;
+            let key = session.with_key(
+                "Touch your security key, then touch it again when it blinks.",
+                |pin| {
+                    Call::KeyAdd(KeyAdd {
+                        label: label.clone(),
+                        pin,
+                    })
+                },
+                |reply| match reply {
+                    Reply::Key(key) => Some(key),
+                    _ => None,
+                },
+            )?;
+            println!("added {} ({})", key.label, short(key.id));
+            output::note("it unlocks the store from now on: `vaultctl unlock --key`");
+        }
+        KeyCommand::Test => {
+            let key = session.touch_key()?;
+            println!("{} is one of the store's keys", key.label);
+        }
+        KeyCommand::Rm { key } => {
+            let keys = list(session)?.keys;
+            let named: Vec<_> = keys.iter().filter(|k| k.label == key).collect();
+            let id = match named.as_slice() {
+                [one] => one.id,
+                [] => pick(&key, keys.iter().map(|k| k.id), "security key")?,
+                _ => {
+                    return Err(Failure(format!(
+                        "several keys are called {key:?}. Give the key id."
+                    )));
+                }
+            };
+            session.elevate()?;
+            session.call_fresh(|| Call::KeyRemove(ById { id }), None)?;
+        }
+        KeyCommand::Consent { setting } => {
+            session.elevate()?;
+            let touch = matches!(setting, OnOff::On);
+            session.call_fresh(|| Call::SetKeyConsent(SetKeyConsent { touch }), None)?;
+            if touch {
+                output::note(
+                    "the password now only unlocks the store. Keep the recovery code: \
+                     it stands in for a lost key",
+                );
+            }
         }
     }
     Ok(())

@@ -32,6 +32,28 @@ pub struct PromptRequest {
     pub lifetime: Lifetime,
     /// Seconds the user has to answer.
     pub timeout: u32,
+    /// Whether a security key answers too, or instead of the password.
+    #[serde(default, skip_serializing_if = "PromptKey::is_none")]
+    pub key: PromptKey,
+}
+
+/// What a security key has to do with a prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptKey {
+    /// Nothing: the password answers.
+    #[default]
+    None,
+    /// The password answers, or a touch of one of the store's keys.
+    Offer,
+    /// Only a touch answers. The store takes a key for consent.
+    Only,
+}
+
+impl PromptKey {
+    pub fn is_none(&self) -> bool {
+        *self == PromptKey::None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +119,13 @@ pub enum PromptAnswer {
         password: Secret,
         lifetime: Lifetime,
     },
+    /// Answer with a touch of a security key. The core starts asking the
+    /// key and says so with [`PromptVerdict::Touch`].
+    Key {
+        lifetime: Lifetime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<Secret>,
+    },
     Cancel,
     /// There is nowhere to show the prompt. Said by a prompter that
     /// connected to the core by itself; one the core started says it
@@ -104,7 +133,7 @@ pub enum PromptAnswer {
     NoDisplay,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PromptVerdict {
     /// The answer was accepted; the prompter exits.
@@ -115,6 +144,16 @@ pub enum PromptVerdict {
     Throttled { seconds: u32 },
     /// The request was withdrawn, answered elsewhere or timed out.
     Closed,
+    /// No security key is plugged in; the core waits a while for one.
+    Insert,
+    /// A security key waits for a touch or a fingerprint.
+    Touch,
+    /// The password opened the store, and what is asked takes a touch of
+    /// a security key: the prompt asks for one now.
+    NeedsKey,
+    /// The key gave nothing, for this reason; the user may try again,
+    /// with a PIN if that is what it wants.
+    KeyFailed(crate::token::TokenError),
 }
 
 /// Exit status of a prompter that could not put a window on screen. The core

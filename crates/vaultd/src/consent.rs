@@ -28,9 +28,10 @@ use std::time::{Duration, Instant};
 
 use vaultd_proto::frame;
 use vaultd_proto::prompt::{
-    EXIT_NO_DISPLAY, PromptAccess, PromptAnswer, PromptRequest, PromptSubject, PromptVerdict,
-    PromptWhat,
+    EXIT_NO_DISPLAY, PromptAccess, PromptAnswer, PromptKey, PromptRequest, PromptSubject,
+    PromptVerdict, PromptWhat,
 };
+use vaultd_proto::token::TokenError;
 use vaultd_proto::{
     AnswerConsent, AuditRecord, Channel, Class, ConsentClose, ConsentInfo, ConsentState,
     ConsentWhat, Credential, Event, Id, KeyUse, Level, Lifetime, ObjectMatch, Ops, Origin, Reply,
@@ -41,7 +42,10 @@ use crate::core::{Caller, Cx, Inner, Session, State, Who, note, relayed_by};
 use crate::error::{Error, Result};
 use crate::events::{self, Sink};
 use crate::grants::NewGrant;
+use crate::secmem::Key;
 use crate::subject::Subject;
+use crate::token::{self, Progress};
+use vaultd_proto::token::TokenRequest;
 
 /// Requests that may wait at once, in all and for one process.
 const MAX_PENDING: usize = 16;
@@ -104,6 +108,8 @@ pub enum Prompter {
 #[derive(Clone)]
 pub struct Settings {
     pub prompter: Prompter,
+    /// How security keys are reached.
+    pub tokens: crate::token::Tokens,
     /// How long the user has to answer one prompt.
     pub timeout: Duration,
     /// How long a requester waits after being turned down once. Doubles
@@ -115,6 +121,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             prompter: Prompter::None,
+            tokens: crate::token::Tokens::None,
             timeout: Duration::from_secs(120),
             cooldown: Duration::from_secs(5),
         }
@@ -189,6 +196,8 @@ pub(crate) struct Pending {
     asked: Option<Vec<Id>>,
     /// The request is to sign with a key, and this is what for.
     key_use: Option<KeyUse>,
+    /// What the answer was, once there is one.
+    answered: Level,
 }
 
 struct Cooldown {
@@ -210,9 +219,21 @@ pub(crate) struct Consents {
     shutdown: bool,
 }
 
+/// What a request is answered with.
+pub(crate) enum Answer {
+    Password(Secret),
+    /// A touch of a key, with its PIN if it wants one.
+    Key(Option<Secret>),
+}
+
 /// What became of a password given for a request.
 pub(crate) enum Checked {
     Wrong,
+    /// The password opened the store, which takes a key for what was
+    /// asked. The request waits for one.
+    NeedsKey,
+    /// The key gave nothing.
+    Key(TokenError),
     /// Not tried: too many wrong ones came before it. Seconds to wait.
     Throttled(u64),
     /// The request ended some other way in the meantime.
@@ -269,7 +290,7 @@ impl Pending {
         Who {
             subject: &self.subject,
             channel: self.channel,
-            fresh: false,
+            fresh: None,
         }
     }
 
@@ -316,7 +337,7 @@ impl Pending {
             items,
             collection: None,
             op: None,
-            level: Some(Level::Password),
+            level: Some(self.answered),
             grant: None,
             detail: None,
             notify: false,
@@ -516,7 +537,20 @@ fn launch_program(
     sock: OwnedFd,
     display: &BTreeMap<String, String>,
 ) -> io::Result<Box<dyn Running>> {
-    // The prompter refuses a descriptor that could be standard input, output
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(prompter_env(|name| std::env::var_os(name), display))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let child = spawn_with_socket(command, sock)?;
+    Ok(Box::new(Spawned(child)))
+}
+
+/// Starts `command` with `sock` as `--fd N`, the one descriptor of the
+/// core's besides standard input, output and error that it inherits.
+pub(crate) fn spawn_with_socket(mut command: Command, sock: OwnedFd) -> io::Result<Child> {
+    // The helpers refuse a descriptor that could be standard input, output
     // or error.
     let sock = if sock.as_raw_fd() > 2 {
         sock
@@ -530,20 +564,12 @@ fn launch_program(
         unsafe { OwnedFd::from_raw_fd(fd) }
     };
     let raw = sock.as_raw_fd();
-
-    let mut command = Command::new(program);
-    command
-        .arg("--fd")
-        .arg(raw.to_string())
-        .env_clear()
-        .envs(prompter_env(|name| std::env::var_os(name), display))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+    command.arg("--fd").arg(raw.to_string());
     // SAFETY: the closure runs between fork and exec and only makes system
     // calls on descriptors.
     unsafe {
         command.pre_exec(move || {
-            // The prompter inherits its socket and nothing else of the
+            // The helper inherits its socket and nothing else of the
             // core's, whatever was opened without close-on-exec.
             let all = libc::syscall(
                 libc::SYS_close_range,
@@ -553,7 +579,7 @@ fn launch_program(
             );
             if all != 0 {
                 // Every kernel the core runs on has the call. Where it is
-                // refused all the same, no prompter is better than one
+                // refused all the same, no helper is better than one
                 // that holds the core's descriptors.
                 return Err(io::Error::last_os_error());
             }
@@ -563,8 +589,9 @@ fn launch_program(
             Ok(())
         });
     }
-    let child = command.spawn()?;
-    Ok(Box::new(Spawned(child)))
+    let child = command.spawn();
+    drop(sock);
+    child
 }
 
 /// A prompt the thread is about to show.
@@ -623,7 +650,7 @@ impl State {
                             &request.items,
                             &ops,
                             request.lifetime,
-                            false,
+                            None,
                         )?;
                         match plan.needs {
                             // Nothing to ask: the outcome is known now.
@@ -649,13 +676,7 @@ impl State {
                                 self.consents.finished.push_back((now, info.clone()));
                                 return Ok(Reply::Consent(info));
                             }
-                            Some(Level::Touch) => {
-                                return Err(Error::Unsupported(
-                                    "this request needs a hardware key, which is not supported yet"
-                                        .into(),
-                                ));
-                            }
-                            Some(Level::Password) => longest = longest.min(plan.cap),
+                            Some(_) => longest = longest.min(plan.cap),
                         }
                     }
                 }
@@ -741,6 +762,7 @@ impl State {
             unshowable: false,
             asked: None,
             key_use: None,
+            answered: Level::Password,
         })
     }
 
@@ -990,6 +1012,13 @@ impl State {
         let mut asked = None;
         let subject = &pending.subject;
         let name = program_name(subject);
+        // A key answers wherever the store has one, and alone where what
+        // is asked needs a touch.
+        let mut key = if self.has_keys() {
+            PromptKey::Offer
+        } else {
+            PromptKey::None
+        };
         let what = match &pending.what {
             What::Unlock => PromptWhat::Unlock,
             What::Access(request) => {
@@ -997,16 +1026,19 @@ impl State {
                 // What the user is asked about: the items that need asking.
                 let mut items = Vec::new();
                 if !locked {
-                    items = self
-                        .plan_access(
-                            &pending.who(),
-                            &request.items,
-                            &request.ops.list(),
-                            request.lifetime,
-                            false,
-                        )
-                        .map(|plan| plan.ask)
-                        .unwrap_or_default();
+                    let plan = self.plan_access(
+                        &pending.who(),
+                        &request.items,
+                        &request.ops.list(),
+                        request.lifetime,
+                        None,
+                    );
+                    if let Ok(plan) = plan {
+                        if plan.needs == Some(Level::Touch) {
+                            key = PromptKey::Only;
+                        }
+                        items = plan.ask;
+                    }
                 }
                 if items.is_empty() {
                     items = request.items.clone();
@@ -1081,6 +1113,7 @@ impl State {
             lifetimes: pending.lifetimes.clone(),
             lifetime: pending.lifetime,
             timeout: timeout.as_secs().min(u64::from(u32::MAX)) as u32,
+            key,
         };
         (request, asked)
     }
@@ -1124,7 +1157,12 @@ impl Inner {
             ));
         }
         let by = file_name(&caller.subject.exe);
-        let Some(password) = answer.password else {
+        let given = match (answer.password, answer.key) {
+            (Some(password), _) => Some(Answer::Password(password)),
+            (None, Some(key)) => Some(Answer::Key(key.pin)),
+            (None, None) => None,
+        };
+        let Some(given) = given else {
             let mut state = self.lock();
             let Some(pending) = state.take_pending(&answer.id) else {
                 return Err(Error::NotFound("consent request"));
@@ -1155,36 +1193,45 @@ impl Inner {
         // at root's socket gives nothing that outlasts the open store.
         // The password is what a look-alike of the prompt collects, and
         // whoever has it can answer here in the user's place.
-        let lifetime = if self.inspector.apart() && !session.is_admin() {
+        // A touch of a key is not something a look-alike collects.
+        let is_password = matches!(given, Answer::Password(_));
+        let lifetime = if is_password && self.inspector.apart() && !session.is_admin() {
             answer
                 .lifetime
                 .map(|lifetime| lifetime.min(Lifetime::Session))
         } else {
             answer.lifetime
         };
-        let checked = self.settle(&answer.id, password, lifetime, &how);
+        let checked = self.settle(&answer.id, given, lifetime, &how, &mut |_| {}, &|| false);
         self.wake.notify_all();
         match checked? {
             Checked::Throttled(wait) => Err(Error::RateLimited(format!(
                 "too many failed attempts. Try again in {wait} s."
             ))),
             Checked::Wrong => Err(Error::Denied("wrong password".into())),
+            Checked::NeedsKey => Err(Error::NeedsConsent(Level::Touch)),
+            Checked::Key(why) => Err(Error::Token(why)),
             Checked::Gone => Err(Error::NotFound("consent request")),
             Checked::Done(info) => Ok(Reply::Consent(info)),
         }
     }
 
-    /// Checks a password given for a waiting request and, if it is right,
-    /// carries the request out. The slow part runs without the state lock.
-    fn settle(
+    /// Checks an answer given for a waiting request and, if it holds,
+    /// carries the request out. The slow part, the password's hashing or
+    /// the wait for a touch, runs without the state lock.
+    pub(crate) fn settle(
         &self,
         id: &Id,
-        password: Secret,
+        answer: Answer,
         lifetime: Option<Lifetime>,
         how: &str,
+        progress: &mut dyn FnMut(Progress),
+        stop: &dyn Fn() -> bool,
     ) -> Result<Checked> {
-        let _turn = self.turn_to_guess();
-        let (material, pidfd) = {
+        // A key is not guessed at, and waits for a touch: it does not
+        // hold up passwords.
+        let _turn = matches!(answer, Answer::Password(_)).then(|| self.turn_to_guess());
+        let (material, pidfd, locked) = {
             let mut state = self.lock();
             // Asked here, with the turn: whoever asked before waiting for
             // it did not see the tries that were made meanwhile.
@@ -1194,9 +1241,56 @@ impl Inner {
             let Some(pending) = state.consents.get(id) else {
                 return Ok(Checked::Gone);
             };
-            (state.vault.unlock_material()?, pending.pidfd.try_clone()?)
+            (
+                state.vault.unlock_material()?,
+                pending.pidfd.try_clone()?,
+                state.vault.state() == StoreState::Locked,
+            )
         };
-        let master = material.try_credential(&Credential::Password(password));
+        enum Proof {
+            Master(Option<Key>),
+            Touched,
+        }
+        let (proof, level) = match answer {
+            Answer::Password(password) => (
+                Proof::Master(material.try_credential(&Credential::Password(password))),
+                Level::Password,
+            ),
+            // A locked store is opened by the key's hmac-secret, which it
+            // gives only to a verified user: that is the touch too.
+            Answer::Key(pin) if locked => {
+                let store_id = material.store_id();
+                let credentials = material.key_credentials();
+                if credentials.is_empty() {
+                    return Ok(Checked::Key(TokenError::NotEnrolled));
+                }
+                let asserted = self.consent.tokens.assert(
+                    TokenRequest::Assert {
+                        rp: token::rp(store_id),
+                        credentials,
+                        challenge: token::challenge(store_id, "unlock").to_vec(),
+                        salt: Some(token::unlock_salt(store_id).to_vec()),
+                        pin,
+                    },
+                    progress,
+                    stop,
+                );
+                let asserted = match asserted {
+                    Ok(asserted) => asserted,
+                    Err(why) => return Ok(Checked::Key(why)),
+                };
+                let master = asserted
+                    .hmac
+                    .as_ref()
+                    .and_then(|hmac| material.try_key(&asserted.credential, hmac.expose()));
+                (Proof::Master(master), Level::Touch)
+            }
+            Answer::Key(pin) => match self.touch(material.store_id(), pin, progress, stop) {
+                Ok(_) => (Proof::Touched, Level::Touch),
+                Err(Error::Token(why)) => return Ok(Checked::Key(why)),
+                Err(err) => return Err(err),
+            },
+        };
         // The requester may have become another program since it asked. The
         // grant is for what it is now, or for nothing.
         let current = self.inspector.inspect(pidfd.as_fd());
@@ -1209,9 +1303,10 @@ impl Inner {
         let mut record = pending.record("failed", Vec::new());
         note(&mut record, how);
         let was_locked = state.vault.state() == StoreState::Locked;
-        let accepted = match master {
-            None => false,
-            Some(master) if was_locked => {
+        let accepted = match proof {
+            Proof::Touched => !was_locked,
+            Proof::Master(None) => false,
+            Proof::Master(Some(master)) if was_locked => {
                 state.vault.install_master(master)?;
                 if let Err(err) = state.load_unlocked() {
                     state.relock();
@@ -1219,27 +1314,57 @@ impl Inner {
                 }
                 true
             }
-            Some(master) => state.vault.is_master(&master),
+            Proof::Master(Some(master)) => state.vault.is_master(&master),
         };
         if !accepted {
+            if level == Level::Touch {
+                note(&mut record, "security key");
+                state.log(record);
+                return Ok(Checked::Key(TokenError::NotEnrolled));
+            }
             state.failures.push_back(Instant::now());
             state.log(record);
             return Ok(Checked::Wrong);
         }
         state.failures.clear();
-        let pending = state.take_pending(id).expect("found above");
+        // An unlock that was answered is answered here, not settled by
+        // the store opening.
+        let mut taken = None;
         if was_locked {
+            let pending = state.consents.get(id).expect("found above");
+            let unlock = pending.what == What::Unlock;
             let mut record = pending.record("ok", Vec::new());
             record.event = "Unlock".into();
             record.op = None;
+            record.level = None;
             record.detail = Some(how.to_owned());
+            if level == Level::Touch {
+                note(&mut record, "security key");
+            }
             if let Some(relayer) = &pending.relayer {
                 note(&mut record, relayed_by(relayer));
             }
             state.log(record);
+            if unlock {
+                taken = state.take_pending(id);
+            }
             state.emit(Event::Unlocked);
             state.settle_unlocks();
         }
+        // The password opens a store that takes a key for consent, and
+        // that is all it does.
+        let is_access = matches!(
+            state.consents.get(id).map(|pending| &pending.what),
+            Some(What::Access(_))
+        );
+        if is_access && level < state.consent_level() {
+            return Ok(Checked::NeedsKey);
+        }
+        let Some(mut pending) = taken.or_else(|| state.take_pending(id)) else {
+            // Opening the store settled it: it asked for nothing more.
+            return Ok(Checked::Gone);
+        };
+        pending.answered = level;
 
         let request = match &pending.what {
             What::Unlock => {
@@ -1281,10 +1406,15 @@ impl Inner {
             let who = Who {
                 subject: &current,
                 channel: pending.channel,
-                fresh: false,
+                fresh: None,
             };
-            let plan =
-                state.plan_access(&who, &request.items, &request.ops.list(), chosen, true)?;
+            let plan = state.plan_access(
+                &who,
+                &request.items,
+                &request.ops.list(),
+                chosen,
+                Some(level),
+            )?;
             let mut granted = plan.granted;
             let mut shortest = chosen;
             // What the user said yes to is what the prompt listed. An item
@@ -1305,7 +1435,7 @@ impl Inner {
                         pidfd: pidfd.as_fd(),
                         object: ObjectMatch::Item(item),
                         ops: request.ops,
-                        level: Some(Level::Password),
+                        level: Some(level),
                         lifetime,
                         origin: Origin::Consent,
                     },
@@ -1554,8 +1684,11 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             Ok(Some(message)) => frame::decode::<PromptAnswer>(&message.payload),
             _ => return End::Lost,
         };
-        let (password, lifetime) = match answer {
-            Ok(PromptAnswer::Password { password, lifetime }) => (password, lifetime),
+        let (given, lifetime) = match answer {
+            Ok(PromptAnswer::Password { password, lifetime }) => {
+                (Answer::Password(password), lifetime)
+            }
+            Ok(PromptAnswer::Key { lifetime, pin }) => (Answer::Key(pin), lifetime),
             Ok(PromptAnswer::Cancel) => {
                 dismiss("at prompt", Close::Declined);
                 return End::Settled;
@@ -1569,7 +1702,28 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             });
             continue;
         }
-        match inner.settle(&job.id, password, Some(lifetime), "at prompt") {
+        // While a key waits for a touch, the prompt may be closed or the
+        // request may end; either stops the wait.
+        let stop = || {
+            let mut fds = [events::pollfd(sock.as_fd())];
+            matches!(events::poll(&mut fds, 0), Ok(n) if n > 0)
+                || inner.lock().consents.get(&job.id).is_none()
+        };
+        let mut progress = |progress: Progress| {
+            tell(match progress {
+                Progress::Insert => PromptVerdict::Insert,
+                Progress::Touch => PromptVerdict::Touch,
+            })
+        };
+        let settled = inner.settle(
+            &job.id,
+            given,
+            Some(lifetime),
+            "at prompt",
+            &mut progress,
+            &stop,
+        );
+        match settled {
             Ok(Checked::Done(info)) if info.state == ConsentState::Granted => {
                 tell(PromptVerdict::Accepted);
                 return End::Settled;
@@ -1589,6 +1743,18 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                     return End::Settled;
                 }
                 tell(PromptVerdict::WrongPassword);
+            }
+            Ok(Checked::NeedsKey) => tell(PromptVerdict::NeedsKey),
+            Ok(Checked::Key(why)) => {
+                if matches!(why, TokenError::NotEnrolled | TokenError::PinWrong { .. }) {
+                    wrong += 1;
+                    if wrong >= MAX_WRONG {
+                        dismiss("wrong security key at prompt", Close::WrongPasswords);
+                        tell(PromptVerdict::Closed);
+                        return End::Settled;
+                    }
+                }
+                tell(PromptVerdict::KeyFailed(why));
             }
             Err(err) => {
                 eprintln!("vaultd: a consent request failed: {err}");

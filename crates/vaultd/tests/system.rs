@@ -845,6 +845,7 @@ fn owner_works(dir: &Path) {
     let mut terminal = connect();
     terminal
         .call(Call::AnswerConsent(AnswerConsent {
+            key: None,
             id: ticket.id,
             password: Some(Secret::from(PASSWORD)),
             lifetime: Some(Lifetime::Persistent),

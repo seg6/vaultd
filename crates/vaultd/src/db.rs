@@ -446,6 +446,15 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes one keyslot of the store. Says whether there was one.
+    pub fn keyslot_delete(&self, id: &Id) -> Result<bool> {
+        let deleted = self.conn.execute(
+            "DELETE FROM keyslots WHERE id = ?1 AND target_kind = ?2",
+            params![id.as_bytes(), TARGET_STORE],
+        )?;
+        Ok(deleted > 0)
+    }
+
     pub fn keyslots_delete_target(&self, target: &Id) -> Result<()> {
         self.conn.execute(
             "DELETE FROM keyslots WHERE target_id = ?1",

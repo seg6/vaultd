@@ -50,10 +50,45 @@ struct OpenKeys {
 
 #[derive(Serialize, Deserialize)]
 enum SlotParams {
-    Password { salt: Vec<u8>, kdf: KdfParams },
+    Password {
+        salt: Vec<u8>,
+        kdf: KdfParams,
+    },
     Recovery,
     Master,
+    /// A security key's credential. Its hmac-secret output for the
+    /// store's unlock salt unwraps the master key.
+    Fido2 {
+        credential: Vec<u8>,
+    },
 }
+
+/// The store's security keys, sealed: what checks their signatures, and
+/// whether consent takes one.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct KeyRecords {
+    pub touch: bool,
+    pub keys: Vec<KeyRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeyRecord {
+    /// The keyslot the key unlocks.
+    pub slot: Id,
+    pub label: String,
+    pub product: String,
+    pub aaguid: Vec<u8>,
+    pub credential: Vec<u8>,
+    /// P-256, x then y.
+    pub public_key: Vec<u8>,
+    /// The signature counter last seen.
+    pub counter: u32,
+    pub added: i64,
+    pub last_used: Option<i64>,
+}
+
+/// Name of the sealed value that holds [`KeyRecords`].
+const KEYS_SEALED: &str = "keys";
 
 #[derive(Serialize, Deserialize)]
 struct CollectionMeta {
@@ -98,6 +133,44 @@ pub struct UnlockMaterial {
 }
 
 impl UnlockMaterial {
+    pub fn store_id(&self) -> &[u8; 16] {
+        &self.store_id
+    }
+
+    /// The credentials of the store's security keys.
+    pub fn key_credentials(&self) -> Vec<Vec<u8>> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.kind == db::SLOT_FIDO2)
+            .filter_map(|slot| match decode::<SlotParams>(&slot.params) {
+                Ok(SlotParams::Fido2 { credential }) => Some(credential),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the master key if `hmac` is what the key holding
+    /// `credential` gives for the unlock salt.
+    pub fn try_key(&self, credential: &[u8], hmac: &[u8]) -> Option<Key> {
+        for slot in &self.slots {
+            let Ok(SlotParams::Fido2 { credential: ours }) = decode::<SlotParams>(&slot.params)
+            else {
+                continue;
+            };
+            if ours != credential {
+                continue;
+            }
+            let kek = crypto::derive_from_bytes(hmac, "fido2", slot.id.as_bytes());
+            let aad = slot_aad(&self.store_id, &slot.id, None);
+            if let Ok(master) = crypto::open(&kek, &aad, &slot.wrapped)
+                && let Ok(bytes) = <&[u8; KEY_LEN]>::try_from(&master[..])
+            {
+                return Some(Key::from_bytes(bytes));
+            }
+        }
+        None
+    }
+
     /// Returns the master key if the credential opens any keyslot.
     ///
     /// For a password this runs Argon2id once per password keyslot.
@@ -474,6 +547,86 @@ impl Vault {
         self.db.transaction(|db| {
             db.keyslots_delete_kind(db::TARGET_STORE, db::SLOT_PASSWORD)?;
             db.keyslot_insert(&slot)
+        })
+    }
+
+    // --- security keys -----------------------------------------------------
+
+    /// The store's id, which names the relying party of its keys.
+    pub fn id(&self) -> Result<[u8; 16]> {
+        self.store_id().copied()
+    }
+
+    /// How many security keys unlock the store. Known while it is locked.
+    pub fn key_count(&self) -> Result<u32> {
+        Ok(self
+            .db
+            .keyslots(db::TARGET_STORE)?
+            .iter()
+            .filter(|slot| slot.kind == db::SLOT_FIDO2)
+            .count() as u32)
+    }
+
+    pub fn key_records(&self) -> Result<KeyRecords> {
+        match self.sealed_get(KEYS_SEALED)? {
+            Some(plain) => Ok(decode(&plain)?),
+            None => Ok(KeyRecords::default()),
+        }
+    }
+
+    pub fn put_key_records(&self, records: &KeyRecords) -> Result<()> {
+        self.sealed_put(KEYS_SEALED, &encode(records)?)
+    }
+
+    /// Adds a keyslot that `hmac`, the key's output for the unlock salt,
+    /// opens, and the key to the sealed records. Fills in the record's
+    /// slot.
+    pub fn add_key(&mut self, hmac: &[u8], mut record: KeyRecord) -> Result<KeyRecord> {
+        let store_id = *self.store_id()?;
+        let id = Id::random();
+        let kek = crypto::derive_from_bytes(hmac, "fido2", id.as_bytes());
+        let slot = Keyslot {
+            id,
+            target_kind: db::TARGET_STORE,
+            target_id: None,
+            kind: db::SLOT_FIDO2,
+            params: encode(&SlotParams::Fido2 {
+                credential: record.credential.clone(),
+            })?
+            .to_vec(),
+            wrapped: crypto::seal(
+                &kek,
+                &slot_aad(&store_id, &id, None),
+                self.keys()?.master.expose(),
+            ),
+            label: "fido2".into(),
+            created: record.added,
+        };
+        record.slot = id;
+        let mut records = self.key_records()?;
+        records.keys.push(record.clone());
+        self.atomic(|vault| {
+            vault.db.keyslot_insert(&slot)?;
+            vault.put_key_records(&records)
+        })?;
+        Ok(record)
+    }
+
+    /// Removes a key: its keyslot and its record. Consent goes back to the
+    /// password with the last one.
+    pub fn remove_key(&mut self, slot: &Id) -> Result<()> {
+        let mut records = self.key_records()?;
+        let before = records.keys.len();
+        records.keys.retain(|key| key.slot != *slot);
+        if records.keys.len() == before {
+            return Err(Error::NotFound("security key"));
+        }
+        if records.keys.is_empty() {
+            records.touch = false;
+        }
+        self.atomic(|vault| {
+            vault.db.keyslot_delete(slot)?;
+            vault.put_key_records(&records)
         })
     }
 

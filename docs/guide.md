@@ -180,6 +180,52 @@ sets the new password.
 Without either the password or the code, nobody can open the store, so
 keep the code somewhere other than this machine.
 
+## Use a security key
+
+A FIDO2 security key, such as a YubiKey 5 or Bio, can unlock the store
+and answer prompts. The key needs a PIN or a fingerprint; vaultd always
+asks the key to check one.
+
+```sh
+vaultctl key add --label desk
+vaultctl key list
+vaultctl key test
+```
+
+Adding a key takes the password and two touches. After that the key
+unlocks the store on its own:
+
+```sh
+vaultctl unlock --key
+```
+
+At a prompt, choose "Use security key", then Allow, then touch the key.
+A key without a fingerprint reader asks for its PIN first.
+
+### Answer with the key only
+
+```sh
+vaultctl key consent on
+```
+
+From then on prompts, `vaultctl consent allow` and everything that
+asked for the password a moment before take a touch instead. The
+password still unlocks the store, and does nothing else. A window that
+looks like the prompt gets your password, and the password is no longer
+enough to read secrets or answer prompts.
+
+The recovery code counts as a key, for when you lose yours. Add a second
+key if you have one. `vaultctl key consent off` goes back to the
+password, and removing the last key does too.
+
+A rule can also ask for a key for some items only, with
+`level = "touch"`; see [rule fields](#rule-fields).
+
+In system mode the core needs to be let at the key. Run
+`sudo vaultd-system on "$USER"` once more after installing this version,
+restart the core with `sudo systemctl restart "vaultd@$(id -u).service"`,
+and plug the key in again.
+
 ## Decide who may read what
 
 A program can read the items it stored itself without being asked, for
@@ -650,7 +696,7 @@ that is left out matches everything, and an empty list is an error.
 | Other field | Value | Meaning |
 |---|---|---|
 | `action` | `allow`, `ask`, `ask-always` or `deny` | what the core does. Required. |
-| `level` | `password` | how you confirm an `ask`. `password` is the default and the only level this version accepts. |
+| `level` | `password` or `touch` | how you confirm an `ask`. `password` is the default. `touch` takes a security key, and the store needs one first. Where `vaultctl key consent on`, everything takes a touch. |
 | `max_lifetime` | `once`, `process`, `session` or `persistent` | the longest an answer to an `ask` may hold. The default is `once`. Under `ask-always` an answer always holds for one use. |
 | `notify` | `true` or `false` | marks the record in the audit log and shows a desktop notification. The same notification is not repeated within ten minutes. |
 
@@ -945,7 +991,9 @@ login. In user mode nothing changes.
   does. It also answers a prompt in your place, though an answer given
   that way lasts at most until the store locks. If you type the
   password into a window that only looks like the prompt, the program
-  behind that window can do both.
+  behind that window can do both. With
+  [a security key](#answer-with-the-key-only) for consent it can do
+  neither.
 - A program that already has a permission can still be used by another
   program of yours.
 - A request that arrives over the message bus still carries a name that

@@ -1,8 +1,9 @@
 //! A stand-in for the core, for looking at the prompt and for tests.
 //!
 //! `vault-prompt --demo KIND[:CLASS] [--creator NAME] [--script PATH]
-//! [--collection LABEL] [LABEL...]` shows a prompt for a made-up request and accepts the password
-//! `demo`. What happened is reported on standard error, one line, never
+//! [--collection LABEL] [--key offer|only] [LABEL...]` shows a prompt for a
+//! made-up request and accepts the password `demo`, or a pretend touch of a
+//! security key whose PIN, when it asks for one, is `1234`. What happened is reported on standard error, one line, never
 //! including the password.
 
 use std::io::{self, Write};
@@ -13,11 +14,13 @@ use std::time::Duration;
 
 use vaultd_proto::frame;
 use vaultd_proto::prompt::{
-    PromptAccess, PromptAnswer, PromptRequest, PromptSubject, PromptVerdict, PromptWhat,
+    PromptAccess, PromptAnswer, PromptKey, PromptRequest, PromptSubject, PromptVerdict, PromptWhat,
 };
+use vaultd_proto::token::TokenError;
 use vaultd_proto::{Class, KeyUse, Lifetime, Ops};
 
 const PASSWORD: &[u8] = b"demo";
+const PIN: &[u8] = b"1234";
 
 pub const KINDS: &str = "unlock, access, key or locked";
 const CLASSES: &str = "package, system, sandboxed, user-binary, interpreter or opaque";
@@ -82,6 +85,7 @@ pub fn request(spec: &str, args: Vec<String>) -> Result<PromptRequest, String> {
     let mut collection = Some("Default".to_owned());
     let mut default_collection = true;
     let mut script = script;
+    let mut key = PromptKey::None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -91,6 +95,13 @@ pub fn request(spec: &str, args: Vec<String>) -> Result<PromptRequest, String> {
         };
         match arg.as_str() {
             "--creator" => creator = value()?,
+            "--key" => {
+                key = match value()?.as_deref() {
+                    Some("offer") => PromptKey::Offer,
+                    Some("only") => PromptKey::Only,
+                    _ => return Err("--key takes offer or only".into()),
+                }
+            }
             "--script" => script = value()?,
             "--collection" => {
                 collection = value()?;
@@ -180,6 +191,7 @@ pub fn request(spec: &str, args: Vec<String>) -> Result<PromptRequest, String> {
         lifetimes: if unlock { Vec::new() } else { lifetimes },
         lifetime: if unlock { Lifetime::Once } else { lifetime },
         timeout: 120,
+        key,
     })
 }
 
@@ -216,6 +228,22 @@ fn serve(sock: &UnixStream, request: &PromptRequest) -> io::Result<String> {
         match frame::decode::<PromptAnswer>(&frame.payload)? {
             PromptAnswer::Cancel => return Ok("cancelled".to_owned()),
             PromptAnswer::NoDisplay => return Ok("not shown".to_owned()),
+            // The first try wants the PIN, as a key without a fingerprint
+            // reader does.
+            PromptAnswer::Key { lifetime, pin } => match pin {
+                None => send(PromptVerdict::KeyFailed(TokenError::PinRequired))?,
+                Some(pin) if pin.expose() != PIN => {
+                    send(PromptVerdict::KeyFailed(TokenError::PinWrong {
+                        retries: 7,
+                    }))?;
+                }
+                Some(_) => {
+                    send(PromptVerdict::Touch)?;
+                    thread::sleep(Duration::from_millis(1500));
+                    send(PromptVerdict::Accepted)?;
+                    return Ok(format!("touched {lifetime:?}"));
+                }
+            },
             PromptAnswer::Password { password, lifetime } => {
                 // Roughly what the key derivation costs the real core.
                 thread::sleep(Duration::from_millis(300));
