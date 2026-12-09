@@ -69,11 +69,14 @@ refused() {
 }
 
 # has WHAT TEXT COMMAND...: the command's output has to contain the text.
+#
+# Runs of spaces count as one on both sides, so a line of `vaultctl status`
+# is found whatever width its labels are aligned to.
 has() {
     local what=$1 text=$2 out
     shift 2
     out=$("$@" 2>&1)
-    if printf '%s\n' "$out" | grep -qF -- "$text"; then
+    if printf '%s\n' "$out" | tr -s ' ' | grep -qF -- "$(printf '%s' "$text" | tr -s ' ')"; then
         echo "ok    $what"
     else
         echo "FAIL  $what: no \"$text\" in:"
@@ -124,9 +127,9 @@ stop_own_core
 as "$owner" rm -rf "$own"
 own_core
 check "a store is made" with_password --socket "$by_hand" init
-has "it is the owner's own core" "mode:        user" as "$owner" vaultctl --socket "$by_hand" status
+has "it is the owner's own core" "mode: user" as "$owner" vaultctl --socket "$by_hand" status
 printf 's3cret' | as "$owner" vaultctl --socket "$by_hand" item add --label moved -a app=system-mode > /dev/null
-has "an item is in it" "items:       1" as "$owner" vaultctl --socket "$by_hand" status
+has "an item is in it" "items: 1" as "$owner" vaultctl --socket "$by_hand" status
 stop_own_core
 
 say "vaultd-system on $owner"
@@ -140,8 +143,8 @@ has "so is the socket it serves SSH keys on" "600 $owner" stat -c '%a %U' "/run/
 has "root is told who is kept" "system mode, store in" vaultd-system status "$owner"
 
 say "$owner uses it as before"
-has "clients find the system's core by themselves" "mode:        system" as "$owner" vaultctl status
-has "the store came over locked" "state:       locked" as "$owner" vaultctl status
+has "clients find the system's core by themselves" "mode: system" as "$owner" vaultctl status
+has "the store came over locked" "state: locked" as "$owner" vaultctl status
 check "the owner's password opens it" with_password unlock
 has "what was in it is still there" "s3cret" with_password item get -a app=system-mode
 
