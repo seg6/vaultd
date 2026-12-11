@@ -203,8 +203,17 @@ pub fn detail_runs() -> String {
     plain("detail-runs")
 }
 
-pub fn polkit_runs_as(user: &str) -> String {
-    with("polkit-runs-as", [("user", user.into())])
+pub fn detail_runs_as() -> String {
+    plain("detail-runs-as")
+}
+
+pub fn detail_action() -> String {
+    plain("detail-action")
+}
+
+/// What stands where the middle of a command is left out.
+pub fn polkit_command_cut(characters: usize) -> String {
+    with("polkit-command-cut", [("count", characters.into())])
 }
 
 pub fn detail_program() -> String {

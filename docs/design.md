@@ -1779,12 +1779,38 @@ What the prompt shows follows what PAM asks for. A text message that
 asks for a touch or a finger (pam_u2f's cue, pam_fprintd's) shows the
 fingerprint; a question shows a field, for a password or a key's PIN.
 
+The prompt always shows polkit's message and the action's id. The
+message comes from the action's policy, with words of the asking
+program's in it, such as a unit's name; the id is what polkit decides
+by. Everything that is shown has its control characters and its hidden
+and reordering characters replaced, as the core does for the labels and
+paths of a consent prompt, so a request cannot write lines of its own
+into the prompt.
+
+The program that asked goes by the name and icon of its desktop entry
+only where its file is root's and for nobody else to write. The agent
+checks this on the file the process runs (`/proc/PID/exe`), not on its
+path. Any other program is shown by its path under the plain heading: a
+file in the user's home named after an installed application is not
+shown as that application.
+
 For `pkexec`, polkit's message cuts a command longer than 80 characters
 to its two ends. The agent reads the whole command from the arguments
-of the process polkit names as the caller, and passes it only when that
-process is called pkexec and runs with an effective uid of 0: a process
-of the user's could call itself pkexec, but only root could lie about
-what root will run.
+of the process polkit names as the caller, and passes it only when the
+action is `org.freedesktop.policykit.exec` and that process is called
+pkexec and runs with an effective uid of 0: a process of the user's
+could call itself pkexec, but only root could lie about what root will
+run. Under any other action the prompt shows that action and its
+message and no command. A command of up to ten lines is shown whole. A
+longer one keeps its first lines and its last three, and a line between
+them says how many characters are left out. Nothing in the prompt
+scrolls.
+
+One prompt is up at a time; further requests wait their turn. A request
+polkit takes back ends its prompt, or never gets one if it was still
+waiting. When polkit is started again, which an upgrade of it does, it
+has forgotten its agents: the agent sees the bus name change hands,
+ends the prompts of the old requests and registers again.
 
 The agent answers only calls that come from polkit's bus name. Any
 program of the user's can register an agent of its own in its place,

@@ -285,9 +285,13 @@ fn run_polkit(
         _ => return Err(usage("--polkit requires --fd N or --demo touch|password")),
     };
 
+    let request = polkit::legible(request);
     let fonts = theme::Fonts::find(theme);
-    // The program that asked, by the name and icon its desktop entry gives.
-    let known = request.program.as_ref().map(|program| {
+    // The program that asked, by the name and icon its desktop entry
+    // gives, where it is a program the system installed. Any other could
+    // be a file of the user's named after one that is, to be shown as it.
+    let installed = request.program.as_ref().filter(|program| program.installed);
+    let known = installed.map(|program| {
         let subject = PromptSubject {
             class: Class::Package,
             name: Path::new(&program.exe)

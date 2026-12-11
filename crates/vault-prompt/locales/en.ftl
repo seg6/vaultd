@@ -137,7 +137,9 @@ polkit-window = Authenticate
 polkit-heading = { $name } wants to make changes
 polkit-heading-unknown = Authentication required
 # Under the heading where pkexec asks: the command itself is in a box below.
-polkit-runs-as = This command will run as { $user }
+# Where a command is too long to show whole: between its first lines and
+# its last.
+polkit-command-cut = { $count } more characters are not shown here
 polkit-password = Password
 polkit-password-for = Password for { $user }
 polkit-touch = Touch your security key to allow
@@ -145,3 +147,5 @@ polkit-wrong = That didn’t work. Try again.
 polkit-failed = Authentication failed.
 detail-sign-in-as = Sign in as
 detail-runs = Runs
+detail-runs-as = As user
+detail-action = Action

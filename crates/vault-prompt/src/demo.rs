@@ -339,7 +339,11 @@ pub fn polkit(kind: &str, command: &[String]) -> Result<(PolkitRequest, Reach), 
                 message: format!("Authentication is needed to run `{short}' as the super user"),
                 user,
                 other_user: false,
-                program: Some(PolkitProgram { pid: parent, exe }),
+                program: Some(PolkitProgram {
+                    pid: parent,
+                    installed: exe.starts_with("/usr/"),
+                    exe,
+                }),
                 command: Some(command),
                 run_as: Some("root".into()),
                 cookie: Secret::from("demo"),
@@ -353,6 +357,7 @@ pub fn polkit(kind: &str, command: &[String]) -> Result<(PolkitRequest, Reach), 
             program: Some(PolkitProgram {
                 pid: std::process::id(),
                 exe: "/usr/bin/systemctl".into(),
+                installed: true,
             }),
             command: None,
             run_as: None,
@@ -369,6 +374,7 @@ pub fn polkit(kind: &str, command: &[String]) -> Result<(PolkitRequest, Reach), 
             program: Some(PolkitProgram {
                 pid: std::process::id(),
                 exe: "/usr/bin/bash".into(),
+                installed: true,
             }),
             command: Some(
                 "/usr/bin/pacman -U --needed /home/ada/Downloads/vaultd-0.2.0-1-x86_64.pkg.tar.zst"

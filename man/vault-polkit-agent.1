@@ -18,6 +18,15 @@ it is you. For each request it starts
 which shows what is asking and talks to polkit's helper itself, so what
 the user gives goes to PAM and never through the agent.
 .PP
+The prompt shows polkit's message, the action's id and the program that
+asked. For
+.BR pkexec (1)
+it shows the command as well, read from pkexec's own arguments; of a
+command longer than ten lines it shows the first lines and the last, and
+says how much it leaves out. A program is called by the name of an
+installed application only where its file belongs to root. One prompt is
+up at a time, and further requests wait.
+.PP
 What the prompt shows follows what PAM asks for in
 .IR /etc/pam.d/polkit\-1 .
 Where a module such as pam_u2f waits for a security key, or pam_fprintd

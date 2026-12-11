@@ -21,9 +21,26 @@ and 0.2.0 and older refuse it from then on.
   read the secret afterwards with the permission it got for creating the
   item; replacing the item only asked the user about a change. A program
   that writes its own item again changes nothing for the others.
+- The polkit prompt always shows polkit's message and the action's id,
+  also beside a `pkexec` command, and shows a command only for
+  `pkexec`'s own action.
+- The polkit prompt no longer scrolls a long command. One of more than
+  ten lines keeps its first lines and its last three, and says how many
+  characters it leaves out between them.
 
 ### Fixed
 
+- The polkit prompt named a program after the desktop entry of an
+  installed application with the same file name, so a file in the
+  user's home called `firefox` asked as Firefox, icon included. Only a
+  program whose file is root's is looked up now.
+- Text in a polkit request could break lines or reorder what was shown
+  around it. It is cleaned as the text of a consent prompt is.
+- `vault-polkit-agent` went on running, answering nothing, after polkit
+  was restarted. It registers again.
+- `vault-polkit-agent` could miss a request being taken back while its
+  prompt was starting, and showed prompts for several requests on top
+  of each other. They now take turns.
 - System mode: a process that wrote its requests and then became another
   program was answered as that program. The core noted which program a
   connection belongs to from a thread that cannot see the owner's

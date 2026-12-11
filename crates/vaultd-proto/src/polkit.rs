@@ -40,6 +40,11 @@ pub struct PolkitProgram {
     pub pid: u32,
     /// Its executable, as the kernel has it.
     pub exe: String,
+    /// Whether that file is root's and for nobody else to write: one the
+    /// system installed, not one any program of the user could have put
+    /// there under a name of its choosing.
+    #[serde(default)]
+    pub installed: bool,
 }
 
 /// The prompt's exit status once the user is authenticated. Anything else
@@ -63,6 +68,7 @@ mod tests {
             program: Some(PolkitProgram {
                 pid: 7,
                 exe: "/usr/bin/pkexec".into(),
+                installed: true,
             }),
             command: Some("/usr/bin/true".into()),
             run_as: Some("root".into()),

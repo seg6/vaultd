@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,9 @@ const AGENT_PATH: &str = "/org/vaultd/PolkitAgent";
 const CANCELLED: &str = "org.freedesktop.PolicyKit1.Error.Cancelled";
 const FAILED: &str = "org.freedesktop.PolicyKit1.Error.Failed";
 const LOGIND: &str = "org.freedesktop.login1";
+const BUS: &str = "org.freedesktop.DBus";
+/// The action pkexec asks about for a program that has none of its own.
+const EXEC: &str = "org.freedesktop.policykit.exec";
 
 /// Who the agent answers for.
 enum Scope {
@@ -117,12 +121,26 @@ fn run() -> Result<(), String> {
     // Calls are only taken once the agent is registered, but they are
     // queued from now on, so none is missed.
     let calls = MessageIterator::from(&system);
+    // polkit forgets its agents when it is started again, which an upgrade
+    // of it does. The bus says when that happens.
+    let rule = format!(
+        "type='signal',sender='{BUS}',interface='{BUS}',member='NameOwnerChanged',arg0='{POLKIT}'"
+    );
+    system
+        .call_method(
+            Some(BUS),
+            "/org/freedesktop/DBus",
+            Some(BUS),
+            "AddMatch",
+            &(rule,),
+        )
+        .map_err(|err| format!("cannot watch for polkit on the system bus: {err}"))?;
     register(&system, &scope)?;
     match &scope {
         Scope::Session(id) => eprintln!("vault-polkit-agent: answering for session {id}"),
         Scope::Process(pid) => eprintln!("vault-polkit-agent: answering for process {pid}"),
     }
-    serve(&system, calls, prompter)
+    serve(&system, calls, prompter, &scope)
 }
 
 /// The program called `name` next to this one.
@@ -243,14 +261,109 @@ fn register(system: &Connection, scope: &Scope) -> Result<(), String> {
     Ok(())
 }
 
-/// Prompts that are up, by the cookie of the request they answer.
-type Running = Arc<Mutex<HashMap<String, u32>>>;
+/// Where a request polkit made stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// Its prompt is not up yet: another one is, or it is being started.
+    Waiting,
+    /// Its prompt is this process, which the agent has not waited for.
+    Up(u32),
+    /// polkit took the request back before its prompt was up.
+    Cancelled,
+}
 
-fn serve(system: &Connection, calls: MessageIterator, prompter: PathBuf) -> Result<(), String> {
+/// The requests polkit made and has no answer to yet, by their cookies.
+/// One prompt is up at a time: two would cover each other, and the user
+/// could not tell which of them a touch answers.
+#[derive(Default)]
+struct Requests {
+    by_cookie: Mutex<HashMap<String, Asking>>,
+    turn: Mutex<()>,
+}
+
+type Running = Arc<Requests>;
+
+impl Requests {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Asking>> {
+        self.by_cookie.lock().expect("requests lock")
+    }
+
+    /// Notes a request the moment it arrives, so that taking it back
+    /// finds it whether or not its prompt has started.
+    fn asked(&self, cookie: &str) {
+        self.all().insert(cookie.to_owned(), Asking::Waiting);
+    }
+
+    /// Notes the prompt that is up for a request. False where the request
+    /// was taken back meanwhile, and the prompt is to go.
+    fn up(&self, cookie: &str, pid: u32) -> bool {
+        match self.all().get_mut(cookie) {
+            Some(asking @ Asking::Waiting) => {
+                *asking = Asking::Up(pid);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn cancelled(&self, cookie: &str) -> bool {
+        self.all().get(cookie) != Some(&Asking::Waiting)
+    }
+
+    /// Takes a request back: its prompt goes, or never comes up.
+    fn cancel(&self, cookie: &str) {
+        if let Some(asking) = self.all().get_mut(cookie) {
+            end(asking);
+        }
+    }
+
+    /// Takes back every request: polkit, started again, knows none.
+    fn cancel_all(&self) {
+        self.all().values_mut().for_each(end);
+    }
+
+    /// Forgets a request. A prompt that was up for it is no longer
+    /// signalled after this, so it may be waited for.
+    fn done(&self, cookie: &str) {
+        self.all().remove(cookie);
+    }
+}
+
+/// Ends what a request has come to. Called with the requests locked,
+/// which is what keeps the process id that of the prompt: the agent waits
+/// for a prompt only after it has forgotten the request.
+fn end(asking: &mut Asking) {
+    match *asking {
+        Asking::Up(pid) => {
+            // SAFETY: a signal to a child this agent started and has not
+            // waited for, so the pid is still that child's.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        Asking::Waiting => *asking = Asking::Cancelled,
+        Asking::Cancelled => {}
+    }
+}
+
+fn serve(
+    system: &Connection,
+    calls: MessageIterator,
+    prompter: PathBuf,
+    scope: &Scope,
+) -> Result<(), String> {
     let running: Running = Arc::default();
     for call in calls {
         let call = call.map_err(|err| format!("lost the system bus: {err}"))?;
         let header = call.header();
+        if header.message_type() == message::Type::Signal {
+            if polkit_started(&call, &header) {
+                running.cancel_all();
+                match register(system, scope) {
+                    Ok(()) => eprintln!("vault-polkit-agent: polkit started again; registered"),
+                    Err(err) => eprintln!("vault-polkit-agent: {err}"),
+                }
+            }
+            continue;
+        }
         if header.message_type() != message::Type::MethodCall
             || header.path().map(|path| path.as_str()) != Some(AGENT_PATH)
         {
@@ -284,6 +397,9 @@ fn serve(system: &Connection, calls: MessageIterator, prompter: PathBuf) -> Resu
                 let system = system.clone();
                 let running = Arc::clone(&running);
                 let prompter = prompter.clone();
+                // Before the next message is read, which may take this
+                // request back.
+                running.asked(&cookie);
                 thread::spawn(move || {
                     let outcome = begin(
                         &prompter,
@@ -309,11 +425,8 @@ fn serve(system: &Connection, calls: MessageIterator, prompter: PathBuf) -> Resu
             (Some(AGENT) | None, Some("CancelAuthentication")) => {
                 if from_polkit(system, &header)
                     && let Ok(cookie) = call.body().deserialize::<String>()
-                    && let Some(pid) = running.lock().expect("running lock").get(&cookie)
                 {
-                    // SAFETY: a signal to a child this agent started and has
-                    // not yet waited for, so the pid is still that child's.
-                    unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
+                    running.cancel(&cookie);
                 }
                 let _ = system.reply(&header, &());
             }
@@ -330,6 +443,17 @@ fn serve(system: &Connection, calls: MessageIterator, prompter: PathBuf) -> Resu
         }
     }
     Err("the system bus closed".into())
+}
+
+/// Whether `signal` is the bus saying that polkit's name has an owner
+/// again. Only the bus sends as `org.freedesktop.DBus`.
+fn polkit_started(signal: &zbus::Message, header: &Header<'_>) -> bool {
+    header.sender().map(|sender| sender.as_str()) == Some(BUS)
+        && header.member().map(|member| member.as_str()) == Some("NameOwnerChanged")
+        && signal
+            .body()
+            .deserialize::<(String, String, String)>()
+            .is_ok_and(|(name, _, new)| name == POLKIT && !new.is_empty())
 }
 
 /// Whether the call came from polkitd, which owns polkit's name.
@@ -378,15 +502,23 @@ fn begin(prompter: &Path, running: &Running, begun: Begun) -> Outcome {
         .get("polkit.subject-pid")
         .and_then(|pid| pid.parse::<u32>().ok())
         .and_then(|pid| {
-            let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+            let link = format!("/proc/{pid}/exe");
+            let exe = std::fs::read_link(&link).ok()?;
             Some(PolkitProgram {
                 pid,
                 exe: exe.to_string_lossy().into_owned(),
+                // Of the file the process runs, whatever is at its path
+                // by now.
+                installed: std::fs::metadata(&link).is_ok_and(|file| installed_file(&file)),
             })
         });
+    // Only for pkexec's own action. Under any other the user is asked
+    // about that action, in the words its policy gives, and a command
+    // line beside them would say that something else is being allowed.
     let (run_as, command) = begun
         .details
         .get("polkit.caller-pid")
+        .filter(|_| begun.action == EXEC)
         .and_then(|pid| pid.parse::<u32>().ok())
         .and_then(pkexec_command)
         .map_or((None, None), |(user, command)| (Some(user), Some(command)));
@@ -406,6 +538,14 @@ fn begin(prompter: &Path, running: &Running, begun: Begun) -> Outcome {
         Ok(code) => Outcome::Failed(format!("vault-prompt ended with status {code}")),
         Err(err) => Outcome::Failed(format!("cannot ask through vault-prompt: {err}")),
     }
+}
+
+/// Whether a program's file is one the system installed: root's, and not
+/// for anyone else to write. Any program of the user can put a file of
+/// any name anywhere the user can write, so only such a file is looked up
+/// by its name for what an application calls itself.
+fn installed_file(file: &std::fs::Metadata) -> bool {
+    file.uid() == 0 && file.mode() & 0o022 == 0
 }
 
 /// Whom pkexec, as process `pid`, is asked to run what as: the whole
@@ -475,14 +615,30 @@ fn quoted(arg: &str) -> String {
     }
 }
 
-/// Starts the prompt, hands it the request and waits for it. Its exit
-/// status, a signal counting as a dismissal.
+/// Starts the prompt once no other is up, hands it the request and waits
+/// for it. Its exit status, a signal counting as a dismissal, as does a
+/// request polkit took back.
 fn ask(
     prompter: &Path,
     running: &Running,
     cookie: &str,
     request: &PolkitRequest,
 ) -> io::Result<i32> {
+    let asked = prompt(prompter, running, cookie, request);
+    running.done(cookie);
+    asked
+}
+
+fn prompt(
+    prompter: &Path,
+    running: &Running,
+    cookie: &str,
+    request: &PolkitRequest,
+) -> io::Result<i32> {
+    let _turn = running.turn.lock().expect("turn lock");
+    if running.cancelled(cookie) {
+        return Ok(i32::from(EXIT_DISMISSED));
+    }
     let (ours, theirs) = UnixStream::pair()?;
     let fd = theirs.as_raw_fd();
     let mut command = Command::new(prompter);
@@ -499,16 +655,28 @@ fn ask(
     }
     let mut child = command.spawn()?;
     drop(theirs);
-    running
-        .lock()
-        .expect("running lock")
-        .insert(cookie.to_owned(), child.id());
+    let wanted = running.up(cookie, child.id());
+    // A request too long for a frame is not shown in part: it fails.
     let sent = frame::encode(request).and_then(|payload| frame::send(ours.as_fd(), &payload, None));
-    if sent.is_err() {
+    if !wanted || sent.is_err() {
         let _ = child.kill();
     }
+    // Until the prompt is gone, without collecting it: it keeps its
+    // process id while the request can still be taken back.
+    // SAFETY: waitid fills `info` in and takes nothing else from here.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        while libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        ) < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+    }
+    running.done(cookie);
     let status = child.wait();
-    running.lock().expect("running lock").remove(cookie);
     sent?;
     let status = status?;
     Ok(status.code().unwrap_or(if status.signal().is_some() {
@@ -659,6 +827,63 @@ mod tests {
     fn only_pkexec_running_as_root_is_believed() {
         // This test runs as neither.
         assert_eq!(pkexec_command(std::process::id()), None);
+    }
+
+    #[test]
+    fn a_request_taken_back_before_its_prompt_is_up_gets_none() {
+        let requests = Requests::default();
+        requests.asked("a");
+        assert!(!requests.cancelled("a"));
+        requests.cancel("a");
+        assert!(requests.cancelled("a"));
+        assert!(!requests.up("a", 1), "the prompt is to go");
+        // One polkit never made, or that was answered, is nothing.
+        requests.cancel("b");
+        assert!(!requests.up("b", 1));
+        requests.done("a");
+        assert!(requests.all().is_empty());
+    }
+
+    #[test]
+    fn a_request_taken_back_ends_its_prompt_and_no_other() {
+        let requests: Running = Arc::default();
+        let prompter = Path::new("/bin/sleep");
+        let ask = |cookie: &'static str| {
+            let requests = Arc::clone(&requests);
+            requests.asked(cookie);
+            thread::spawn(move || {
+                // Stands in for a prompt: started with arguments it does
+                // not know, sleep would leave at once.
+                let mut child = Command::new(prompter).arg("30").spawn().unwrap();
+                assert!(requests.up(cookie, child.id()));
+                let status = child.wait().unwrap();
+                requests.done(cookie);
+                status
+            })
+        };
+        let (first, second) = (ask("first"), ask("second"));
+        let up = |cookie: &str| matches!(requests.all().get(cookie), Some(Asking::Up(_)));
+        while !(up("first") && up("second")) {
+            thread::yield_now();
+        }
+        requests.cancel("first");
+        assert_eq!(first.join().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(up("second"));
+        // polkit started again: what it asked before is void.
+        requests.cancel_all();
+        assert_eq!(second.join().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    #[test]
+    fn only_a_file_of_root_s_that_nobody_else_writes_is_installed() {
+        // This test program was built by whoever runs the tests.
+        let me = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        // SAFETY: getuid cannot fail.
+        assert_eq!(
+            installed_file(&me),
+            unsafe { libc::getuid() } == 0 && me.mode() & 0o022 == 0
+        );
+        assert!(!installed_file(&std::fs::metadata("/tmp").unwrap()));
     }
 
     #[test]

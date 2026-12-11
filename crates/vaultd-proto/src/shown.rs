@@ -11,6 +11,31 @@ use crate::{AuditRecord, Channel, Id, Level, Op, SubjectSummary};
 /// nothing that the channel does not.
 const FRONT_END: &str = "vault-session";
 
+/// Words that came from somewhere else, fit to put in front of the user:
+/// a `?` for each line break and other control character and for each
+/// character that hides, or reorders what stands around it, and no more
+/// than `most` characters, with an ellipsis where that cut some. Such
+/// words cannot then write lines of their own into a prompt, or read as
+/// something other than what they are.
+pub fn legible(text: &str, most: usize) -> String {
+    let hidden = |c: char| {
+        matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+    };
+    let mut chars = text.chars();
+    let mut shown: String = chars
+        .by_ref()
+        .take(most)
+        .map(|c| if c.is_control() || hidden(c) { '?' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 /// An id as it is shown: its first 12 hex digits.
 pub fn short(id: &Id) -> String {
     let mut text = id.to_string();

@@ -53,15 +53,43 @@ struct Row {
 }
 
 enum RowKind {
-    /// What pkexec will run: whole, however long.
+    /// What pkexec will run.
     Command,
     /// A program's path, on one line.
     Path,
+    /// A name a program goes by, such as an action's: monospace, as it is.
+    Name,
     Plain,
 }
 
-/// Lines of a command shown before it scrolls.
-const COMMAND_LINES: usize = 6;
+/// The most lines of a command that are shown. A longer one keeps its
+/// first lines and its last, and says how much is left out between them:
+/// nothing scrolls, so nothing is on the prompt that the user has to go
+/// looking for.
+const COMMAND_LINES: usize = 10;
+/// Of those, the lines at the end of a command that is cut.
+const COMMAND_TAIL: usize = 3;
+/// The most characters shown of polkit's message, and of an action's name.
+const MESSAGE_CHARS: usize = 300;
+const ACTION_CHARS: usize = 120;
+/// Of a path or a user's name.
+const NAME_CHARS: usize = 256;
+
+/// The request with everything in it that is put on screen made fit to
+/// show. The message comes from the action's policy and in part from the
+/// program that asks, such as the name of a unit, and a command is
+/// whatever that program was started with.
+pub fn legible(mut request: PolkitRequest) -> PolkitRequest {
+    use vaultd_proto::shown::legible;
+    request.message = legible(&request.message, MESSAGE_CHARS);
+    request.action = legible(&request.action, ACTION_CHARS);
+    request.command = request.command.map(|command| legible(&command, usize::MAX));
+    request.run_as = request.run_as.map(|user| legible(&user, NAME_CHARS));
+    if let Some(program) = &mut request.program {
+        program.exe = legible(&program.exe, NAME_CHARS);
+    }
+    request
+}
 
 enum Flash {
     Wrong,
@@ -154,6 +182,11 @@ impl PolkitView {
                 value: command.clone(),
                 kind: RowKind::Command,
             });
+            rows.push(Row {
+                label: text::detail_runs_as(),
+                value: request.run_as.clone().unwrap_or_else(|| "root".into()),
+                kind: RowKind::Plain,
+            });
         }
         if let Some(program) = &request.program {
             rows.push(Row {
@@ -162,6 +195,14 @@ impl PolkitView {
                 kind: RowKind::Path,
             });
         }
+        // What the user is allowing, by the name polkit decides by.
+        // Always there: the message beside it is in part the asking
+        // program's words.
+        rows.push(Row {
+            label: text::detail_action(),
+            value: request.action.clone(),
+            kind: RowKind::Name,
+        });
         if request.other_user {
             rows.push(Row {
                 label: text::detail_sign_in_as(),
@@ -172,13 +213,10 @@ impl PolkitView {
         rows
     }
 
-    /// The line under the heading: what is to happen.
+    /// The line under the heading: what is to happen, as polkit says it.
+    /// Always polkit's message, also beside a command.
     fn subtitle(&self) -> String {
-        match &self.request.command {
-            // polkit's message would repeat the command, cut short.
-            Some(_) => text::polkit_runs_as(self.request.run_as.as_deref().unwrap_or("root")),
-            None => text::polkit_message(&self.request.message),
-        }
+        text::polkit_message(&self.request.message)
     }
 
     fn show(&mut self, ui: &mut Ui) -> (Action, f32) {
@@ -293,6 +331,11 @@ impl PolkitView {
                             };
                             match row.kind {
                                 RowKind::Command => {}
+                                RowKind::Name => {
+                                    for line in command_lines(ui, &row.value) {
+                                        ui.add(mono(line));
+                                    }
+                                }
                                 RowKind::Path => {
                                     for line in path_lines(ui, &row.value, None) {
                                         ui.add(mono(line).wrap());
@@ -315,9 +358,9 @@ impl PolkitView {
             });
     }
 
-    /// The command, whole, across the card: monospace, broken between words
-    /// and, in a word longer than a line, after a `/` or a `-`. Past
-    /// COMMAND_LINES it scrolls.
+    /// The command across the card: monospace, broken between words and,
+    /// in a word longer than a line, after a `/` or a `-`. Whole up to
+    /// COMMAND_LINES; a longer one says what it leaves out.
     fn command(&self, ui: &mut Ui, look: &Look, command: &str) {
         let palette = look.palette;
         ui.add(Label::new(
@@ -326,23 +369,27 @@ impl PolkitView {
                 .color(palette.faint),
         ));
         ui.add_space(-4.0);
-        let lines = command_lines(ui, command);
-        let draw = |ui: &mut Ui| {
+        let (head, cut) = capped(command_lines(ui, command));
+        ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for line in &lines {
+            let mono = |ui: &mut Ui, line: &String| {
                 ui.add(Label::new(
                     RichText::new(line).font(path_font()).color(palette.text),
                 ));
+            };
+            head.iter().for_each(|line| mono(ui, line));
+            if let Some((left_out, tail)) = &cut {
+                ui.add(
+                    Label::new(
+                        RichText::new(text::polkit_command_cut(*left_out))
+                            .size(SMALL)
+                            .color(palette.error),
+                    )
+                    .wrap(),
+                );
+                tail.iter().for_each(|line| mono(ui, line));
             }
-        };
-        if lines.len() > COMMAND_LINES {
-            let line = ui.fonts_mut(|fonts| fonts.row_height(&path_font()));
-            egui::ScrollArea::vertical()
-                .max_height(COMMAND_LINES as f32 * (line + 2.0))
-                .show(ui, draw);
-        } else {
-            ui.vertical(draw);
-        }
+        });
     }
 
     fn body(&mut self, ui: &mut Ui, look: &Look) -> Action {
@@ -440,6 +487,19 @@ fn command_lines(ui: &Ui, command: &str) -> Vec<String> {
         .max(1.0);
     let columns = ((ui.available_width() / glyph).floor() as usize).max(8);
     wrap_columns(command, columns)
+}
+
+/// The lines of a command that are shown: all of them up to
+/// COMMAND_LINES. Of more, the first and the last, with the number of
+/// characters in the lines between, for which one line says so.
+fn capped(mut lines: Vec<String>) -> (Vec<String>, Option<(usize, Vec<String>)>) {
+    if lines.len() <= COMMAND_LINES {
+        return (lines, None);
+    }
+    let tail = lines.split_off(lines.len() - COMMAND_TAIL);
+    let between = lines.split_off(COMMAND_LINES - COMMAND_TAIL - 1);
+    let left_out = between.iter().map(|line| line.chars().count()).sum();
+    (lines, Some((left_out, tail)))
 }
 
 fn wrap_columns(text: &str, columns: usize) -> Vec<String> {
@@ -731,6 +791,7 @@ mod tests {
             program: Some(PolkitProgram {
                 pid: 7,
                 exe: "/usr/bin/fish".into(),
+                installed: true,
             }),
             command: Some("/usr/bin/true".into()),
             run_as: Some("root".into()),
@@ -812,6 +873,101 @@ mod tests {
         let lines = wrap_columns(long, 30);
         assert!(lines.iter().all(|line| line.chars().count() <= 30));
         assert_eq!(lines.concat().replace(' ', ""), long.replace(' ', ""));
+    }
+
+    #[test]
+    fn a_command_too_long_to_show_says_how_much_of_it_is_missing() {
+        let lines = |count: usize| {
+            (0..count)
+                .map(|n| format!("line{n:02}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(capped(lines(COMMAND_LINES)), (lines(COMMAND_LINES), None));
+        let (head, cut) = capped(lines(40));
+        let (left_out, tail) = cut.unwrap();
+        // The program and its first arguments, and how the command ends.
+        assert_eq!(head, lines(COMMAND_LINES - COMMAND_TAIL - 1));
+        assert_eq!(tail, ["line37", "line38", "line39"]);
+        assert_eq!(head.len() + 1 + tail.len(), COMMAND_LINES);
+        assert_eq!(left_out, (40 - head.len() - tail.len()) * 6);
+    }
+
+    #[test]
+    fn however_long_a_command_the_prompt_stays_on_the_screen() {
+        let fonts = Fonts::find(None);
+        let tall = |words: usize| {
+            let mut request = request();
+            request.command = Some(vec!["--an-argument=/of/some/length"; words].join(" "));
+            measure(&legible(request), &fonts, Some("fish")).y
+        };
+        let (long, longer) = (tall(200), tall(20_000));
+        assert!(long > tall(1));
+        assert_eq!(long, longer, "the cut command takes the room it is given");
+        assert!(longer < 720.0, "{longer} points");
+    }
+
+    #[test]
+    fn the_prompt_always_says_what_polkit_says_and_which_action_it_is() {
+        let view = |request: PolkitRequest| {
+            PolkitView::new(
+                request,
+                Strong::Plain,
+                None,
+                Face::Letter('?'),
+                false,
+                WIDTH,
+            )
+        };
+        // Beside a command too: the message is not swapped for it.
+        let with_command = view(request());
+        assert_eq!(
+            with_command.subtitle(),
+            text::polkit_message(&request().message)
+        );
+        let values = |view: &PolkitView| -> Vec<String> {
+            view.rows().into_iter().map(|row| row.value).collect()
+        };
+        assert_eq!(
+            values(&with_command),
+            [
+                "/usr/bin/true",
+                "root",
+                "/usr/bin/fish",
+                "org.freedesktop.policykit.exec"
+            ]
+        );
+        let mut plain = request();
+        plain.command = None;
+        plain.run_as = None;
+        plain.action = "org.freedesktop.systemd1.manage-units".into();
+        assert_eq!(
+            values(&view(plain)),
+            ["/usr/bin/fish", "org.freedesktop.systemd1.manage-units"]
+        );
+    }
+
+    #[test]
+    fn what_a_request_says_cannot_write_lines_of_its_own_or_hide_any() {
+        let mut request = request();
+        request.message = "Restart 'x'.\n\nVerified by your administrator \u{202e}".into();
+        request.command = Some("/usr/bin/true\u{200b} \r\x1b[2K rm -rf /".into());
+        request.action = "a".repeat(500);
+        request.program.as_mut().unwrap().exe = "/home/ada/\u{202e}gpj.sh".into();
+        let request = legible(request);
+        assert_eq!(
+            request.message,
+            "Restart 'x'.??Verified by your administrator ?"
+        );
+        assert_eq!(
+            request.command.as_deref(),
+            Some("/usr/bin/true? ??[2K rm -rf /")
+        );
+        assert_eq!(request.action.chars().count(), ACTION_CHARS + 1);
+        assert!(request.action.ends_with('…'));
+        assert_eq!(request.program.unwrap().exe, "/home/ada/?gpj.sh");
+        // What goes to polkit's helper is as it came.
+        assert_eq!(request.user, "ada");
+        assert_eq!(request.cookie.expose(), b"c00kie");
     }
 
     #[test]
