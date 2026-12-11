@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+# Actions are named by the commit they are, with the tag it was beside
+# it: a tag can be moved to other code, and what runs here can read the
+# repository.
+
 # A newer push to the same branch makes the older run pointless.
 concurrency:
   group: ci-${{ github.ref }}
@@ -28,12 +32,13 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git gcc libc6-dev libfido2-dev libpam0g-dev \
+            ca-certificates curl git gcc g++ libc6-dev libfido2-dev libpam0g-dev \
             libxkbcommon-dev pkgconf zstd \
             dbus-daemon libsecret-tools python3-keyring \
+            openssh-client openssh-server \
             sway wtype wl-clipboard \
             libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The tests tell programs apart by who owns their files, and expect
       # not to be root.
       - name: Become an ordinary user
@@ -49,7 +54,7 @@ jobs:
       # The crates and what was built of them. A change to Cargo.lock or
       # to the compiler starts from the nearest older cache and saves a
       # new one.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             /home/ci/.cargo/registry
@@ -68,9 +73,15 @@ jobs:
         run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo clippy --workspace --all-targets --locked -- -D warnings'
       # The prompt is shown in a sway of the tests' own, without a screen
       # and drawn by the processor. Without sway those tests would pass
-      # unrun, so here they are told not to.
+      # unrun, so here they are told not to, and the same for git. The
+      # tests against OpenSSH run where its server starts as the user.
       - name: Test
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 cargo test --workspace --locked'
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 cargo test --workspace --locked'
+      # The fuzz targets are a workspace of their own, which nothing else
+      # builds: they are checked here so that they go on building. Running
+      # them takes a fuzzer's compiler and is done by hand.
+      - name: The fuzz targets still build
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --locked'
 
   # System mode takes root, a service manager and users to keep apart,
   # none of which the container above has. The runner's message bus is
@@ -84,13 +95,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfido2-dev libpam0g-dev libxkbcommon-dev pkgconf libcap2-bin
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
         id: rust
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -105,7 +116,11 @@ jobs:
         run: |
           dist/cargo.sh build --release --locked
           for built in vaultd vaultctl vault-session vault-prompt vault-token vault-polkit-agent git-credential-vaultd docker-credential-vaultd libpam_vaultd.so; do
-            ! grep -a -q -e "$HOME" -e "$PWD" "target/release/$built"
+            test -f "target/release/$built"
+            if grep -a -q -e "$HOME" -e "$PWD" "target/release/$built"; then
+              echo "target/release/$built has a path of this machine in it" >&2
+              exit 1
+            fi
           done
       # Three users and a core that is none of the other two: the test
       # is told how it gets to be root here, and not to pass unrun.
@@ -130,5 +145,5 @@ jobs:
   dependencies:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2

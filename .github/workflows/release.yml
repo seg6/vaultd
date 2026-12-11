@@ -17,7 +17,7 @@ jobs:
     outputs:
       name: ${{ steps.archive.outputs.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The source archive, as GitHub makes it for the tag
         id: archive
         run: |
@@ -28,7 +28,7 @@ jobs:
           fi
           git archive --prefix="vaultd-$version/" -o "vaultd-$version.tar.gz" HEAD
           echo "name=vaultd-$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: source
           path: vaultd-*.tar.gz
@@ -46,7 +46,7 @@ jobs:
           - { kind: arch, image: "archlinux:latest" }
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: source
       # The script comes out of the archive, so what is built is what the
@@ -57,7 +57,7 @@ jobs:
           name=${{ needs.source.outputs.name }}
           tar xzf "$name.tar.gz" "$name/dist/package.sh"
           sh "$name/dist/package.sh" ${{ matrix.kind }} "$name.tar.gz" out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-${{ matrix.kind }}
           path: out/*
@@ -69,8 +69,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: assets
           merge-multiple: true
