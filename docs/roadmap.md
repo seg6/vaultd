@@ -24,7 +24,7 @@ Everything in this table is built and tested.
 | SSH agent | done, Ed25519 only |
 | git credential helper, `vaultctl run` | done |
 | KWallet's own D-Bus interface | done |
-| Security keys: unlock, consent by touch | done, not yet tried with real keys |
+| Security keys: unlock, consent by touch | done, tried with a YubiKey Bio |
 
 For what was run with which program, desktop and distribution, see
 [compat.md](compat.md).
