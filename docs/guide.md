@@ -179,6 +179,17 @@ The first command unlocks the store and prints nothing on standard
 output. On standard error it reminds you to run the second one, which
 sets the new password.
 
+The code keeps working after that. If it may have been seen, or you no
+longer have it, replace it while you know the password:
+
+```sh
+vaultctl recovery rotate
+```
+
+This prints a new code, once, and the old one stops unlocking the
+store. An older copy of the database, such as a backup of the file
+itself, is still opened by the old code.
+
 Without either the password or the code, nobody can open the store, so
 keep the code somewhere other than this machine.
 

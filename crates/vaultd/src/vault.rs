@@ -552,6 +552,19 @@ impl Vault {
         })
     }
 
+    /// Replaces the recovery code with a new one, which it returns. The
+    /// one before opens nothing from here on: its keyslot is gone, with
+    /// the copy of the master key it wrapped.
+    pub fn new_recovery_code(&mut self) -> Result<String> {
+        let store_id = *self.store_id()?;
+        let (code, slot) = Self::recovery_slot(&store_id, &self.keys()?.master)?;
+        self.db.transaction(|db| {
+            db.keyslots_delete_kind(db::TARGET_STORE, db::SLOT_RECOVERY)?;
+            db.keyslot_insert(&slot)
+        })?;
+        Ok(code)
+    }
+
     // --- security keys -----------------------------------------------------
 
     /// The store's id, which names the relying party of its keys.

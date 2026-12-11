@@ -11,6 +11,11 @@ The store's format is now 2. A store of format 1 is brought up the first
 time this version opens it, after a copy is kept as `store.db.format-1`,
 and 0.2.0 and older refuse it from then on.
 
+### Added
+
+- `vaultctl recovery rotate` replaces the recovery code with a new one.
+  The old code stops unlocking the store.
+
 ### Changed
 
 - A permission for an item no longer holds once another program has put

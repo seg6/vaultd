@@ -100,6 +100,12 @@ Do nothing, and read no password, unless the store is locked.
 .B lock
 Drop every key from the core's memory.
 .TP
+.B recovery rotate
+Replace the recovery code with a new one and print it, once. The code
+from before stops unlocking the store. vaultctl asks for the password
+first. Use it when the code may have been seen, or was lost while the
+password is still known.
+.TP
 .BR passwd " [" \-\-recovery ]
 Change the store password. vaultctl asks for the old password first.
 .RS

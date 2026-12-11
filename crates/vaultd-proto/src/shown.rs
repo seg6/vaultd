@@ -83,6 +83,7 @@ pub fn event(record: &AuditRecord) -> String {
         "Lock" => "lock",
         "Authenticate" => "password",
         "SetPassword" => "passwd",
+        "NewRecoveryCode" => "recovery",
         "AddGrant" => "grant",
         "RevokeGrant" => "revoke",
         "SetAlias" => "alias",

@@ -62,6 +62,8 @@ pub enum Call {
     LockWith(LockWith),
     Authenticate(Authenticate),
     SetPassword(SetPassword),
+    /// Replaces the recovery code. The one before stops opening the store.
+    NewRecoveryCode,
     ListCollections,
     CreateCollection(CreateCollection),
     DeleteCollection(ById),
@@ -127,6 +129,7 @@ impl Call {
             Call::LockWith(_) => "LockWith",
             Call::Authenticate(_) => "Authenticate",
             Call::SetPassword(_) => "SetPassword",
+            Call::NewRecoveryCode => "NewRecoveryCode",
             Call::ListCollections => "ListCollections",
             Call::CreateCollection(_) => "CreateCollection",
             Call::DeleteCollection(_) => "DeleteCollection",
@@ -164,6 +167,8 @@ pub enum Reply {
     Status(StatusReply),
     Whoami(SubjectSummary),
     Init(InitReply),
+    /// The new recovery code, as [`InitReply::recovery_code`]: shown once.
+    RecoveryCode(String),
     Collections(Vec<CollectionInfo>),
     Collection(CollectionInfo),
     Items(Vec<ItemRef>),

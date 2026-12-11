@@ -286,6 +286,21 @@ fn a_locked_store_is_unlocked_on_demand_and_recovered_with_the_code() {
     assert!(!old.ok);
     daemon.with_password(&["unlock"], "new\n");
     daemon.with_password(&["passwd"], "new\nnewer\n");
+    // A code that may have been seen is replaced, and is then no use.
+    let rotated = daemon.with_password(&["recovery", "rotate"], "newer\n");
+    let newer = rotated
+        .lines()
+        .find_map(|line| line.strip_prefix("recovery code: "))
+        .expect("the new code is printed")
+        .to_owned();
+    assert_ne!(newer, code);
+    assert!(daemon.run(&["lock"], "").ok);
+    let stale = daemon.run(
+        &["--password-fd", "0", "unlock", "--recovery"],
+        &format!("{code}\n"),
+    );
+    assert!(!stale.ok);
+    daemon.with_password(&["unlock", "--recovery"], &format!("{newer}\n"));
     assert_eq!(
         daemon.with_password(&["item", "get", &id], "newer\n"),
         "hunter2"

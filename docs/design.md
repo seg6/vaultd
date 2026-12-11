@@ -572,6 +572,7 @@ A connection starts with two requests.
 | `Lock` | Drop all keys. | |
 | `Authenticate` | Prove knowledge of the store password on this connection. | |
 | `SetPassword` | Replace the password keyslot. | fresh password |
+| `NewRecoveryCode` | Replace the recovery keyslot. Returns the new code once; the one before opens nothing. | fresh password |
 | `ListCollections`, `CreateCollection` | | fresh password to take an alias that is in use |
 | `DeleteCollection`, `SetAlias` | | fresh password |
 | `Search` | Find items by attributes. | |

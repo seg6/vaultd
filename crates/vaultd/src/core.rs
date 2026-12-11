@@ -591,6 +591,7 @@ impl Inner {
                 self.lock()
                     .set_password(session, caller, &new.password, kdf)
             }
+            Call::NewRecoveryCode => self.lock().new_recovery_code(session, caller),
             Call::Unlock(unlock) => self.present(session, caller, unlock.credential, true),
             Call::Authenticate(auth) => {
                 self.present(session, caller, Credential::Password(auth.password), false)
@@ -1081,6 +1082,21 @@ impl State {
         Ok(Reply::Done)
     }
 
+    /// Replaces the recovery code, for whoever has just given the
+    /// password: the same as it takes to replace the password itself.
+    fn new_recovery_code(&mut self, session: &Session, caller: &Caller<'_>) -> Result<Reply> {
+        let cx = self.cx(session, caller);
+        self.require_unlocked()?;
+        cx.require_fresh()?;
+        let changed = cx.record("NewRecoveryCode", "ok");
+        let code = self.atomically(|state| {
+            let code = state.vault.new_recovery_code()?;
+            state.record(changed)?;
+            Ok(code)
+        })?;
+        Ok(Reply::RecoveryCode(code))
+    }
+
     /// Drops audit records that are older than they are kept for. Looked
     /// at when the core starts and about once a day after that.
     fn prune_audit(&mut self) {
@@ -1331,6 +1347,7 @@ impl State {
             | Call::Unlock(_)
             | Call::Authenticate(_)
             | Call::SetPassword(_)
+            | Call::NewRecoveryCode
             | Call::AnswerConsent(_)
             | Call::ShowConsent
             | Call::Export(_)

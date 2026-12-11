@@ -101,6 +101,9 @@ enum Command {
         #[arg(long)]
         recovery: bool,
     },
+    /// Replace the recovery code
+    #[command(subcommand)]
+    Recovery(RecoveryCommand),
     /// Manage collections
     #[command(subcommand)]
     Collection(CollectionCommand),
@@ -476,6 +479,12 @@ enum OpArg {
     Read,
     Write,
     Delete,
+}
+
+#[derive(Subcommand)]
+enum RecoveryCommand {
+    /// Make a new recovery code and print it; the old one stops working
+    Rotate,
 }
 
 #[derive(Subcommand)]
@@ -972,6 +981,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             let password = session.new_password("New password")?;
             session.call(Call::SetPassword(SetPassword { password }))?;
+        }
+        Command::Recovery(RecoveryCommand::Rotate) => {
+            session.elevate()?;
+            match session.call(Call::NewRecoveryCode)? {
+                Reply::RecoveryCode(code) => {
+                    println!("recovery code: {}", output::paint(Paint::Bold, &code));
+                    println!("Shown once. The code from before no longer unlocks the store.");
+                }
+                other => return Err(unexpected(&other).into()),
+            }
         }
         Command::Collection(command) => collection(&mut session, command)?,
         Command::Item(command) => item(&mut session, command)?,

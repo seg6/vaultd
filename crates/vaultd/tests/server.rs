@@ -444,6 +444,36 @@ fn locking_drops_access_and_either_credential_restores_it() {
             password: Secret::from("new"),
         }))
         .unwrap();
+    // The code can be replaced, by whoever has just given the password,
+    // and the one from before then opens nothing.
+    assert_eq!(
+        code(daemon.connect().call(Call::NewRecoveryCode)),
+        ErrorCode::NeedsConsent
+    );
+    authenticate(&mut client, "new").unwrap();
+    let Reply::RecoveryCode(newer) = client.call(Call::NewRecoveryCode).unwrap() else {
+        panic!("not a recovery code");
+    };
+    assert_ne!(newer, init.recovery_code);
+    assert_eq!(newer.len(), init.recovery_code.len());
+    client.call(Call::Lock).unwrap();
+    assert_eq!(
+        code(unlock(
+            &mut client,
+            Credential::Recovery(Secret::from(init.recovery_code.as_str())),
+        )),
+        ErrorCode::Denied
+    );
+    unlock(
+        &mut client,
+        Credential::Recovery(Secret::from(newer.as_str())),
+    )
+    .unwrap();
+    let rotated = audit(&mut client)
+        .into_iter()
+        .filter(|entry| entry.record.event == "NewRecoveryCode")
+        .count();
+    assert_eq!(rotated, 1);
     client.call(Call::Lock).unwrap();
     assert_eq!(
         code(unlock(
@@ -467,7 +497,8 @@ fn locking_drops_access_and_either_credential_restores_it() {
         .into_iter()
         .filter(|entry| entry.record.event == "Unlock" && entry.record.outcome == "failed")
         .count();
-    assert_eq!(failures, 2);
+    // Two wrong passwords and the recovery code that was replaced.
+    assert_eq!(failures, 3);
 }
 
 #[test]
