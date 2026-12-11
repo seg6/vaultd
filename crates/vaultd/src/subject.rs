@@ -543,6 +543,48 @@ fn read_maps(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
     (maps.len() as u64 <= MAPS_LIMIT).then_some(maps)
 }
 
+/// The most that is read of the environment a process was started with.
+const ENVIRON_LIMIT: u64 = 4 << 20;
+
+/// `/proc/PID/environ`: the environment the process was started with,
+/// unless it has written over it since.
+fn read_environ(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
+    let file = File::from(openat(dir, c"environ", libc::O_RDONLY).ok()?);
+    let mut environ = Vec::with_capacity(1 << 12);
+    file.take(ENVIRON_LIMIT).read_to_end(&mut environ).ok()?;
+    Some(environ)
+}
+
+/// Whether a start-up environment tells the dynamic loader to load a
+/// file that is not one of the system's: an entry of `LD_PRELOAD` or
+/// `LD_AUDIT` that is a path and not a plain file under directories only
+/// root can change. A bare name is looked for among the system's
+/// libraries, and where `LD_LIBRARY_PATH` sends the search to the user's
+/// files, what is found there shows among the mappings.
+///
+/// This is for what the mappings do not show: a library in memory that
+/// never was a file on disk (memfd), handed over as `/proc/self/fd/N`.
+fn preloads(environ: &[u8]) -> bool {
+    environ
+        .split(|b| *b == 0)
+        .filter_map(|var| {
+            var.strip_prefix(b"LD_PRELOAD=")
+                .or_else(|| var.strip_prefix(b"LD_AUDIT="))
+        })
+        .flat_map(|list| list.split(|b| matches!(*b, b':' | b' ')))
+        .filter(|entry| entry.contains(&b'/'))
+        .any(|entry| {
+            let path = Path::new(OsStr::from_bytes(entry));
+            // `$ORIGIN` and the like are the loader's to fill in, and the
+            // files of /proc and /dev are whatever the process has open.
+            let fixed = !entry.contains(&b'$')
+                && !path.starts_with("/proc")
+                && !path.starts_with("/dev")
+                && path.is_absolute();
+            !(fixed && path.is_file() && root_owned_chain(path))
+        })
+}
+
 /// Finds out what callers are, for the user whose store this is.
 pub struct Inspector {
     view: Arc<View>,
@@ -855,12 +897,23 @@ impl View {
     ///
     /// This catches `LD_PRELOAD`, `LD_LIBRARY_PATH` and `LD_AUDIT` that
     /// point at the user's files, and a user's library patched into the
-    /// program. It does not catch code put in with ptrace between two
-    /// requests and taken out again, code written to memory that is no
-    /// file on disk (anonymous or memfd), code the program loads from the
-    /// user's files by its own design (plugins, configuration that is
-    /// code), or a library the dynamic loader was pointed at through a
-    /// path that belongs to root.
+    /// program.
+    ///
+    /// The process's start-up environment is looked at as well: one that
+    /// names a file outside the system's for the loader to preload is
+    /// "preload". That is for a library in memory that is no file on
+    /// disk, which the mappings do not tell from what a program compiles
+    /// for itself. It holds against whoever starts the program, not
+    /// against the code so loaded, which can write over the environment
+    /// it was started with.
+    ///
+    /// None of this catches code put in with ptrace between two requests
+    /// and taken out again, code written to memory that is no file on
+    /// disk (anonymous or memfd) by other means than the loader's
+    /// variables, code the program loads from the user's files by its
+    /// own design (plugins, configuration that is code), or a library
+    /// the dynamic loader was pointed at through a path that belongs to
+    /// root.
     fn injected(&self, dir: BorrowedFd<'_>, program: &Program<'_>) -> Vec<&'static str> {
         let maps = read_maps(dir);
         let Some(found) = maps.as_deref().and_then(executable) else {
@@ -887,6 +940,9 @@ impl View {
                 .is_some_and(root_owned_chain)
         }) {
             flags.push("library-deleted");
+        }
+        if read_environ(dir).is_some_and(|environ| preloads(&environ)) {
+            flags.push("preload");
         }
         flags
     }
@@ -1597,7 +1653,7 @@ mod tests {
         flags.iter().any(|flag| {
             matches!(
                 *flag,
-                "injected-file" | "library-deleted" | "maps-unreadable"
+                "injected-file" | "library-deleted" | "maps-unreadable" | "preload"
             )
         })
     }
@@ -1694,6 +1750,68 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
     }
 
     #[test]
+    fn a_start_up_environment_that_preloads_what_is_no_system_file_says_so() {
+        let env = |vars: &[&str]| -> Vec<u8> {
+            vars.iter().flat_map(|var| var.bytes().chain([0])).collect()
+        };
+        // Nothing, bare names, and a library of the system by its path.
+        let library = [
+            "/usr/lib/libc.so.6",
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/lib64/libc.so.6",
+        ]
+        .into_iter()
+        .find(|path| Path::new(path).is_file() && root_owned_chain(Path::new(path)));
+        assert!(!preloads(&env(&["HOME=/home/ada", "PATH=/proc/self/fd/3"])));
+        assert!(!preloads(&env(&["LD_PRELOAD=", "LD_AUDIT="])));
+        assert!(!preloads(&env(&[
+            "LD_PRELOAD=libgamemodeauto.so.0 libm.so.6"
+        ])));
+        if let Some(library) = library {
+            assert!(!preloads(&env(&[&format!(
+                "LD_PRELOAD=libm.so.6:{library}"
+            )])));
+        }
+        // A file in memory, a file of the user's, a path the loader
+        // fills in, and one that is not there.
+        for var in [
+            "LD_PRELOAD=/proc/self/fd/3",
+            "LD_PRELOAD=libm.so.6 /dev/fd/3",
+            "LD_AUDIT=/memfd:payload",
+            "LD_PRELOAD=/tmp/x.so",
+            "LD_PRELOAD=$ORIGIN/x.so",
+            "LD_PRELOAD=./x.so",
+            "LD_AUDIT=/usr/lib/no-such-library-anywhere.so",
+        ] {
+            assert!(preloads(&env(&["HOME=/home/ada", var])), "{var}");
+        }
+    }
+
+    #[test]
+    fn a_system_binary_started_to_preload_a_file_in_memory_is_opaque() {
+        // The loader finds nothing at the path and goes on, as it would
+        // have gone on with a library it did find there: the program is
+        // sleep either way, and the mappings show nothing.
+        let inspector = Inspector::default();
+        let mut child = Command::new("/usr/bin/sleep")
+            .arg("30")
+            .env("LD_PRELOAD", "/proc/self/fd/99")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_AUDIT")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        settled(&child);
+        let pidfd = pidfd_open(child.id()).unwrap();
+        let sleep = inspector.inspect(pidfd.as_fd());
+        assert_eq!(sleep.class, Class::Opaque, "flags {:?}", sleep.flags);
+        assert_eq!(sleep.flags, ["preload"]);
+        assert_eq!(sleep.max_lifetime(), Lifetime::Once);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn a_system_binary_with_a_library_of_the_users_preloaded_is_opaque() {
         // A copy of a library of the system is a file of the user's once
         // it is in a directory of theirs, whatever is in it.
@@ -1740,7 +1858,7 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
 
         let sleep = inspector.inspect(pidfd.as_fd());
         assert_eq!(sleep.class, Class::Opaque, "flags {:?}", sleep.flags);
-        assert_eq!(sleep.flags, ["injected-file"]);
+        assert_eq!(sleep.flags, ["injected-file", "preload"]);
         assert_eq!(sleep.package, None);
         assert!(matches!(sleep.matcher(), SubjectMatch::Instance(_)));
         assert_eq!(sleep.max_lifetime(), Lifetime::Once);

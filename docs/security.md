@@ -81,8 +81,16 @@ program can attach to it, start it with different settings, or run as
 its extension. For this reason vaultd asks shells, Python and Node every
 time. It does not do that for browsers or Electron apps. When a packaged
 program has a library from a directory you can write to loaded into it,
-as with `LD_PRELOAD`, it loses its identity and is asked every time. Code
-put into a running program by other means is not seen. And `vault-session`
+as with `LD_PRELOAD`, it loses its identity and is asked every time. The
+same goes for a program started with `LD_PRELOAD` or `LD_AUDIT` set to
+something that is not a file of the system, such as a library held only
+in memory, for as long as that setting still shows in the environment
+the program was started with. A library loaded that way can erase the
+setting, and vaultd then sees a packaged program with nothing wrong
+with it. Code put into a running program by other means is not seen
+either. A packaged program's permission is therefore only as good as
+what can start that program with settings of its own, which is every
+program you run. And `vault-session`
 on a private bus speaks for any program it is told to.
 
 Putting back an older copy of the database undoes a revocation or a

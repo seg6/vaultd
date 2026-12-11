@@ -332,12 +332,24 @@ executable.
 | A deleted file that was not in a root-owned directory | `library-deleted` | `opaque` |
 | The list cannot be read, is longer than 4 MiB, or does not show the program | `maps-unreadable` | `opaque` |
 | A deleted file that was in a root-owned directory | none | unchanged |
+| The start-up environment has an entry in `LD_PRELOAD` or `LD_AUDIT` that is a path and not a plain file under a root-owned chain | `preload` | `opaque` |
 
 The last row covers a system library that an upgrade replaced, which
 every long-running program has after an update.
 
 The check catches `LD_PRELOAD`, `LD_LIBRARY_PATH` and `LD_AUDIT` that
 point at the user's files, and `whoami` shows the flags it sets.
+
+The last row is for a library that is no file on disk. A program can
+be started with `LD_PRELOAD=/proc/self/fd/N`, where the descriptor is a
+file made in memory (memfd). The mappings do not tell such a library
+from what a program compiles for itself, so the core reads
+`/proc/PID/environ` as well. A bare library name in the variable is
+fine: the loader looks for it among the system's libraries. This holds
+against whoever starts the program and stops there: code loaded this
+way runs inside the process and can write over the environment it was
+started with, after which nothing shows. It raises what the attack
+takes and does not close it.
 
 It is not applied to `sandboxed` subjects, whose paths belong to another
 mount namespace, and not to `user-binary` subjects either. A user
@@ -348,7 +360,9 @@ It does not catch:
 
 - code put in with `ptrace` between two requests and removed again,
 - code in anonymous or memfd memory, which every program that compiles
-  as it runs has, and so does everything that draws with OpenGL,
+  as it runs has, and so does everything that draws with OpenGL. This
+  includes a library preloaded from a memfd once it has erased the
+  variable that named it,
 - code a program loads from the user's files by its own design, such as
   plugins,
 - a library reached through a root-owned path.

@@ -881,6 +881,7 @@ versions that were tested. In short:
 | Programs that speak to KWallet directly (KDE's own, and Chromium and python-keyring on Plasma) | vaultd answers them once the front end runs with `--kwallet`. See below. |
 | AppImages | vaultd asks every time they start. |
 | A packaged program started with `LD_PRELOAD` or `LD_LIBRARY_PATH` at a library in your home directory | vaultd asks every time. `vaultctl whoami`, run the same way, shows the flag `injected-file`. Start the program without the library, or install the library where only root can write. |
+| A packaged program started with `LD_PRELOAD` or `LD_AUDIT` naming a path that is not a file of the system, such as `/proc/self/fd/3` | vaultd asks every time, and `vaultctl whoami` shows the flag `preload`. A library named without a path, which the loader finds among the system's, does not count. |
 
 For a Flatpak app, the prompt names the app id and says that it comes
 from the app's sandbox and is not verified.

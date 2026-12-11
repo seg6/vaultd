@@ -21,6 +21,12 @@ and 0.2.0 and older refuse it from then on.
   read the secret afterwards with the permission it got for creating the
   item; replacing the item only asked the user about a change. A program
   that writes its own item again changes nothing for the others.
+- A packaged program started with `LD_PRELOAD` or `LD_AUDIT` naming
+  something that is not a file of the system, such as a library held
+  only in memory (`/proc/self/fd/N`), is asked every time, like one with
+  a library from your home loaded. `vaultctl whoami` shows the flag
+  `preload`. [docs/security.md](docs/security.md) says how far this
+  goes: the library can erase the setting once it runs.
 - The polkit prompt always shows polkit's message and the action's id,
   also beside a `pkexec` command, and shows a command only for
   `pkexec`'s own action.
