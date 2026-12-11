@@ -514,7 +514,7 @@ fn a_store_is_checked_backed_up_and_restored() {
 
     let checked = source.with_password(&["check"], "pw\n");
     assert!(
-        checked.starts_with("format 1, 1 collection, 2 items, 0 grants, "),
+        checked.starts_with("format 2, 1 collection, 2 items, 0 grants, "),
         "{checked}"
     );
     assert_eq!(checked.lines().count(), 1, "{checked}");
@@ -961,7 +961,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "{mail}"
     );
     let check = daemon.with_password(&["check"], "pw\n");
-    assert!(check.starts_with("format 1, "), "{check}");
+    assert!(check.starts_with("format 2, "), "{check}");
 
     // A browser's key is spotted where the browser is installed, and the
     // command that lets the browser in is printed for a run that has

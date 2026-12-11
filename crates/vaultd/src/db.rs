@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS audit (
 
 /// The format this code writes. It goes up whenever a store written by
 /// this version could not be read by the one before.
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
 
 /// One step from a format to the next. It runs inside the transaction that
 /// brings a store up to date, so it either happens or does not.
@@ -93,10 +93,19 @@ pub struct Step {
     pub run: fn(&Connection) -> rusqlite::Result<()>,
 }
 
-/// How a store of each older format becomes the next one. Format 1 is the
-/// first, so there is nothing here yet. A step, once released, is never
-/// changed: stores out there have been through it.
-pub const STEPS: &[Step] = &[];
+/// How a store of each older format becomes the next one. A step, once
+/// released, is never changed: stores out there have been through it.
+///
+/// Format 2 notes inside each item which program last wrote its secret,
+/// and numbers grants in the order they were given. Both are read where
+/// they are and taken as absent where they are not, so no row changes
+/// here. The number goes up all the same: a version that knows nothing
+/// of the note would write an item back without it, and a permission
+/// that was no longer good for the item would be again.
+pub const STEPS: &[Step] = &[Step {
+    from: 1,
+    run: |_| Ok(()),
+}];
 
 pub const SLOT_PASSWORD: i64 = 0;
 pub const SLOT_FIDO2: i64 = 1;

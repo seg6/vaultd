@@ -212,7 +212,7 @@ changes nothing. This is what it looks at:
 When everything holds, `check` prints a single line of counts:
 
 ```
-format 1, 2 collections, 8 items, 3 grants, 46 audit records
+format 2, 2 collections, 8 items, 3 grants, 46 audit records
 ```
 
 When something does not hold, it prints one line for each problem it

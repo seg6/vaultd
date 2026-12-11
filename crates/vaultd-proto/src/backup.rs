@@ -49,6 +49,10 @@ pub struct BackupItem {
     pub content_type: String,
     pub created: i64,
     pub modified: i64,
+    /// Whose the secret is, as the store noted it. Absent in what comes
+    /// from another keyring and in a backup of a store of format 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<crate::Written>,
 }
 
 /// What an import did.

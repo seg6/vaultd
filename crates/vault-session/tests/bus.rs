@@ -2314,11 +2314,9 @@ fn python_keyring_stores_and_reads() {
     assert_eq!(String::from_utf8_lossy(&read.stdout), "two\n", "{read:?}");
 
     // And to overwrite. The library ignores a prompt handed back from
-    // storing, so the store call itself waits for the answer.
-    rig.stub.will(&[
-        Answer::Allow(Lifetime::Process),
-        Answer::Allow(Lifetime::Process),
-    ]);
+    // storing, so the store call itself waits for the answer. What it
+    // stored is its own to read back: the item is this process's now.
+    rig.stub.will(&[Answer::Allow(Lifetime::Process)]);
     let write = python(
         "import keyring\n\
          keyring.set_password('svc', 'ada', 'three')\n\
@@ -2330,7 +2328,7 @@ fn python_keyring_stores_and_reads() {
         "{write:?}"
     );
     let seen = rig.stub.seen();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 2);
     let PromptWhat::Access(access) = &seen[1].what else {
         panic!("not an access prompt");
     };

@@ -963,3 +963,168 @@ fn a_rule_that_asks_every_time_is_not_met_by_standing_permission() {
             .all(|grant| grant.lifetime != Lifetime::Once)
     );
 }
+
+/// This test program once more, from another file: to the core another
+/// program, known by another path. It does `act` on the store and comes
+/// back with what it was told, an item's id or secret, or the error.
+fn as_another_program(daemon: &Daemon, act: &str, item: Option<Id>) -> Result<String, String> {
+    let copy = daemon.dir.join("another-program");
+    if !copy.exists() {
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+    }
+    let said = daemon.dir.join("said");
+    let _ = std::fs::remove_file(&said);
+    let mut command = Command::new(&copy);
+    command
+        .args(["--exact", "another_program", "--ignored", "--nocapture"])
+        .env("VAULTD_CLAIMS_ACT", act)
+        .env("VAULTD_CLAIMS_SOCKET", &daemon.socket)
+        .env("VAULTD_CLAIMS_SAID", &said)
+        .stdout(Stdio::null());
+    if let Some(item) = item {
+        command.env("VAULTD_CLAIMS_ITEM", item.to_string());
+    }
+    assert!(command.status().unwrap().success(), "{act} did not run");
+    let said = std::fs::read_to_string(&said).unwrap();
+    match said.split_once(':').unwrap() {
+        ("ok", told) => Ok(told.to_owned()),
+        (_, code) => Err(code.to_owned()),
+    }
+}
+
+/// What [`as_another_program`] starts.
+#[test]
+#[ignore = "started by the other tests"]
+fn another_program() {
+    let Ok(act) = std::env::var("VAULTD_CLAIMS_ACT") else {
+        return;
+    };
+    let socket = PathBuf::from(std::env::var("VAULTD_CLAIMS_SOCKET").unwrap());
+    let item = || -> Id {
+        std::env::var("VAULTD_CLAIMS_ITEM")
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let mut client = Client::connect(&socket, "another").unwrap().0;
+    let attrs: Attrs = [("service".to_owned(), "forge".to_owned())].into();
+    let result = match act.as_str() {
+        // An item where the other program will look for its own.
+        "plant" => client
+            .call(Call::CreateItem(CreateItem {
+                collection: CollectionRef::Alias("default".into()),
+                label: "forge".into(),
+                attrs,
+                secret: Secret::from("bait"),
+                content_type: "text/plain".into(),
+                replace: false,
+            }))
+            .map(|reply| match reply {
+                Reply::Item(item) => item.id.to_string(),
+                other => panic!("unexpected reply: {other:?}"),
+            }),
+        "read" => client
+            .call(Call::GetSecret(ById { id: item() }))
+            .map(|reply| match reply {
+                Reply::Secret(reply) => String::from_utf8(reply.secret.expose().to_vec()).unwrap(),
+                other => panic!("unexpected reply: {other:?}"),
+            }),
+        "write" => client
+            .call(Call::UpdateItem(UpdateItem {
+                id: item(),
+                label: None,
+                attrs: None,
+                secret: Some(Secret::from("poison")),
+                content_type: None,
+            }))
+            .map(|_| String::new()),
+        "delete" => client
+            .call(Call::DeleteItem(ById { id: item() }))
+            .map(|_| String::new()),
+        other => panic!("no act {other}"),
+    };
+    let said = match result {
+        Ok(told) => format!("ok:{told}"),
+        Err(ClientError::Server(body)) => format!("err:{:?}", body.code),
+        Err(other) => panic!("transport failed: {other}"),
+    };
+    std::fs::write(std::env::var("VAULTD_CLAIMS_SAID").unwrap(), said).unwrap();
+}
+
+/// Storing needs no consent, and whoever makes an item may read it. So a
+/// program can leave an item where another will store its secret and wait.
+/// The other one replaces what it finds, which the user is asked about as
+/// a change to an item, and the secret is then in an item the first
+/// program made. What it was given for making the item was given for what
+/// it put there, and is good for nothing once the item holds another
+/// program's secret.
+#[test]
+fn a_program_that_leaves_an_item_for_another_does_not_get_what_the_other_stores() {
+    let (daemon, _owner) = Daemon::initialised("planted");
+    let id: Id = as_another_program(&daemon, "plant", None)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        as_another_program(&daemon, "read", Some(id)).unwrap(),
+        "bait"
+    );
+
+    // The program the item was left for stores its secret the way
+    // programs do: replacing what has the same attributes. It is not its
+    // item, so the user is asked, and says yes.
+    let replace = || {
+        Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "forge".into(),
+            attrs: [("service".to_owned(), "forge".to_owned())].into(),
+            secret: Secret::from("token"),
+            content_type: "text/plain".into(),
+            replace: true,
+        })
+    };
+    let mut app = daemon.connect();
+    assert_eq!(code(app.call(replace())), ErrorCode::NeedsConsent);
+    authenticate(&mut app);
+    match app.call(replace()).unwrap() {
+        Reply::Item(item) => assert_eq!(item.id, id, "replaced in place"),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+
+    // The item is now that program's, to read without being asked, on a
+    // connection that never saw the password.
+    assert_eq!(read(&mut daemon.connect(), id).unwrap(), "token");
+    // And no longer the first one's, to read, to change or to remove.
+    for act in ["read", "write", "delete"] {
+        assert_eq!(
+            as_another_program(&daemon, act, Some(id)).unwrap_err(),
+            "NeedsConsent",
+            "{act}"
+        );
+    }
+    assert_eq!(read(&mut daemon.connect(), id).unwrap(), "token");
+
+    // Nor after the store was locked and opened again, when the grants
+    // are read back from the file.
+    lock_and_unlock(&mut app).unwrap();
+    assert_eq!(
+        as_another_program(&daemon, "read", Some(id)).unwrap_err(),
+        "NeedsConsent"
+    );
+    assert_eq!(read(&mut daemon.connect(), id).unwrap(), "token");
+
+    // Writing its own item again changes nothing for a program that was
+    // let in after it became that program's.
+    let mut shared = daemon.connect();
+    authenticate(&mut shared);
+    shared
+        .call(Call::UpdateItem(UpdateItem {
+            id,
+            label: None,
+            attrs: None,
+            secret: Some(Secret::from("token 2")),
+            content_type: None,
+        }))
+        .unwrap();
+    assert_eq!(read(&mut daemon.connect(), id).unwrap(), "token 2");
+}

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
     Attrs, BackupCollection, BackupItem, CollectionInfo, CollectionRef, Credential, Id, ItemMeta,
-    MAX_COLLECTIONS, MetadataMode, Protection, Secret, StoreState,
+    MAX_COLLECTIONS, MetadataMode, Protection, Secret, StoreState, Written,
 };
 use zeroize::Zeroizing;
 
@@ -89,6 +89,8 @@ pub struct KeyRecord {
 
 /// Name of the sealed value that holds [`KeyRecords`].
 const KEYS_SEALED: &str = "keys";
+/// The `meta` row with the number of the last grant given.
+const GRANT_CLOCK: &str = "grant_clock";
 
 #[derive(Serialize, Deserialize)]
 struct CollectionMeta {
@@ -1016,9 +1018,33 @@ impl Vault {
             content_type: content_type.to_owned(),
             created: ts,
             modified: ts,
+            written: None,
         };
         self.create_item_as(collection, id, &meta, secret)?;
         Ok(id)
+    }
+
+    /// Notes whose the secret of an item is from here on.
+    pub fn mark_written(&mut self, id: &Id, written: Written) -> Result<()> {
+        let mut row = self.db.item(id)?.ok_or(Error::NotFound("item"))?;
+        let mut meta = self.open_meta(&row)?;
+        meta.written = Some(written);
+        row.version += 1;
+        row.meta_ct = self.seal_meta(&row, &meta)?;
+        self.db.item_put(&row)
+    }
+
+    /// The number of the last grant the store gave, as the file has it.
+    /// The file is not what vouches for it: see `Grants::load`.
+    pub fn grant_clock(&self) -> Result<u64> {
+        Ok(match self.db.meta_get(GRANT_CLOCK)?.as_deref() {
+            Some(bytes) => bytes.try_into().map(u64::from_le_bytes).unwrap_or(0),
+            None => 0,
+        })
+    }
+
+    pub fn set_grant_clock(&self, clock: u64) -> Result<()> {
+        self.db.meta_set(GRANT_CLOCK, &clock.to_le_bytes())
     }
 
     /// Stores an item under a given id and with given times, as a restore
@@ -1189,6 +1215,7 @@ impl Vault {
                     content_type: about.content_type,
                     created: about.created,
                     modified: about.modified,
+                    written: about.written,
                 });
             }
             collections.push(BackupCollection {
@@ -1284,6 +1311,9 @@ impl Vault {
                         content_type: item.content_type.clone(),
                         created: item.created,
                         modified: item.modified,
+                        // With the grants of the same backup, which keep
+                        // their numbers, this says what it said there.
+                        written: item.written.clone(),
                     };
                     vault.create_item_as(&collection.id, item.id, &about, &item.secret)?;
                     done.items_added.push((item.id, collection.id));

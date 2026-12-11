@@ -844,6 +844,28 @@ A grant says that a subject may perform certain operations on an object.
    - A second `AddGrant` for the same program and object widens the
      grant the first one made.
    - In system mode the core accepts `AddGrant` from root only (12.3).
+8. A grant for an item is good for the secret that was there when it was
+   given. Each item notes the program that last wrote its secret. When
+   another program writes one, with the user's consent, the item is that
+   program's from then on:
+   - Every grant given before, the creator's and those given at a prompt
+     or by `AddGrant` alike, stops counting for that item, to read it, to
+     change it or to delete it. A grant for a whole collection goes on
+     counting for the collection's other items.
+   - The program that wrote may read the item, as a creator may. It gets
+     nothing else beyond what the consent gave it.
+   - Grants given afterwards count as before.
+
+   Without this rule a program could leave an item where another program
+   will store its secret. The other program replaces what it finds, the
+   user is asked about a change to an item, and the first program reads
+   the secret with the grant it got for creating the item.
+
+   A program that writes its own item again changes nothing. A backup
+   carries the note with each item and the order of its grants, so a
+   restored store decides as the original did. An item from another
+   keyring is nobody's until a program writes it, and every grant counts
+   for it.
 
 ## 7. Policy
 
@@ -1110,7 +1132,12 @@ mode or creates a table.
   step that fails leaves the store in its old format.
 - Once a step has been released, it is never changed.
 
-Format 1 is the only format. Backup files and their contents have
+| Format | What it added |
+|---|---|
+| 1 | The first. |
+| 2 | Each item notes the program that last wrote its secret, and grants are numbered in the order they were given (section 6, rule 8). No row changes when a store is brought up from format 1: an item without the note is one that every earlier grant still counts for. |
+
+Backup files and their contents have
 separate version numbers, which are checked the same way.
 
 ### 8.6 Backups

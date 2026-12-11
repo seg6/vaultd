@@ -38,6 +38,9 @@ pub struct Grants {
     /// Single-use grants that have been read with once, and until when
     /// they go on covering reads.
     spent: HashMap<Id, Instant>,
+    /// The number of the last grant given. An item that changes hands
+    /// notes it, and a grant with a number up to it was given before.
+    clock: u64,
 }
 
 pub struct NewGrant<'a> {
@@ -79,7 +82,28 @@ impl Grants {
             grant.uses = stored.uses;
             self.list.push(grant);
         }
+        // The count in the file is one anybody who can write the file can
+        // set. The grants are sealed, so it is never taken to be behind
+        // the newest of them: set back, it would number the next change
+        // of hands before a grant that was given earlier.
+        // Never under 1 either, which is the number of every grant from
+        // before they were numbered.
+        let newest = self.list.iter().map(|grant| grant.seq).max().unwrap_or(1);
+        self.clock = self.clock.max(vault.grant_clock()?).max(newest).max(1);
         Ok(())
+    }
+
+    /// The number of the last grant given.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// The number of the grant being given now.
+    fn tick(&mut self, vault: &Vault) -> Result<u64> {
+        let next = self.clock + 1;
+        vault.set_grant_clock(next)?;
+        self.clock = next;
+        Ok(next)
     }
 
     /// Forgets every grant. Persistent ones stay on disk.
@@ -128,12 +152,16 @@ impl Grants {
 
     /// A grant letting `subject` perform `op`, preferring the longest-lived
     /// so a single-use grant is not spent when a standing one would do.
+    ///
+    /// With `after`, only a grant given after the one of that number: what
+    /// a read of an item that has since become another program's goes by.
     pub fn find(
         &self,
         subject: &Subject,
         item: Option<&Id>,
         collection: &Id,
         op: Op,
+        after: Option<u64>,
     ) -> Option<&GrantInfo> {
         let identity = subject.matcher();
         let instance = SubjectMatch::Instance(subject.instance);
@@ -141,6 +169,7 @@ impl Grants {
         self.list
             .iter()
             .filter(|grant| grant.ops.allows(op) && self.live(grant, op, now))
+            .filter(|grant| after.is_none_or(|at| grant.seq > at))
             .filter(|grant| match grant.object {
                 ObjectMatch::Item(id) => Some(&id) == item,
                 ObjectMatch::Collection(id) => id == *collection,
@@ -159,6 +188,7 @@ impl Grants {
         item: Option<&Id>,
         collection: &Id,
         op: Op,
+        after: Option<u64>,
     ) -> Option<&GrantInfo> {
         let instance = SubjectMatch::Instance(subject.instance);
         self.list
@@ -167,6 +197,7 @@ impl Grants {
                 grant.lifetime == Lifetime::Once
                     && grant.ops.allows(op)
                     && !self.spent.contains_key(&grant.id)
+                    && after.is_none_or(|at| grant.seq > at)
             })
             .filter(|grant| match grant.object {
                 ObjectMatch::Item(id) => Some(&id) == item,
@@ -187,12 +218,13 @@ impl Grants {
         // A single-use grant that was read with is left to its window. One
         // given since is a grant of its own, for whatever it allows.
         let spent = &self.spent;
-        if let Some(existing) = self.list.iter_mut().find(|grant| {
+        if let Some(index) = self.list.iter().position(|grant| {
             grant.subject == subject
                 && grant.object == new.object
                 && grant.lifetime == lifetime
                 && !spent.contains_key(&grant.id)
         }) {
+            let existing = &self.list[index];
             let merged = Ops {
                 read: existing.ops.read || new.ops.read,
                 write: existing.ops.write || new.ops.write,
@@ -200,13 +232,18 @@ impl Grants {
             };
             if merged != existing.ops {
                 let mut widened = existing.clone();
+                // Reading is given now, whatever else the grant allowed
+                // before.
+                if merged.read && !widened.ops.read {
+                    widened.seq = self.tick(vault)?;
+                }
                 widened.ops = merged;
                 if lifetime == Lifetime::Persistent {
                     vault.grant_put(&widened.id, &encode(&widened)?)?;
                 }
-                *existing = widened;
+                self.list[index] = widened;
             }
-            return Ok(existing.clone());
+            return Ok(self.list[index].clone());
         }
 
         let grant = GrantInfo {
@@ -220,6 +257,7 @@ impl Grants {
             created: now(),
             last_used: 0,
             uses: 0,
+            seq: self.tick(vault)?,
         };
         if lifetime == Lifetime::Persistent {
             vault.grant_put(&grant.id, &encode(&grant)?)?;
@@ -244,11 +282,12 @@ impl Grants {
         object: ObjectMatch,
         ops: Ops,
     ) -> Result<GrantInfo> {
-        if let Some(existing) = self.list.iter_mut().find(|grant| {
+        if let Some(index) = self.list.iter().position(|grant| {
             grant.lifetime == Lifetime::Persistent
                 && grant.subject == subject
                 && grant.object == object
         }) {
+            let existing = &self.list[index];
             let mut widened = existing.clone();
             widened.ops = Ops {
                 read: existing.ops.read || ops.read,
@@ -256,10 +295,13 @@ impl Grants {
                 delete: existing.ops.delete || ops.delete,
             };
             if widened.ops != existing.ops {
+                if widened.ops.read && !existing.ops.read {
+                    widened.seq = self.tick(vault)?;
+                }
                 vault.grant_put(&widened.id, &encode(&widened)?)?;
-                *existing = widened;
+                self.list[index] = widened;
             }
-            return Ok(existing.clone());
+            return Ok(self.list[index].clone());
         }
         let grant = GrantInfo {
             id: Id::random(),
@@ -272,6 +314,7 @@ impl Grants {
             created: now(),
             last_used: 0,
             uses: 0,
+            seq: self.tick(vault)?,
         };
         vault.grant_put(&grant.id, &encode(&grant)?)?;
         self.list.push(grant.clone());
@@ -301,6 +344,12 @@ impl Grants {
         // Counted from here on: the uses were another installation's.
         grant.last_used = 0;
         grant.uses = 0;
+        // Its number stays: the items of the same backup say whose they
+        // are by it. The count goes on from the highest there is.
+        if grant.seq > self.clock {
+            vault.set_grant_clock(grant.seq)?;
+            self.clock = grant.seq;
+        }
         vault.grant_put(&grant.id, &encode(&grant)?)?;
         self.list.push(grant);
         Ok(true)
@@ -440,12 +489,12 @@ pub(crate) mod tests {
         grants.load(&vault).unwrap();
         assert!(
             grants
-                .find(&later, Some(&item), &collection, Op::Read)
+                .find(&later, Some(&item), &collection, Op::Read, None)
                 .is_some()
         );
         assert!(
             grants
-                .find(&later, Some(&Id::random()), &collection, Op::Read)
+                .find(&later, Some(&Id::random()), &collection, Op::Read, None)
                 .is_none()
         );
 
@@ -455,13 +504,13 @@ pub(crate) mod tests {
         other.package = Some("not-chromium".into());
         assert!(
             grants
-                .find(&other, Some(&item), &collection, Op::Read)
+                .find(&other, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
         let copy = subject(Class::UserBinary, 4);
         assert!(
             grants
-                .find(&copy, Some(&item), &collection, Op::Read)
+                .find(&copy, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
 
@@ -495,12 +544,12 @@ pub(crate) mod tests {
         let rerun = subject(Class::Interpreter, 11);
         assert!(
             grants
-                .find(&rerun, Some(&item), &collection, Op::Read)
+                .find(&rerun, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
         assert!(
             grants
-                .find(&script, Some(&item), &collection, Op::Read)
+                .find(&script, Some(&item), &collection, Op::Read, None)
                 .is_some()
         );
 
@@ -515,7 +564,7 @@ pub(crate) mod tests {
         grants.used(&vault, &once.id, Op::Read);
         assert!(
             grants
-                .find(&opaque, Some(&item), &collection, Op::Read)
+                .find(&opaque, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
 
@@ -530,7 +579,7 @@ pub(crate) mod tests {
         grants.used(&vault, &once.id, Op::Write);
         assert!(
             grants
-                .find(&opaque, Some(&item), &collection, Op::Write)
+                .find(&opaque, Some(&item), &collection, Op::Write, None)
                 .is_none()
         );
 
@@ -553,11 +602,11 @@ pub(crate) mod tests {
                 new_grant(&opaque, &me, ObjectMatch::Item(item), Lifetime::Once),
             )
             .unwrap();
-        let found = grants.find_once(&opaque, Some(&item), &collection, Op::Read);
+        let found = grants.find_once(&opaque, Some(&item), &collection, Op::Read, None);
         assert_eq!(found.map(|grant| grant.id), Some(once.id));
         // GetSecrets, and right after it GetSecret for the same item.
         for _ in 0..3 {
-            let found = grants.find(&opaque, Some(&item), &collection, Op::Read);
+            let found = grants.find(&opaque, Some(&item), &collection, Op::Read, None);
             assert_eq!(found.map(|grant| grant.id), Some(once.id));
             grants.read_with(&vault, &once.id);
             grants.sweep();
@@ -565,24 +614,24 @@ pub(crate) mod tests {
         // Where a rule asks every time, one answer was one read.
         assert!(
             grants
-                .find_once(&opaque, Some(&item), &collection, Op::Read)
+                .find_once(&opaque, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
         // Reading only, of that item only, by that process only.
         assert!(
             grants
-                .find(&opaque, Some(&item), &collection, Op::Write)
+                .find(&opaque, Some(&item), &collection, Op::Write, None)
                 .is_none()
         );
         assert!(
             grants
-                .find(&opaque, Some(&Id::random()), &collection, Op::Read)
+                .find(&opaque, Some(&Id::random()), &collection, Op::Read, None)
                 .is_none()
         );
         let another = subject(Class::Opaque, 41);
         assert!(
             grants
-                .find(&another, Some(&item), &collection, Op::Read)
+                .find(&another, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
 
@@ -596,12 +645,12 @@ pub(crate) mod tests {
         };
         let delete = grants.add(&vault, delete).unwrap();
         assert_ne!(delete.id, once.id);
-        let found = grants.find(&opaque, Some(&item), &collection, Op::Delete);
+        let found = grants.find(&opaque, Some(&item), &collection, Op::Delete, None);
         assert_eq!(found.map(|grant| grant.id), Some(delete.id));
         grants.used(&vault, &delete.id, Op::Delete);
         assert!(
             grants
-                .find(&opaque, Some(&item), &collection, Op::Delete)
+                .find(&opaque, Some(&item), &collection, Op::Delete, None)
                 .is_none()
         );
 
@@ -611,7 +660,7 @@ pub(crate) mod tests {
             .insert(once.id, Instant::now() - Duration::from_millis(1));
         assert!(
             grants
-                .find(&opaque, Some(&item), &collection, Op::Read)
+                .find(&opaque, Some(&item), &collection, Op::Read, None)
                 .is_none()
         );
         grants.sweep();
@@ -652,7 +701,7 @@ pub(crate) mod tests {
         let first = grants.add(&vault, read_only).unwrap();
         assert!(
             grants
-                .find(&app, Some(&item), &collection, Op::Write)
+                .find(&app, Some(&item), &collection, Op::Write, None)
                 .is_none()
         );
         let second = grants
@@ -664,7 +713,7 @@ pub(crate) mod tests {
         assert_eq!(first.id, second.id);
         assert!(
             grants
-                .find(&app, Some(&item), &collection, Op::Write)
+                .find(&app, Some(&item), &collection, Op::Write, None)
                 .is_some()
         );
 
@@ -682,13 +731,17 @@ pub(crate) mod tests {
         let elsewhere = Id::random();
         assert!(
             grants
-                .find(&app, Some(&elsewhere), &collection, Op::Read)
+                .find(&app, Some(&elsewhere), &collection, Op::Read, None)
                 .is_some()
         );
-        assert!(grants.find(&app, None, &collection, Op::Write).is_some());
         assert!(
             grants
-                .find(&app, Some(&elsewhere), &Id::random(), Op::Read)
+                .find(&app, None, &collection, Op::Write, None)
+                .is_some()
+        );
+        assert!(
+            grants
+                .find(&app, Some(&elsewhere), &Id::random(), Op::Read, None)
                 .is_none()
         );
 
@@ -722,7 +775,7 @@ pub(crate) mod tests {
         grants.sweep();
         assert!(
             grants
-                .find(&script, Some(&item), &collection, Op::Read)
+                .find(&script, Some(&item), &collection, Op::Read, None)
                 .is_some()
         );
 

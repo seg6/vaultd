@@ -7,6 +7,21 @@ The README says what stays compatible between releases under
 
 ## Unreleased
 
+The store's format is now 2. A store of format 1 is brought up the first
+time this version opens it, after a copy is kept as `store.db.format-1`,
+and 0.2.0 and older refuse it from then on.
+
+### Changed
+
+- A permission for an item no longer holds once another program has put
+  its own secret into the item. The item is then that program's: it may
+  read it, and every permission given before, at a prompt or with
+  `vaultctl grant add`, asks again for that item. A program could leave
+  an item where another would store its secret, such as a token, and
+  read the secret afterwards with the permission it got for creating the
+  item; replacing the item only asked the user about a change. A program
+  that writes its own item again changes nothing for the others.
+
 ### Fixed
 
 - System mode: a process that wrote its requests and then became another

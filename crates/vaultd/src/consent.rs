@@ -1118,14 +1118,31 @@ impl State {
         (request, asked)
     }
 
-    /// The program that created `item`, by the grant it was given for
-    /// that, named as a prompt names a program. Not known once that grant
-    /// was revoked, or where it was for one process only.
+    /// The program whose `item` is, named as a prompt names a program:
+    /// the one that last wrote its secret, where the item says, and
+    /// otherwise the one that created it, by the grant it was given for
+    /// that. Not known where neither is there, or where it was one
+    /// process only.
     fn creator(&self, item: &Id) -> Option<String> {
-        let grant = self.grants.list().iter().find(|grant| {
-            grant.origin == Origin::Creator && grant.object == ObjectMatch::Item(*item)
-        })?;
-        match &grant.subject {
+        let written = self
+            .vault
+            .item_meta(item)
+            .ok()
+            .and_then(|meta| meta.written);
+        let subject = match &written {
+            Some(written) => &written.by,
+            None => {
+                &self
+                    .grants
+                    .list()
+                    .iter()
+                    .find(|grant| {
+                        grant.origin == Origin::Creator && grant.object == ObjectMatch::Item(*item)
+                    })?
+                    .subject
+            }
+        };
+        match subject {
             SubjectMatch::Package { exe, .. } | SubjectMatch::Digest { exe, .. } => {
                 Some(file_name(exe))
             }

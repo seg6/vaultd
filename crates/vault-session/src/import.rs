@@ -629,6 +629,8 @@ impl Source {
                     content_type: item.content_type,
                     created,
                     modified: time(item.modified).max(created),
+                    // No program of this store wrote it.
+                    written: None,
                 });
             }
             let created = time(collection.created);

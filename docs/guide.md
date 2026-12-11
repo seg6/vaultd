@@ -268,6 +268,12 @@ program when it comes from the same package or the same Flatpak or
 snap, or, for a program outside all of these, when it is the same file.
 To read anything else, a program has to ask, and you see a prompt.
 
+An item belongs to the program that last put a secret into it. When
+another program replaces that secret, which it has to ask for, the item
+is the other program's from then on: the first one, and every program
+you let read it before, asks again for that item. A program cannot
+leave an item where another will keep its password and read it later.
+
 A permission only records which program vaultd took a request to come
 from. It does not wall your programs off from each other. A request
 that arrives over the message bus carries the name the bus gives it,

@@ -736,6 +736,7 @@ fn an_item(label: &str, secret: Vec<u8>) -> BackupItem {
         content_type: "text/plain".into(),
         created: 1_700_000_000,
         modified: 1_700_000_500,
+        written: None,
     }
 }
 
@@ -883,7 +884,7 @@ fn the_check_finds_what_was_damaged() {
     let (daemon, mut client) = a_store("check");
     let found = check(&mut client);
     assert!(found.ok, "{:?}", found.problems);
-    assert_eq!(found.format, 1);
+    assert_eq!(found.format, 2);
     assert_eq!((found.collections, found.items, found.grants), (2, 7, 7));
     assert!(found.audit_records >= 10);
     // Looking leaves no trace: the same again.

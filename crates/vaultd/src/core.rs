@@ -13,7 +13,7 @@ use vaultd_proto::{
     Class, CreateItem, Credential, Event, GrantInfo, HelloReply, Id, InitReply, ItemEvent, ItemRef,
     Level, Lifetime, LockReason, MetadataMode, Mode, ObjectMatch, Op, Ops, Origin,
     PROTOCOL_VERSION, Policy, Reply, RequestAccess, SSH_KEY_TYPE, Secret, SecretReply, StatusReply,
-    StoreState, SubjectMatch, UpdateItem,
+    StoreState, SubjectMatch, UpdateItem, Written,
 };
 
 use crate::alarm::{self, Repeats, Sweeps};
@@ -1387,14 +1387,18 @@ impl State {
         } else if decision.action == Action::AskAlways {
             // Only what a prompt just left counts, or the password given
             // on this very connection.
-            if let Some(grant) = self.grants.find_once(who.subject, item, collection, op) {
+            let after = self.since(who, item)?;
+            if let Some(grant) = self
+                .grants
+                .find_once(who.subject, item, collection, op, after)
+            {
                 verdict.outcome = Outcome::Allow;
                 verdict.grant = Some(grant.id);
             } else if who.fresh >= Some(decision.level) {
                 verdict.outcome = Outcome::Allow;
                 verdict.inline = true;
             }
-        } else if let Some(grant) = self.grants.find(who.subject, item, collection, op) {
+        } else if let Some(grant) = self.granted(who, item, collection, op)? {
             verdict.outcome = Outcome::Allow;
             verdict.grant = Some(grant.id);
         } else if decision.action == Action::Allow {
@@ -1404,6 +1408,85 @@ impl State {
             verdict.inline = true;
         }
         Ok(verdict)
+    }
+
+    /// The number a grant has to come after to count for `who` on
+    /// `item`: that of the last grant given before the item became
+    /// another program's. `None` where any grant will do: for an item
+    /// that is nobody's or the caller's own, and for what is not about
+    /// one item.
+    fn since(&self, who: &Who<'_>, item: Option<&Id>) -> Result<Option<u64>> {
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        Ok(self
+            .vault
+            .item_meta(item)?
+            .written
+            .filter(|written| !who.subject.matches(&written.by))
+            .map(|written| written.at))
+    }
+
+    /// The grant that lets `who` do `op`. One for an item is good for the
+    /// secret that was there when it was given: after another program put
+    /// its own in, the ones given before do not count, to read it or to
+    /// change it. A program that leaves an item where another will store
+    /// its secret would otherwise read that secret with the grant it got
+    /// for making the item.
+    fn granted(
+        &self,
+        who: &Who<'_>,
+        item: Option<&Id>,
+        collection: &Id,
+        op: Op,
+    ) -> Result<Option<&GrantInfo>> {
+        // Most callers hold no grant at all, and the item is not opened
+        // for them.
+        if self
+            .grants
+            .find(who.subject, item, collection, op, None)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let after = self.since(who, item)?;
+        Ok(self.grants.find(who.subject, item, collection, op, after))
+    }
+
+    /// Notes that the caller's program put a secret into `item`. Where
+    /// the item was another program's, or nobody's, it is the caller's
+    /// from here on: the grants given so far no longer read it unasked,
+    /// and the caller may read what it wrote, as it may what it created.
+    /// A program that writes its own item again changes nothing.
+    fn wrote(&mut self, cx: &Cx<'_>, item: &Id) -> Result<()> {
+        let by = cx.caller.subject.matcher();
+        let made_it = |grant: &GrantInfo| {
+            grant.origin == Origin::Creator
+                && grant.object == ObjectMatch::Item(*item)
+                && cx.caller.subject.matches(&grant.subject)
+        };
+        let at = match self.vault.item_meta(item)?.written {
+            Some(written) if written.by == by => return Ok(()),
+            // From before items noted whose they are, and written again
+            // by the program that made it: its own all along, and every
+            // grant given for it since still stands.
+            None if self.grants.list().iter().any(made_it) => 0,
+            _ => self.grants.clock(),
+        };
+        self.vault.mark_written(item, Written { by, at })?;
+        self.grants.add(
+            &self.vault,
+            NewGrant {
+                subject: cx.caller.subject,
+                pidfd: cx.caller.pidfd,
+                object: ObjectMatch::Item(*item),
+                ops: Ops::READ,
+                level: None,
+                lifetime: Lifetime::Persistent,
+                origin: Origin::Creator,
+            },
+        )?;
+        Ok(())
     }
 
     /// Like [`State::verdict`], turning anything but an allowance into the
@@ -1639,6 +1722,7 @@ impl State {
                     Some(&new.secret),
                     Some(&new.content_type),
                 )?;
+                state.wrote(cx, &existing)?;
                 state.record(record)
             })?;
             if let Some(grant) = &verdict.grant {
@@ -1678,6 +1762,13 @@ impl State {
                 &new.secret,
                 &new.content_type,
             )?;
+            // Its creator's, from the first: noted before the grant that
+            // says so is given, which is then one given after.
+            let written = Written {
+                by: cx.caller.subject.matcher(),
+                at: state.grants.clock(),
+            };
+            state.vault.mark_written(&id, written)?;
             let grant = state.grants.add(
                 &state.vault,
                 NewGrant {
@@ -1728,6 +1819,9 @@ impl State {
                 update.secret.as_ref(),
                 update.content_type.as_deref(),
             )?;
+            if update.secret.is_some() {
+                state.wrote(cx, &update.id)?;
+            }
             state.record(record)
         })?;
         if let Some(grant) = &verdict.grant {

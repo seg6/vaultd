@@ -588,6 +588,28 @@ pub struct ItemMeta {
     pub content_type: String,
     pub created: i64,
     pub modified: i64,
+    /// Whose the secret is. `None` for an item no program has written
+    /// since it was brought in from a backup or another keyring, and for
+    /// one a store of format 1 wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<Written>,
+}
+
+/// The program that last put a secret into an item, and when.
+///
+/// A permission to read is good for the secret that was there when it was
+/// given. Once another program has put its own in, permissions given
+/// before that no longer read the item without asking: only the program
+/// that wrote it does, and whoever is given permission after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    pub by: SubjectMatch,
+    /// The number of the last grant the store had given when the item
+    /// became this program's (see [`GrantInfo::seq`]): grants up to it
+    /// were given for another program's secret. 0 where the item was this
+    /// program's before items noted whose they are, which is before
+    /// every grant.
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,6 +988,15 @@ pub struct GrantInfo {
     pub created: i64,
     pub last_used: i64,
     pub uses: u64,
+    /// Grants are numbered from 2 in the order the store gave them, which
+    /// says whether one was given before or after an item changed hands
+    /// ([`Written::at`]). 1 for a grant a store of format 1 gave.
+    #[serde(default = "before_grants_were_numbered")]
+    pub seq: u64,
+}
+
+fn before_grants_were_numbered() -> u64 {
+    1
 }
 
 // --- policy ----------------------------------------------------------------

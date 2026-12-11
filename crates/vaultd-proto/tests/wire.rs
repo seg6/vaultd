@@ -122,6 +122,7 @@ fn grants_and_audit_records_round_trip() {
         created: 1,
         last_used: 2,
         uses: 3,
+        seq: 4,
     };
     let back: GrantInfo = decode(&encode(&grant).unwrap()).unwrap();
     assert_eq!(back.subject, grant.subject);
