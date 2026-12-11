@@ -5,11 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
-## Unreleased
+## 0.3.0 - 2026-12-11
 
-The store's format is now 2. A store of format 1 is brought up the first
-time this version opens it, after a copy is kept as `store.db.format-1`,
-and 0.2.0 and older refuse it from then on.
+Closes the gaps a review of 0.2.0 found. The store's format is now 2.
+A store of format 1 is brought up the first time this version opens it,
+after a copy is kept as `store.db.format-1`, and 0.2.0 and older refuse
+it from then on.
 
 ### Added
 

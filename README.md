@@ -39,9 +39,9 @@ Packages for Debian 13, Ubuntu 26.04, Fedora and Arch are on the
 [releases page](https://github.com/seg6/vaultd/releases):
 
 ```sh
-sudo apt install ./vaultd_0.2.0-1_debian13_amd64.deb
-sudo dnf install ./vaultd-0.2.0-1.fc45.x86_64.rpm
-sudo pacman -U vaultd-0.2.0-1-x86_64.pkg.tar.zst
+sudo apt install ./vaultd_0.3.0-1_debian13_amd64.deb
+sudo dnf install ./vaultd-0.3.0-1.fc45.x86_64.rpm
+sudo pacman -U vaultd-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
 From source (Rust 1.97, PAM and libxkbcommon headers):

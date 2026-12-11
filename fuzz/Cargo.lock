@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "pam-vaultd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "vault-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "cbc",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "vaultd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "vaultd-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "libc",

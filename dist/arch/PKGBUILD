@@ -1,7 +1,7 @@
 # Maintainer: seg6 <hi@seg6.space>
 
 pkgname=vaultd
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="A secret store for the desktop that knows which program is asking"
 arch=('x86_64' 'aarch64')
