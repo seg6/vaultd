@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Ui, ViewportCommand};
 
-use crate::dialog::{Dialog, Ending};
+use crate::dialog::{Ending, Prompt};
 
 pub struct Window {
-    dialog: Dialog,
+    dialog: Box<dyn Prompt>,
     /// Where `main` reads how the prompt ended after the window is gone.
     ending: Arc<Mutex<Ending>>,
 }
 
 impl Window {
-    pub fn new(dialog: Dialog, ending: Arc<Mutex<Ending>>) -> Self {
+    pub fn new(dialog: Box<dyn Prompt>, ending: Arc<Mutex<Ending>>) -> Self {
         Window { dialog, ending }
     }
 }

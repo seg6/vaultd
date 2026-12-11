@@ -17,6 +17,14 @@ vault\-prompt \- the consent prompt of vaultd
 .B \-\-demo
 .IR KIND [: CLASS ]
 .RI [ LABEL ...]
+.br
+.B vault\-prompt
+.RB [ \-\-window ]
+.B \-\-polkit
+.RB ( \-\-fd
+.IR N " | "
+.B \-\-demo
+.BR touch | password )
 .SH DESCRIPTION
 .B vault\-prompt
 shows one request. The request says which program wants which secrets,
@@ -31,6 +39,15 @@ itself. A system mode core cannot reach the display, so
 starts the prompt for it. There is no reason to run vault\-prompt by
 hand except with
 .BR \-\-demo .
+.PP
+With
+.BR \-\-polkit ,
+the prompt shows a request of polkit's that
+.BR vault\-polkit\-agent (1)
+passes on, and runs the PAM conversation with polkit's helper itself.
+What PAM asks for decides what it shows: a fingerprint while a security
+key or a fingerprint reader waits, a field when PAM asks for a password
+or a PIN.
 .SH OPTIONS
 .TP
 .B \-\-window
@@ -69,12 +86,32 @@ The default is
 Each
 .I LABEL
 names an item in the request. The password is "demo".
+.B \-\-key offer
+or
+.B \-\-key only
+lets a pretend security key answer too, or alone; its PIN is "1234".
+With
+.B \-\-fingerprint
+it reads a finger instead: the first is the wrong one.
 .TP
 .BR \-h ", " \-\-help
 Show the options and exit.
 .TP
 .BR \-V ", " \-\-version
 Show the version and exit.
+.TP
+.B \-\-polkit
+Show a polkit request instead, read from the descriptor given with
+.BR \-\-fd ,
+where
+.BR vault\-polkit\-agent (1)
+sends it. With
+.BR \-\-demo ,
+.B touch
+shows a sample that a touch answers, after a finger that does not match,
+and
+.B password
+one that takes the password "demo".
 .SH OVERLAY AND WINDOW
 On a Wayland compositor with the layer shell, the prompt is an overlay.
 sway and the other compositors built on wlroots, Hyprland, niri and KWin
@@ -127,7 +164,14 @@ portal and uses dark if no answer comes in time.
 .B 0
 The prompt was shown and ended, or
 .B \-\-attach
-found no request waiting.
+found no request waiting. With
+.BR \-\-polkit ,
+the user was authenticated.
+.TP
+.B 1
+With
+.BR \-\-polkit ,
+the user closed the prompt.
 .TP
 .B 2
 The arguments were wrong, or the request could not be read.
@@ -136,5 +180,6 @@ The arguments were wrong, or the request could not be read.
 The prompt could not be shown, or it went away before the user answered.
 .SH SEE ALSO
 .BR vaultd (1),
+.BR vault\-polkit\-agent (1),
 .BR vault\-session (1),
 .BR vaultctl (1)

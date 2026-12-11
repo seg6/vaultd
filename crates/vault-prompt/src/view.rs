@@ -15,10 +15,10 @@ use vaultd_proto::token::TokenError;
 use crate::field::PasswordField;
 use crate::text;
 use crate::theme::{self, BODY, Fonts, MARGIN, Palette, SMALL, Strong, TITLE, WIDTH};
-use crate::widgets::{self, Face, Look, Row};
+use crate::widgets::{self, Face, Look, Mark, Row};
 
 /// How round the corners of the window are, where they can be.
-const RADIUS: f32 = 14.0;
+pub const RADIUS: f32 = 14.0;
 
 pub enum State {
     Editing,
@@ -30,13 +30,21 @@ pub enum State {
 
 /// What a security key is doing, or did last.
 pub enum KeyNote {
-    /// Nothing yet: the user is to choose the button and then touch.
+    /// Nothing to say beyond asking for the touch.
     Ready,
     Insert,
     Touch,
     /// The password opened the store; what is asked takes a key too.
     Needed,
     Failed(TokenError),
+}
+
+/// Something that just happened to a touch, which the fingerprint shows.
+pub enum Flash {
+    /// The finger or the key was the wrong one.
+    Wrong,
+    /// The touch was taken.
+    Done,
 }
 
 /// What the user did in a frame.
@@ -63,14 +71,15 @@ pub struct View {
     /// a frame from anybody: the prompt draws its own edge and is moved by
     /// its background.
     round: bool,
-    /// How wide the prompt is: [`WIDTH`], or wider where the choice of
-    /// lifetimes needs it.
+    /// How wide the prompt is.
     width: f32,
     /// The answer is a touch of a security key, not the password.
     pub key: bool,
     /// The key wants its PIN, and the field is for that.
     pub pin: bool,
     pub key_note: KeyNote,
+    /// What last happened to a touch, and when.
+    pub flash: Option<(Flash, Instant)>,
 }
 
 impl View {
@@ -97,8 +106,15 @@ impl View {
             key: request.key == PromptKey::Only,
             pin: false,
             key_note: KeyNote::Ready,
+            flash: None,
             request,
         }
+    }
+
+    /// Whether a security key is being asked for a touch right now. The
+    /// touch is then the answer, and there is no button to choose.
+    pub fn waiting(&self) -> bool {
+        self.key && matches!(self.state, State::Checking)
     }
 
     /// Whether the user may switch between the password and a key.
@@ -147,7 +163,10 @@ impl View {
     /// The answer the user has entered. Wipes the field.
     pub fn answer(&mut self) -> PromptAnswer {
         if self.key {
-            let pin = self.pin.then(|| self.field.take());
+            // A PIN taken for an earlier wait is gone; without one the key
+            // says it wants it, which is better than an empty PIN that
+            // would count as a wrong one.
+            let pin = (self.pin && !self.field.is_empty()).then(|| self.field.take());
             return PromptAnswer::Key {
                 lifetime: self.lifetime,
                 pin,
@@ -352,19 +371,24 @@ impl View {
         }
 
         let editing = matches!(self.state, State::Editing);
+        let waiting = self.waiting();
+        // The key is asked with the lifetime as it was: a new choice asks
+        // it again with that one.
+        let mut ask_again = false;
         if self.request.lifetimes.len() > 1 {
             ui.add_space(if text::caution(&self.request, &self.name).is_some() {
                 10.0
             } else {
                 18.0
             });
-            widgets::lifetimes(
+            let changed = widgets::lifetimes(
                 ui,
                 look,
                 &mut self.lifetime,
                 &self.request.lifetimes,
-                editing,
+                editing || waiting,
             );
+            ask_again = waiting && changed;
         }
 
         ui.add_space(if self.request.lifetimes.len() > 1 {
@@ -372,59 +396,89 @@ impl View {
         } else {
             16.0
         });
-        // With a key, the field is there only for its PIN.
-        let shows_field = !self.key || self.pin;
-        let label = if self.key {
-            text::pin()
-        } else {
-            text::password()
-        };
-        let field = self.field.show(ui, look, editing && shows_field, &label);
+        // While a key is the answer, a row that asks for the touch stands
+        // where the password goes. The field is back for the key's PIN.
+        let shows_field = !self.key || (self.pin && editing);
         // The window opens with the field focused, and the field is all a
         // screen reader then reads out. Who is asking for what goes with it.
         let asked = self.spoken();
-        ui.ctx().accesskit_node_builder(field.id, |node| {
-            node.set_description(asked);
-        });
-        // The password field is where typing goes unless the user moved to
-        // another control: at the start, after a wrong password, and when
-        // focus was dropped by a click on nothing or by the window losing it.
-        let nothing_focused = ui.memory(|memory| memory.focused().is_none());
-        if editing && shows_field && (self.focus_field || nothing_focused) {
-            field.request_focus();
-            self.focus_field = false;
-        }
+        let field = if shows_field {
+            let label = if self.key {
+                text::pin()
+            } else {
+                text::password()
+            };
+            let field = self.field.show(ui, look, editing, &label);
+            ui.ctx().accesskit_node_builder(field.id, |node| {
+                node.set_description(asked);
+            });
+            // The password field is where typing goes unless the user moved
+            // to another control: at the start, after a wrong password, and
+            // when focus was dropped by a click on nothing or by the window
+            // losing it.
+            let nothing_focused = ui.memory(|memory| memory.focused().is_none());
+            if editing && (self.focus_field || nothing_focused) {
+                field.request_focus();
+                self.focus_field = false;
+            }
+            Some(field)
+        } else {
+            let since = |at: &Instant| at.elapsed().as_secs_f32();
+            let mark = match &self.flash {
+                Some((Flash::Done, at)) => Mark::Done(since(at)),
+                Some((Flash::Wrong, at)) if since(at) < 0.9 => Mark::Wrong(since(at)),
+                _ if waiting && !matches!(self.key_note, KeyNote::Insert) => Mark::Waiting,
+                _ => Mark::Still,
+            };
+            let spoken = format!("{}. {asked}", text::key_touch(&self.request));
+            widgets::touch(ui, look, mark, &spoken);
+            None
+        };
 
+        let deadline = self.deadline;
+        let closing = |ui: &Ui| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+            (left <= Duration::from_secs(30))
+                .then(|| (text::closes_in(left.as_secs()), palette.muted))
+        };
         let status = match self.state {
-            State::Checking if self.key => Some(match &self.key_note {
-                KeyNote::Insert => (text::key_insert(), palette.text),
-                _ => (text::key_touch(), palette.text),
-            }),
+            // Asking again after these, so the touch row says what to do.
+            State::Checking if self.key => match &self.key_note {
+                KeyNote::Insert => Some((text::key_insert(), palette.text)),
+                KeyNote::Failed(TokenError::NoMatch) => Some((text::key_no_match(), palette.error)),
+                KeyNote::Failed(TokenError::NotEnrolled) => {
+                    Some((text::key_not_enrolled(), palette.error))
+                }
+                KeyNote::Needed => Some((text::key_needed(), palette.text)),
+                _ => closing(ui),
+            },
             State::Checking => Some((text::checking(), palette.muted)),
             State::Throttled(until) => {
                 let left = until.saturating_duration_since(Instant::now());
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
                 Some((text::throttled(left.as_secs() + 1), palette.error))
             }
-            State::Editing if self.key => Some(match &self.key_note {
-                KeyNote::Failed(TokenError::PinRequired) => (text::key_pin(), palette.text),
-                KeyNote::Failed(why) => (why.to_string(), palette.error),
-                KeyNote::Needed => (text::key_needed(), palette.text),
-                _ => (text::key_ready(&self.request), palette.muted),
-            }),
+            State::Editing if self.key => match &self.key_note {
+                KeyNote::Failed(TokenError::PinRequired) => Some((text::key_pin(), palette.text)),
+                KeyNote::Failed(why) => Some((why.to_string(), palette.error)),
+                KeyNote::Needed => Some((text::key_needed(), palette.text)),
+                _ => closing(ui),
+            },
             State::Editing if self.wrong => Some((text::wrong_password(), palette.error)),
-            State::Editing => {
-                let left = self.deadline.saturating_duration_since(Instant::now());
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-                (left <= Duration::from_secs(30))
-                    .then(|| (text::closes_in(left.as_secs()), palette.muted))
-            }
+            State::Editing => closing(ui),
         };
         // The line is always there, so the window keeps its height as
         // messages come and go.
         ui.add_space(7.0);
         let (line, color) = status.unwrap_or((" ".to_owned(), palette.bg));
-        ui.label(RichText::new(line).size(SMALL).color(color));
+        let line = RichText::new(line).size(SMALL).color(color);
+        if shows_field {
+            ui.label(line);
+        } else {
+            // Under the fingerprint, which is centred.
+            ui.vertical_centered(|ui| ui.label(line));
+        }
         ui.add_space(12.0);
 
         let (no, yes) = match self.request.what {
@@ -432,8 +486,9 @@ impl View {
             PromptWhat::Access(_) => (text::deny(), text::allow()),
         };
         let ready = editing && (!shows_field || !self.field.is_empty());
-        let mut submit =
-            ready && field.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+        let mut submit = ready
+            && field.is_some_and(|field| field.has_focus())
+            && ui.input(|input| input.key_pressed(Key::Enter));
         let mut cancel = false;
         if self.can_switch() {
             let other = if self.key {
@@ -444,7 +499,7 @@ impl View {
             let switch = ui
                 .vertical_centered(|ui| {
                     ui.add_enabled(
-                        editing,
+                        editing || waiting,
                         egui::Button::new(RichText::new(other).size(SMALL)).frame(false),
                     )
                 })
@@ -456,19 +511,35 @@ impl View {
                 self.wrong = false;
                 self.field.clear();
                 self.focus_field = true;
+                if self.key {
+                    // Choosing the key is choosing to touch it: it is
+                    // asked at once.
+                    submit = true;
+                } else {
+                    // A key that was asked keeps waiting until it gives
+                    // up, and a touch still answers; the password is
+                    // taken meanwhile.
+                    self.state = State::Editing;
+                }
             }
             ui.add_space(8.0);
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            let width = (ui.available_width() - 10.0) / 2.0;
-            cancel |= widgets::button(ui, look, &no, false, true, width).clicked();
-            submit |= widgets::button(ui, look, &yes, true, ready, width).clicked();
+            if waiting {
+                // The touch is the other answer.
+                let width = ui.available_width();
+                cancel |= widgets::button(ui, look, &no, false, true, width).clicked();
+            } else {
+                let width = (ui.available_width() - 10.0) / 2.0;
+                cancel |= widgets::button(ui, look, &no, false, true, width).clicked();
+                submit |= widgets::button(ui, look, &yes, true, ready, width).clicked();
+            }
         });
 
         if cancel {
             Action::Cancel
-        } else if submit {
+        } else if submit || ask_again {
             Action::Submit
         } else {
             Action::None
@@ -483,8 +554,7 @@ impl View {
 /// compositor placing it, and a fixed size is also what makes tiling
 /// compositors float the window.
 ///
-/// The width is [`WIDTH`] unless the choice of lifetimes needs more to keep
-/// each of its labels on one line.
+/// The width is always [`WIDTH`].
 pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> Vec2 {
     let ctx = egui::Context::default();
     fonts.install(&ctx);
@@ -495,29 +565,31 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> Vec2 {
         )),
         ..Default::default()
     };
-    let mut width = WIDTH;
+    let width = WIDTH;
     let mut height = 0.0;
-    // The first pass loads the fonts the widths are measured in. Wrapped,
-    // centred text settles on the second pass after the width is known.
-    for pass in 0..3 {
-        let mut view = View::new(
-            request.clone(),
-            fonts.strong,
-            name.to_owned(),
-            Face::Letter('a'),
-            false,
-            width,
-        );
+    // The first pass loads the fonts the widths are measured in; wrapped,
+    // centred text settles on the second.
+    for _ in 0..2 {
+        // Where the user may switch between the password and a key, the
+        // window has room for whichever needs more.
+        let modes: &[bool] = match request.key {
+            PromptKey::Offer => &[false, true],
+            key => &[key == PromptKey::Only],
+        };
+        height = 0.0;
         let mut output = ctx.run_ui(input(width), |ui| {
-            if pass == 0 && request.lifetimes.len() > 1 {
-                let look = Look {
-                    palette: Palette::of(ui),
-                    strong: fonts.strong,
-                };
-                let needed = widgets::lifetimes_width(ui, &look, &request.lifetimes);
-                width = width.max((needed + 2.0 * MARGIN).ceil());
+            for &key in modes {
+                let mut view = View::new(
+                    request.clone(),
+                    fonts.strong,
+                    name.to_owned(),
+                    Face::Letter('a'),
+                    false,
+                    width,
+                );
+                view.key = key;
+                ui.scope(|ui| height = f32::max(height, view.show(ui).1));
             }
-            height = view.show(ui).1;
         });
         // Nothing is drawn from this context, so its textures go unused.
         output.textures_delta.clear();
@@ -547,7 +619,7 @@ pub fn balanced(ui: &Ui, text: &str, styled: impl Fn(String) -> RichText) -> Vec
 }
 
 /// A path under the user's home directory, written from `~`.
-fn home_as_tilde(path: &str) -> String {
+pub fn home_as_tilde(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let home = home.trim_end_matches('/');
     match path.strip_prefix(home) {
@@ -558,7 +630,7 @@ fn home_as_tilde(path: &str) -> String {
 
 /// The program's path with the script after it on one line where both fit
 /// whole, else each on a line of its own, shortened to fit.
-fn path_lines(ui: &Ui, exe: &str, script: Option<&str>) -> Vec<String> {
+pub fn path_lines(ui: &Ui, exe: &str, script: Option<&str>) -> Vec<String> {
     let Some(script) = script else {
         return vec![shorten_path(ui, exe)];
     };
@@ -570,7 +642,7 @@ fn path_lines(ui: &Ui, exe: &str, script: Option<&str>) -> Vec<String> {
 }
 
 /// Paths are set in monospace, the size of the text beside them.
-fn path_font() -> egui::FontId {
+pub fn path_font() -> egui::FontId {
     egui::FontId::monospace(SMALL)
 }
 

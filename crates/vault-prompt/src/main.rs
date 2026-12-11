@@ -9,8 +9,10 @@ mod app;
 mod demo;
 mod dialog;
 mod field;
+mod helper;
 mod keys;
 mod overlay;
+mod polkit;
 mod text;
 mod theme;
 mod view;
@@ -24,11 +26,13 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, TextureOptions};
+use helper::Reach;
 use vaultd_proto::frame;
+use vaultd_proto::polkit::{EXIT_AUTHENTICATED, EXIT_DISMISSED, PolkitRequest};
 use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptAnswer, PromptRequest, PromptSubject};
 use vaultd_proto::{Call, Class, Client, ClientError, ErrorCode};
 
-use dialog::{Dialog, Ending};
+use dialog::{Dialog, Ending, Prompt};
 use overlay::Unavailable;
 use view::View;
 use widgets::Face;
@@ -39,8 +43,11 @@ Usage: vault-prompt [OPTIONS] --fd N
        vault-prompt [OPTIONS] --attach SOCKET
        vault-prompt [OPTIONS] --demo KIND[:CLASS] [--creator NAME] [--script PATH]
                     [--collection LABEL] [--key offer|only] [LABEL...]
+       vault-prompt [OPTIONS] --polkit --fd N
+       vault-prompt [OPTIONS] --polkit --demo touch|password
 
-Show one consent prompt for vaultd.
+Show one consent prompt for vaultd, or one polkit request for
+vault-polkit-agent.
 
 Options:
       --fd N               Read the request from file descriptor N, a socket
@@ -60,8 +67,15 @@ Options:
                            LABEL set the program that created the items, the
                            script an interpreter runs and the collection the
                            items are in. --key offer|only lets a security key
-                           answer too, or alone. The password is \"demo\",
-                           the key's PIN \"1234\"
+                           answer too, or alone; --fingerprint makes it read
+                           a finger instead of asking for a PIN. The password
+                           is \"demo\", the key's PIN \"1234\"
+      --polkit             Show a polkit request that vault-polkit-agent sends
+                           on descriptor N, and run PAM through polkit's
+                           helper. Exits 0 once the user is authenticated,
+                           1 if they closed the prompt. With --demo, a
+                           sample that a touch answers, or a password, which
+                           is \"demo\"
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -121,30 +135,14 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
             attached = Some(sock.try_clone().map_err(|err| err.to_string())?);
             (sock, None)
         }
-        Some("--fd") => {
-            let fd: RawFd = args
-                .next()
-                .and_then(|n| n.parse().ok())
-                .filter(|fd| *fd > 2)
-                .ok_or_else(|| usage("--fd requires a file descriptor number above 2"))?;
-            // SAFETY: F_GETFD only reports whether the descriptor is open.
-            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-                return Err(format!("file descriptor {fd} is not open"));
-            }
-            // SAFETY: the core passed this descriptor for the prompter to
-            // own, and nothing else in this process uses it. It came
-            // through exec open, and goes no further than this process.
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                (OwnedFd::from_raw_fd(fd), None)
-            }
-        }
+        Some("--fd") => (inherited(args.next())?, None),
+        Some("--polkit") => return run_polkit(window, args.collect()),
         Some("--demo") => {
             let spec = args
                 .next()
                 .ok_or_else(|| usage(format!("--demo requires a prompt kind ({})", demo::KINDS)))?;
-            let request = demo::request(&spec, args.collect()).map_err(usage)?;
-            let (sock, core) = demo::start(request).map_err(|e| e.to_string())?;
+            let (request, pretend) = demo::request(&spec, args.collect()).map_err(usage)?;
+            let (sock, core) = demo::start(request, pretend).map_err(|e| e.to_string())?;
             (sock, Some(core))
         }
         Some("-V" | "--version") => {
@@ -152,7 +150,7 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         Some(other) => return Err(usage(format!("unexpected argument {other:?}"))),
-        None => return Err(usage("expected --fd, --attach or --demo")),
+        None => return Err(usage("expected --fd, --attach, --demo or --polkit")),
     };
 
     let request: PromptRequest = match frame::recv(sock.as_fd()) {
@@ -230,6 +228,191 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
     }
 }
 
+/// The socket the starting program passed as descriptor `number`.
+fn inherited(number: Option<String>) -> Result<OwnedFd, String> {
+    let fd: RawFd = number
+        .and_then(|n| n.parse().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or_else(|| usage("--fd requires a file descriptor number above 2"))?;
+    // SAFETY: F_GETFD only reports whether the descriptor is open.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(format!("file descriptor {fd} is not open"));
+    }
+    // SAFETY: the program that started this one passed the descriptor for
+    // it to own, and nothing else in this process uses it. It came through
+    // exec open, and goes no further than this process.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+/// Shows the prompt polkit asks through, for `vault-polkit-agent`, and says
+/// by the exit status whether the user was let in.
+fn run_polkit(window: bool, args: Vec<String>) -> Result<ExitCode, String> {
+    let mut args = args.into_iter();
+    let (request, reach) = match args.next().as_deref() {
+        Some("--fd") => {
+            let sock = inherited(args.next())?;
+            let request: PolkitRequest = match frame::recv(sock.as_fd()) {
+                Ok(Some(frame)) => frame::decode(&frame.payload).map_err(|e| e.to_string())?,
+                Ok(None) => {
+                    return Err("the agent closed the socket before sending a request".into());
+                }
+                Err(err) => return Err(format!("cannot read the request: {err}")),
+            };
+            (request, Reach::system())
+        }
+        Some("--demo") => {
+            let kind = args
+                .next()
+                .ok_or_else(|| usage("--polkit --demo requires touch or password"))?;
+            demo::polkit(&kind).map_err(usage)?
+        }
+        _ => return Err(usage("--polkit requires --fd N or --demo touch|password")),
+    };
+
+    let theme = theme::system_theme();
+    let fonts = theme::Fonts::find(theme);
+    // The program that asked, by the name and icon its desktop entry gives.
+    let known = request.program.as_ref().map(|program| {
+        let subject = PromptSubject {
+            class: Class::Package,
+            name: Path::new(&program.exe)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            exe: program.exe.clone(),
+            pid: program.pid,
+            ancestry: Vec::new(),
+            script: None,
+        };
+        let app = app::lookup(&subject);
+        (app.name.unwrap_or(subject.name), app.icon)
+    });
+    let (name, icon) = match known {
+        Some((name, icon)) => (Some(name), icon),
+        None => (None, None),
+    };
+    let letter = name
+        .as_deref()
+        .and_then(|name| name.chars().find(|c| c.is_alphanumeric()))
+        .unwrap_or('?');
+    let size = polkit::measure(&request, &fonts, name.as_deref());
+
+    let make = move |ctx: &egui::Context, round: bool, wake: Box<dyn Fn() + Send>| {
+        fonts.install(ctx);
+        let face = match icon {
+            Some(icon) => Face::Icon(ctx.load_texture("requester", icon, TextureOptions::LINEAR)),
+            None => Face::Letter(letter),
+        };
+        let view = polkit::PolkitView::new(request, fonts.strong, name, face, round, size.x);
+        Box::new(polkit::PolkitDialog::new(view, reach, wake)) as Box<dyn Prompt>
+    };
+    let ending = show(window, text::polkit_window(), size, make)?;
+    Ok(ExitCode::from(match ending {
+        Some(Ending::Accepted) => EXIT_AUTHENTICATED,
+        Some(_) => EXIT_DISMISSED,
+        None => EXIT_NO_DISPLAY,
+    }))
+}
+
+/// Shows a prompt as an overlay, or as a window where it cannot be one or
+/// `window` says so, until it has ended. `None` where it could not be shown
+/// at all.
+fn show(
+    window: bool,
+    title: String,
+    size: egui::Vec2,
+    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> Box<dyn Prompt> + 'static,
+) -> Result<Option<Ending>, String> {
+    let overlay = if window {
+        Err(Unavailable::Absent)
+    } else {
+        overlay::open(size)
+    };
+    let overlay = match overlay {
+        Ok(overlay) => overlay,
+        Err(why) => {
+            if let Unavailable::Failed(why) = why {
+                eprintln!("vault-prompt: cannot show an overlay, using a window instead: {why}");
+            }
+            return Ok(open_window(title, size, make));
+        }
+    };
+    let ctx = overlay.ctx().clone();
+    let mut prompt = make(&ctx, true, Box::new(overlay.waker()));
+    let shown = overlay.run(prompt.as_mut());
+    if shown.is_err() {
+        prompt.cancel();
+    }
+    match shown {
+        Err(err) => {
+            eprintln!("vault-prompt: the prompt closed unexpectedly: {err}");
+            Ok(None)
+        }
+        Ok(()) => Ok(Some(prompt.ending())),
+    }
+}
+
+/// Shows a prompt as a window of its own and returns how it ended, or
+/// `None` where no window could be opened.
+fn open_window(
+    title: String,
+    size: egui::Vec2,
+    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> Box<dyn Prompt> + 'static,
+) -> Option<Ending> {
+    // The prompt has no title bar or frame on any desktop: it draws its own
+    // outline. Its corners are round where what is behind them can show
+    // through, which a Wayland compositor always allows and an X server
+    // only with a compositing manager that nothing here can count on.
+    let round = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some();
+
+    let ending = Arc::new(Mutex::new(Ending::None));
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title.clone())
+            .with_decorations(false)
+            .with_transparent(round)
+            .with_app_id("vault-prompt")
+            .with_inner_size(size)
+            .with_resizable(false)
+            .with_minimize_button(false)
+            .with_maximize_button(false)
+            .with_window_type(egui::X11WindowType::Dialog)
+            .with_always_on_top(),
+        centered: true,
+        persist_window: false,
+        // `Fonts::install` adds the same fallback the prompt was measured with.
+        system_font_fallback: false,
+        ..Default::default()
+    };
+    let shown = {
+        let ending = Arc::clone(&ending);
+        eframe::run_native(
+            &text::app_title(),
+            options,
+            Box::new(move |cc| {
+                let ctx = cc.egui_ctx.clone();
+                let waker = ctx.clone();
+                let prompt = make(&ctx, round, Box::new(move || waker.request_repaint()));
+                Ok(Box::new(Window::new(prompt, ending)))
+            }),
+        )
+    };
+
+    let ending = *ending.lock().expect("ending lock");
+    match (shown, ending) {
+        (Err(err), Ending::None) => {
+            let why = without_source(&err.to_string());
+            eprintln!("vault-prompt: cannot show a window: {why}");
+            None
+        }
+        (_, ending) => Some(ending),
+    }
+}
+
 /// Connects to the core at `socket` as the prompt for the request that is
 /// waiting for one. `None` if none is.
 /// What the toolkit's error says, less where in the toolkit's source it
@@ -263,7 +446,8 @@ fn attach(socket: &Path) -> Result<Option<OwnedFd>, String> {
     }
 }
 
-/// Shows the prompt as a window of its own and returns when it is closed.
+/// Shows the consent prompt as a window of its own and returns when it is
+/// closed.
 fn show_window(
     request: PromptRequest,
     fonts: theme::Fonts,
@@ -273,57 +457,17 @@ fn show_window(
     size: egui::Vec2,
     sock: OwnedFd,
 ) -> ExitCode {
-    // The prompt has no title bar or frame on any desktop: it draws its own
-    // outline. Its corners are round where what is behind them can show
-    // through, which a Wayland compositor always allows and an X server
-    // only with a compositing manager that nothing here can count on.
-    let round = std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var_os("WAYLAND_SOCKET").is_some();
-
-    let ending = Arc::new(Mutex::new(Ending::None));
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(text::window_title(&request))
-            .with_decorations(false)
-            .with_transparent(round)
-            .with_app_id("vault-prompt")
-            .with_inner_size(size)
-            .with_resizable(false)
-            .with_minimize_button(false)
-            .with_maximize_button(false)
-            .with_window_type(egui::X11WindowType::Dialog)
-            .with_always_on_top(),
-        centered: true,
-        persist_window: false,
-        // `Fonts::install` adds the same fallback the prompt was measured with.
-        system_font_fallback: false,
-        ..Default::default()
+    let title = text::window_title(&request);
+    let name = name.to_owned();
+    let make = move |ctx: &egui::Context, round: bool, wake: Box<dyn Fn() + Send>| {
+        fonts.install(ctx);
+        let face = face_of(ctx, icon, request.subject.class, letter);
+        let view = View::new(request, fonts.strong, name, face, round, size.x);
+        Box::new(Dialog::new(view, sock, wake)) as Box<dyn Prompt>
     };
-    let shown = {
-        let ending = Arc::clone(&ending);
-        let name = name.to_owned();
-        eframe::run_native(
-            &text::app_title(),
-            options,
-            Box::new(move |cc| {
-                let ctx = cc.egui_ctx.clone();
-                fonts.install(&ctx);
-                let face = face_of(&ctx, icon, request.subject.class, letter);
-                let view = View::new(request, fonts.strong, name, face, round, size.x);
-                let wake = move || ctx.request_repaint();
-                Ok(Box::new(Window::new(Dialog::new(view, sock, wake), ending)))
-            }),
-        )
-    };
-
-    let ending = *ending.lock().expect("ending lock");
-    match (shown, ending) {
-        (Err(err), Ending::None) => {
-            let why = without_source(&err.to_string());
-            eprintln!("vault-prompt: cannot show a window: {why}");
-            ExitCode::from(EXIT_NO_DISPLAY)
-        }
-        _ => ExitCode::SUCCESS,
+    match open_window(title, size, make) {
+        None => ExitCode::from(EXIT_NO_DISPLAY),
+        Some(_) => ExitCode::SUCCESS,
     }
 }
 

@@ -52,7 +52,7 @@ impl PasswordField {
         secret
     }
 
-    fn push(&mut self, input: &str) {
+    pub(crate) fn push(&mut self, input: &str) {
         for c in input.chars() {
             if c.is_control() {
                 continue;

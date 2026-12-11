@@ -3842,6 +3842,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vault-polkit-agent"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "vaultd-proto",
+ "zbus",
+]
+
+[[package]]
 name = "vault-prompt"
 version = "0.1.0"
 dependencies = [

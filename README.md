@@ -22,6 +22,9 @@ path. Every read goes into an audit log.
 - Credential helpers for git and Docker, and `vaultctl run` for secrets in
   environment variables.
 - Unlock at login (PAM), lock on sleep and logout.
+- Security keys, a touch or a finger, for the store and its prompts.
+- A polkit agent with the same prompt, so `pkexec` and system services
+  take the key too.
 - Import from your current keyring, backups, a plain export.
 - System mode: the store runs as its own system user, out of your programs'
   reach.

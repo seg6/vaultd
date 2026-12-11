@@ -199,8 +199,10 @@ unlocks the store on its own:
 vaultctl unlock --key
 ```
 
-At a prompt, choose "Use security key", then Allow, then touch the key.
-A key without a fingerprint reader asks for its PIN first.
+At a prompt, choose "Use security key" and touch the key: the touch is
+the Allow. Where the store takes only a key, the prompt opens already
+waiting for it. A key without a fingerprint reader asks for its PIN
+first.
 
 ### Answer with the key only
 
@@ -226,6 +228,36 @@ In system mode the core needs to be let at the key. Run
 restart the core with `sudo systemctl restart "vaultd@$(id -u).service"`,
 and plug the key in again.
 
+### Authenticate to polkit the same way
+
+`vault-polkit-agent` answers polkit with the same prompt: `pkexec`,
+system services, and apps that ask polkit to check it is you. It
+replaces the desktop's own agent, since only one serves a session.
+Stop that one from starting (on Hyprland, remove its `exec-once`
+line), then:
+
+```sh
+systemctl --user enable --now vault-polkit-agent
+```
+
+What the prompt asks for is what PAM asks for in `/etc/pam.d/polkit-1`.
+With pam_u2f before the password, a key's touch answers it, and the
+prompt shows the fingerprint; without a key plugged in, it asks for the
+password:
+
+```
+auth       sufficient   pam_u2f.so cue
+auth       include      system-auth
+```
+
+The key is registered for pam_u2f with `pamu2fcfg`, apart from vaultd's
+own. To try the agent beside the desktop's, run it for one shell only:
+
+```sh
+vault-polkit-agent --process $$ &
+pkexec true
+```
+
 ## Decide who may read what
 
 A program can read the items it stored itself without being asked, for
@@ -244,19 +276,20 @@ vaultd [ask every time](#ask-every-time).
 
 The prompt names the program that is asking, by the name and path the
 system has for it, and lists the items it wants. You answer with the
-store password and choose how long the answer holds. The last column is
-the matching value for `vaultctl consent allow --for`.
+store password and choose how long the answer holds, from the menu above
+the password. The last column is the matching value for
+`vaultctl consent allow --for`.
 
 | Choice in the prompt | The answer holds | `--for` value |
 |---|---|---|
-| Once | for one read | `once` |
-| While it runs | until that process exits | `process` |
-| Until locked | until the store next locks | `session` |
-| Always | until you revoke it | `persistent` |
+| Allow this time only | for one read | `once` |
+| Allow until this program exits | until that process exits | `process` |
+| Allow until the store is locked | until the store next locks | `session` |
+| Always allow, until revoked | until you revoke it | `persistent` |
 
 Two kinds of program are offered fewer choices:
 
-- A script gets "While it runs" at most, and vaultd asks again the next
+- A script gets "Allow until this program exits" at most, and vaultd asks again the next
   time the script starts. That is because a script is run by an
   interpreter, and any program can run an interpreter.
 - A program that vaultd could not identify properly gets only "Once".
@@ -414,7 +447,7 @@ to the same path in your shell's start-up file.
 
 The first time `ssh` wants a signature, vaultd asks you. The prompt
 says what the signature is for, in a line such as "ssh wants to log in
-as git with it". "Until locked" is the usual answer.
+as git with it". "Allow until the store is locked" is the usual answer.
 
 Once a key works from the store, delete its file. As long as the file
 is there, every program can still read the key from it.

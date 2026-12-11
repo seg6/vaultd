@@ -104,7 +104,7 @@ jobs:
       - name: Build
         run: |
           dist/cargo.sh build --release --locked
-          for built in vaultd vaultctl vault-session vault-prompt vault-token git-credential-vaultd docker-credential-vaultd libpam_vaultd.so; do
+          for built in vaultd vaultctl vault-session vault-prompt vault-token vault-polkit-agent git-credential-vaultd docker-credential-vaultd libpam_vaultd.so; do
             ! grep -a -q -e "$HOME" -e "$PWD" "target/release/$built"
           done
       # Three users and a core that is none of the other two: the test

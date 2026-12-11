@@ -1,0 +1,16 @@
+[Unit]
+Description=vaultd's polkit authentication agent
+Documentation=man:vault-polkit-agent(1)
+# Only one agent serves a session: stop the desktop's own before enabling
+# this one.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/vault-polkit-agent
+Restart=on-failure
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target

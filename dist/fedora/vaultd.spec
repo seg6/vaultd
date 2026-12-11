@@ -81,6 +81,7 @@ fi
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt
 %{_bindir}/vault-token
+%{_bindir}/vault-polkit-agent
 %{_udevrulesdir}/70-vaultd-keys.rules
 %{_bindir}/git-credential-vaultd
 %{_bindir}/docker-credential-vaultd
@@ -88,6 +89,7 @@ fi
 %{_userunitdir}/vaultd.socket
 %{_userunitdir}/vaultd.service
 %{_userunitdir}/vault-session.service
+%{_userunitdir}/vault-polkit-agent.service
 %{_datadir}/dbus-1/services/org.freedesktop.impl.portal.desktop.vaultd.service
 %{_datadir}/xdg-desktop-portal/portals/vaultd.portal
 %{_datadir}/vaultd/
@@ -96,6 +98,7 @@ fi
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
 %{_mandir}/man1/vault-token.1*
+%{_mandir}/man1/vault-polkit-agent.1*
 %{_mandir}/man1/git-credential-vaultd.1*
 %{_mandir}/man1/docker-credential-vaultd.1*
 %{_mandir}/man8/pam_vaultd.8*

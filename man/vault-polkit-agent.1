@@ -1,0 +1,63 @@
+.TH VAULT\-POLKIT\-AGENT 1 "December 2026" "vaultd 0.1" "User Commands"
+.SH NAME
+vault\-polkit\-agent \- a polkit authentication agent that asks with vault\-prompt
+.SH SYNOPSIS
+.B vault\-polkit\-agent
+.RB [ \-\-process
+.IR PID ]
+.RB [ \-\-prompter
+.IR PATH ]
+.SH DESCRIPTION
+.B vault\-polkit\-agent
+answers polkit when a program wants to do something that needs the user,
+or an administrator, to authenticate: running a command with
+.BR pkexec (1),
+managing a system service, or unlocking an app that asks polkit to check
+it is you. For each request it starts
+.BR vault\-prompt (1),
+which shows what is asking and talks to polkit's helper itself, so what
+the user gives goes to PAM and never through the agent.
+.PP
+What the prompt shows follows what PAM asks for in
+.IR /etc/pam.d/polkit\-1 .
+Where a module such as pam_u2f waits for a security key, or pam_fprintd
+for a finger, the prompt shows a fingerprint that pulses until the touch
+and shakes at a finger that does not match; there is nothing to click.
+Where PAM asks for a password, or a key's PIN, the prompt has a field for
+it.
+.PP
+Only one agent serves a session. Stop the desktop's own agent before
+starting this one, or try this one beside it with
+.BR \-\-process .
+.SH OPTIONS
+.TP
+.BI \-\-process " PID"
+Answer only for process
+.I PID
+and the programs it starts, instead of the whole session. Run
+.B pkexec
+from that process to try the agent while another one serves the session.
+.TP
+.BI \-\-prompter " PATH"
+The prompt to start. By default the
+.B vault\-prompt
+installed next to this program.
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH FILES
+.TP
+.I /usr/lib/systemd/user/vault\-polkit\-agent.service
+Starts the agent with the graphical session:
+.B systemctl \-\-user enable \-\-now vault\-polkit\-agent
+.TP
+.I /etc/pam.d/polkit\-1
+How polkit checks the user, and so what the prompt asks for.
+.SH SEE ALSO
+.BR vault\-prompt (1),
+.BR pkexec (1),
+.BR polkit (8),
+.BR pam_u2f (8)

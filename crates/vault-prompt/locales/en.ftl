@@ -24,12 +24,16 @@ use-key = Use security key
 use-password = Use password
 # The label of the field a key's PIN goes in.
 pin = Security key PIN
-key-ready = Choose Allow, then touch your security key.
-key-ready-unlock = Choose Unlock, then touch your security key.
-key-touch = Touch your security key.
-key-insert = Plug in your security key.
+# Where the password field would be, while the key waits: the touch is
+# the answer, with no button to choose first.
+key-touch = Touch your security key to allow
+key-touch-unlock = Touch your security key to unlock
+key-insert = Plug in your security key
 key-needed = The store is open. This needs your security key as well.
 key-pin = Enter the key's PIN.
+# The key is waiting again after these.
+key-no-match = Fingerprint not recognised. Try again.
+key-not-enrolled = That key is not one of the store's. Try another.
 
 # The heading. For a request about one item it is the item's label and
 # needs no message. For several, or for items without a name here:
@@ -100,21 +104,17 @@ program-unknown = process { $pid }, executable not readable
 
 # Said about the program when its name alone proves little. $name is the
 # program. $id is the app id a sandboxed app gives.
-caution-sandboxed = { $id } is the sandbox’s own claim and is not verified. Any program can use the same id.
-caution-user-binary = { $name } was not installed with the system, and any program of this user can replace it. Access ends if the file changes.
-caution-script = Any script { $name } runs gets this access. Access ends when this process exits.
-caution-runner = Any program can run { $name }, so this does not show who is really asking. Access ends when this process exits.
-caution-opaque = Nothing could be found out about this process, so access can only be given for this one request.
+caution-sandboxed = { $id } is the app’s own claim, not verified
+caution-user-binary = { $name } is not from a package; your programs can replace it
+caution-script = Any script { $name } runs gets this
+caution-runner = Any program can run { $name }
+caution-opaque = Nothing is known about this program
 
-# How long access lasts: in full, for screen readers, and short, for buttons.
+# How long access lasts, in the menu that chooses it.
 lifetime-once = Allow this time only
 lifetime-process = Allow until this program exits
 lifetime-session = Allow until the store is locked
 lifetime-persistent = Always allow, until revoked
-short-once = Once
-short-process = While it runs
-short-session = Until locked
-short-persistent = Always
 
 throttled-moment = Too many wrong passwords. Wait a moment.
 throttled =
@@ -127,3 +127,21 @@ closes-in =
         [one] This request closes in 1 second
        *[other] This request closes in { $seconds } seconds
     }
+
+## The prompt polkit asks through, when a program wants to do something
+## that needs the user's password or security key.
+
+polkit-window = Authenticate
+# The heading. polkit's own message, which says what is to happen, is
+# the line under it.
+polkit-heading = { $name } wants to make changes
+polkit-heading-unknown = Authentication required
+# Under the heading where pkexec asks: the command itself is in a box below.
+polkit-runs-as = This command will run as { $user }
+polkit-password = Password
+polkit-password-for = Password for { $user }
+polkit-touch = Touch your security key to allow
+polkit-wrong = That didn’t work. Try again.
+polkit-failed = Authentication failed.
+detail-sign-in-as = Sign in as
+detail-runs = Runs

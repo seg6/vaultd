@@ -88,7 +88,7 @@ use smithay_client_toolkit::{
 };
 use zeroize::Zeroizing;
 
-use crate::dialog::Dialog;
+use crate::dialog::Prompt;
 use crate::field;
 use crate::keys;
 
@@ -1176,7 +1176,7 @@ impl Overlay {
     }
 
     /// Shows the prompt until it has ended.
-    pub fn run(mut self, dialog: &mut Dialog) -> Result<(), String> {
+    pub fn run(mut self, dialog: &mut dyn Prompt) -> Result<(), String> {
         let mut again: Option<Instant> = None;
         while !dialog.ended() {
             let now = Instant::now();
@@ -1241,7 +1241,7 @@ impl Overlay {
 
     /// Draws one frame and says when the next is due, if the prompt asks
     /// for one by itself.
-    fn draw(&mut self, dialog: &mut Dialog) -> Result<Option<Instant>, String> {
+    fn draw(&mut self, dialog: &mut dyn Prompt) -> Result<Option<Instant>, String> {
         let pixels = self.state.pixels();
         if self.state.resized {
             self.state.resized = false;

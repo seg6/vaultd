@@ -8,6 +8,7 @@ members = [
     "crates/vault-prompt",
     "crates/vault-session",
     "crates/vault-token",
+    "crates/vault-polkit-agent",
     "crates/pam-vaultd",
     "crates/pam-vaultd/fixtures/asker",
 ]
@@ -24,6 +25,7 @@ default-members = [
     "crates/vault-prompt",
     "crates/vault-session",
     "crates/vault-token",
+    "crates/vault-polkit-agent",
     "crates/pam-vaultd",
 ]
 resolver = "3"

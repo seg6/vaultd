@@ -14,11 +14,25 @@ The README says what stays compatible between releases under
   `vaultctl unlock --key`.
 - `vaultctl key consent on`: prompts and everything else that took the
   password take a touch of a key instead, and the password only unlocks
-  the store. The prompt asks for the touch, and for the key's PIN when
-  it wants one.
+  the store. The prompt opens waiting for the key, and the touch is the
+  answer: there is no button to choose first. A key's PIN is asked for
+  when it wants one.
 - The policy level `touch`, for rules that want a key for some items.
 - `vault-token`, the helper the core talks to keys through. It needs
   libfido2.
+- `vault-polkit-agent`, a polkit authentication agent that asks with
+  vault-prompt. Where PAM waits for a security key or a finger, the
+  prompt shows the fingerprint; otherwise it asks for the password.
+  For `pkexec` it shows the whole command, which polkit's own message
+  cuts short past 80 characters.
+  `systemctl --user enable --now vault-polkit-agent`, after stopping the
+  desktop's own agent.
+
+### Changed
+
+- The prompt chooses how long an answer holds from a short menu instead
+  of a row of four buttons, and is narrower. A caution about the program
+  is one short line instead of a box.
 
 ### Fixed
 

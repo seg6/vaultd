@@ -1,0 +1,14 @@
+[package]
+name = "vault-polkit-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "polkit authentication agent that asks through vault-prompt"
+
+[dependencies]
+libc.workspace = true
+vaultd-proto = { path = "../vaultd-proto" }
+zbus.workspace = true

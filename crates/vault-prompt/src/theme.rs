@@ -6,7 +6,7 @@ use fontique::{
     QueryFamily, QueryFont, QueryStatus, SourceCache, SourceCacheOptions,
 };
 
-pub const WIDTH: f32 = 420.0;
+pub const WIDTH: f32 = 380.0;
 pub const MARGIN: f32 = 26.0;
 pub const RADIUS: u8 = 9;
 pub const CONTROL_HEIGHT: f32 = 40.0;
@@ -32,7 +32,6 @@ pub struct Palette {
     pub on_accent: Color32,
     pub error: Color32,
     pub caution: Color32,
-    pub caution_bg: Color32,
 }
 
 impl Palette {
@@ -55,7 +54,6 @@ const DARK: Palette = Palette {
     on_accent: Color32::WHITE,
     error: Color32::from_rgb(0xf8, 0x7c, 0x7c),
     caution: Color32::from_rgb(0xf2, 0xc0, 0x5c),
-    caution_bg: Color32::from_rgb(0x33, 0x2b, 0x18),
 };
 
 const LIGHT: Palette = Palette {
@@ -72,7 +70,6 @@ const LIGHT: Palette = Palette {
     on_accent: Color32::WHITE,
     error: Color32::from_rgb(0xc9, 0x2a, 0x2a),
     caution: Color32::from_rgb(0x8a, 0x5a, 0x00),
-    caution_bg: Color32::from_rgb(0xfd, 0xf1, 0xd4),
 };
 
 /// How heavier text is obtained from the fonts that were found.

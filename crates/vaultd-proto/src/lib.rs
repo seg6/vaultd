@@ -7,6 +7,7 @@ mod backup;
 pub mod client;
 pub mod frame;
 mod id;
+pub mod polkit;
 pub mod prompt;
 mod secret;
 pub mod shown;

@@ -153,15 +153,108 @@ pub fn pin() -> String {
     plain("pin")
 }
 
-pub fn key_ready(request: &PromptRequest) -> String {
+pub fn polkit_window() -> String {
+    plain("polkit-window")
+}
+
+/// The prompt's heading: who wants to do something, in a few words.
+pub fn polkit_heading(name: Option<&str>) -> String {
+    match name {
+        Some(name) => with("polkit-heading", [("name", name.into())]),
+        None => plain("polkit-heading-unknown"),
+    }
+}
+
+/// The label of the field for a password, or for what PAM asks for
+/// instead in `prompt`.
+pub fn polkit_field(prompt: &str, user: &str, other_user: bool) -> String {
+    let asked = prompt.trim().trim_end_matches(':').trim();
+    let lower = asked.to_lowercase();
+    if lower.is_empty() || lower == "password" {
+        if other_user {
+            with("polkit-password-for", [("user", user.into())])
+        } else {
+            plain("polkit-password")
+        }
+    } else if lower.contains("pin") {
+        pin()
+    } else {
+        asked.to_owned()
+    }
+}
+
+pub fn polkit_touch() -> String {
+    plain("polkit-touch")
+}
+
+pub fn polkit_wrong() -> String {
+    plain("polkit-wrong")
+}
+
+pub fn polkit_failed() -> String {
+    plain("polkit-failed")
+}
+
+pub fn detail_sign_in_as() -> String {
+    plain("detail-sign-in-as")
+}
+
+pub fn detail_runs() -> String {
+    plain("detail-runs")
+}
+
+pub fn polkit_runs_as(user: &str) -> String {
+    with("polkit-runs-as", [("user", user.into())])
+}
+
+pub fn detail_program() -> String {
+    plain("detail-program")
+}
+
+/// polkit's message, which says what is to happen, with its `quotes'
+/// made typographic and no full stop at the end.
+pub fn polkit_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut open = false;
+    let mut before: Option<char> = None;
+    for c in message.trim().chars() {
+        match c {
+            // GNU's `quotes', and systemd's 'quotes' where one starts a
+            // word. An apostrophe inside a word stays one.
+            '`' => {
+                open = true;
+                out.push('\u{2018}');
+            }
+            '\'' if open => {
+                open = false;
+                out.push('\u{2019}');
+            }
+            '\'' if before.is_none_or(char::is_whitespace) => {
+                open = true;
+                out.push('\u{2018}');
+            }
+            c => out.push(c),
+        }
+        before = Some(c);
+    }
+    let trimmed = out.trim_end_matches('.').len();
+    out.truncate(trimmed);
+    out
+}
+
+pub fn key_touch(request: &PromptRequest) -> String {
     plain(match request.what {
-        PromptWhat::Unlock => "key-ready-unlock",
-        PromptWhat::Access(_) => "key-ready",
+        PromptWhat::Unlock => "key-touch-unlock",
+        PromptWhat::Access(_) => "key-touch",
     })
 }
 
-pub fn key_touch() -> String {
-    plain("key-touch")
+pub fn key_no_match() -> String {
+    plain("key-no-match")
+}
+
+pub fn key_not_enrolled() -> String {
+    plain("key-not-enrolled")
 }
 
 pub fn key_insert() -> String {
@@ -416,16 +509,6 @@ pub fn lifetime(lifetime: Lifetime) -> String {
     })
 }
 
-/// The same choice in the space of a button.
-pub fn lifetime_short(lifetime: Lifetime) -> String {
-    plain(match lifetime {
-        Lifetime::Once => "short-once",
-        Lifetime::Process => "short-process",
-        Lifetime::Session => "short-session",
-        Lifetime::Persistent => "short-persistent",
-    })
-}
-
 pub fn throttled(seconds: u64) -> String {
     match seconds {
         0 | 1 => plain("throttled-moment"),
@@ -632,31 +715,24 @@ mod tests {
         let mut asked = request(one(), Class::Interpreter);
         assert_eq!(
             caution(&asked, "secret-tool").as_deref(),
-            Some(
-                "Any program can run secret-tool, so this does not show who is really \
-                 asking. Access ends when this process exits."
-            )
+            Some("Any program can run secret-tool")
         );
         asked.subject.script = Some("/home/user/ss.py".to_owned());
         assert_eq!(
             caution(&asked, "python3").as_deref(),
-            Some("Any script python3 runs gets this access. Access ends when this process exits.")
+            Some("Any script python3 runs gets this")
         );
         let said = caution(&request(one(), Class::UserBinary), "sync").unwrap();
         assert_eq!(
             said,
-            "sync was not installed with the system, and any program of this user can \
-             replace it. Access ends if the file changes."
+            "sync is not from a package; your programs can replace it"
         );
         // A sandboxed app is named by the app id its sandbox gives.
         let mut asked = request(one(), Class::Sandboxed);
         asked.subject.name = "app.ilo.browser".to_owned();
         assert_eq!(
             caution(&asked, "app.ilo.browser").as_deref(),
-            Some(
-                "app.ilo.browser is the sandbox’s own claim and is not verified. Any \
-                 program can use the same id."
-            )
+            Some("app.ilo.browser is the app’s own claim, not verified")
         );
         assert!(caution(&request(one(), Class::Opaque), "x").is_some());
     }
@@ -686,7 +762,7 @@ mod tests {
             Lifetime::Session,
             Lifetime::Persistent,
         ] {
-            texts.extend([super::lifetime(lifetime), lifetime_short(lifetime)]);
+            texts.push(super::lifetime(lifetime));
         }
         for class in [
             Class::Package,
