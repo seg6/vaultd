@@ -136,7 +136,7 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
             (sock, None)
         }
         Some("--fd") => (inherited(args.next())?, None),
-        Some("--polkit") => return run_polkit(window, args.collect()),
+        Some("--polkit") => return run_polkit(window, theme, args.collect()),
         Some("--demo") => {
             let spec = args
                 .next()
@@ -249,7 +249,13 @@ fn inherited(number: Option<String>) -> Result<OwnedFd, String> {
 
 /// Shows the prompt polkit asks through, for `vault-polkit-agent`, and says
 /// by the exit status whether the user was let in.
-fn run_polkit(window: bool, args: Vec<String>) -> Result<ExitCode, String> {
+/// `theme` is what the desktop said before the process was hardened: the
+/// portal will not answer it after.
+fn run_polkit(
+    window: bool,
+    theme: Option<egui::Theme>,
+    args: Vec<String>,
+) -> Result<ExitCode, String> {
     let mut args = args.into_iter();
     let (request, reach) = match args.next().as_deref() {
         Some("--fd") => {
@@ -272,7 +278,6 @@ fn run_polkit(window: bool, args: Vec<String>) -> Result<ExitCode, String> {
         _ => return Err(usage("--polkit requires --fd N or --demo touch|password")),
     };
 
-    let theme = theme::system_theme();
     let fonts = theme::Fonts::find(theme);
     // The program that asked, by the name and icon its desktop entry gives.
     let known = request.program.as_ref().map(|program| {
