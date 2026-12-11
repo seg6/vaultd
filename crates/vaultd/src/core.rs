@@ -1,7 +1,7 @@
 //! Request handling: who may do what, and the record of it.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -172,6 +172,7 @@ pub(crate) struct State {
     pub(crate) consents: Consents,
     /// What a requester waits after being turned down for the first time.
     pub(crate) consents_cooldown: Duration,
+    refusals: RefCell<Refusals>,
     /// Connections that asked to hear about changes to the store.
     subscribers: Vec<Sink>,
     audit_keep: Option<Duration>,
@@ -271,6 +272,61 @@ pub(crate) fn bare(text: &str) -> String {
     inner.replace(';', "?").replace("\\\"", "\"")
 }
 
+/// Refusals of one kind that are written down in [`REFUSALS_WITHIN`]:
+/// those a person and a program that asks again a few times make. A
+/// program that asks in a loop would otherwise fill the log, and the disk
+/// under it, with one record over and over.
+const REFUSALS_RECORDED: u32 = 5;
+const REFUSALS_WITHIN: Duration = Duration::from_secs(60);
+/// Kinds of refusal kept count of at once.
+const REFUSALS_KNOWN: usize = 4096;
+
+/// What tells one kind of refusal from another: the process, what it
+/// tried, on which item, and how it was turned away.
+type Refusal = (u64, String, Id, &'static str);
+
+/// Refusals lately written down, by kind: since when, and how many came.
+#[derive(Default)]
+pub(crate) struct Refusals(HashMap<Refusal, (Instant, u32)>);
+
+/// What to do with a refusal.
+#[derive(Debug, PartialEq, Eq)]
+enum Noted {
+    Record,
+    /// Record it, as the last of its kind for now.
+    RecordLast,
+    /// Record it, with how many of its kind went unrecorded before it.
+    RecordAfter(u32),
+    Count,
+}
+
+impl Refusals {
+    fn note(&mut self, kind: Refusal, now: Instant) -> Noted {
+        if self.0.len() >= REFUSALS_KNOWN {
+            self.0
+                .retain(|_, (since, _)| now.duration_since(*since) < REFUSALS_WITHIN);
+            if self.0.len() >= REFUSALS_KNOWN {
+                self.0.clear();
+            }
+        }
+        let (since, count) = self.0.entry(kind).or_insert((now, 0));
+        if now.duration_since(*since) >= REFUSALS_WITHIN {
+            let unrecorded = count.saturating_sub(REFUSALS_RECORDED);
+            (*since, *count) = (now, 1);
+            return match unrecorded {
+                0 => Noted::Record,
+                unrecorded => Noted::RecordAfter(unrecorded),
+            };
+        }
+        *count = count.saturating_add(1);
+        match (*count).cmp(&REFUSALS_RECORDED) {
+            std::cmp::Ordering::Less => Noted::Record,
+            std::cmp::Ordering::Equal => Noted::RecordLast,
+            std::cmp::Ordering::Greater => Noted::Count,
+        }
+    }
+}
+
 pub(crate) fn note(record: &mut AuditRecord, text: impl AsRef<str>) {
     match &mut record.detail {
         Some(detail) => {
@@ -356,6 +412,7 @@ impl Core {
             epoch: 0,
             consents: Consents::default(),
             consents_cooldown: config.consent.cooldown,
+            refusals: RefCell::default(),
             subscribers: Vec::new(),
             audit_keep: config.audit_keep,
             pruned: None,
@@ -1508,7 +1565,20 @@ impl State {
             ),
             Outcome::Deny => ("denied", Error::Denied("policy denies this request".into())),
         };
-        self.log(self.allowed(cx, event, outcome, item, collection, op, &verdict));
+        let mut record = self.allowed(cx, event, outcome, item, collection, op, &verdict);
+        let kind = (cx.caller.subject.instance, event.to_owned(), *item, outcome);
+        match self.refusals.borrow_mut().note(kind, Instant::now()) {
+            Noted::Record => {}
+            Noted::RecordLast => note(
+                &mut record,
+                "more of the same within a minute are counted, not recorded",
+            ),
+            Noted::RecordAfter(unrecorded) => {
+                note(&mut record, format!("{unrecorded} more before this one"));
+            }
+            Noted::Count => return Err(err),
+        }
+        self.log(record);
         Err(err)
     }
 

@@ -374,6 +374,45 @@ fn a_stranger_needs_the_password_and_can_turn_it_into_a_grant() {
 }
 
 #[test]
+fn a_program_that_asks_in_a_loop_does_not_fill_the_log() {
+    let (daemon, mut admin, _init) = Daemon::initialised("loop");
+    let id = add(&mut admin, "Bank", &[("service", "bank")], "0000");
+    let other = add(&mut admin, "Mail", &[("service", "mail")], "1111");
+    revoke_all(&mut admin);
+
+    let mut client = daemon.connect();
+    for _ in 0..40 {
+        assert_eq!(
+            read(&mut client, id).unwrap_err().code,
+            ErrorCode::NeedsConsent
+        );
+    }
+    // Another item is another matter.
+    assert!(read(&mut client, other).is_err());
+    let refused: Vec<_> = audit(&mut admin)
+        .into_iter()
+        .filter(|entry| entry.record.outcome == "needs-consent")
+        .collect();
+    let about = |item: Id| {
+        refused
+            .iter()
+            .filter(move |entry| entry.record.items == [item])
+    };
+    assert_eq!(about(id).count(), 5);
+    assert_eq!(about(other).count(), 1);
+    // The last one written says that it is not the last there was.
+    let details: Vec<_> = about(id)
+        .map(|entry| entry.record.detail.as_deref())
+        .collect();
+    assert!(
+        details[..4]
+            .iter()
+            .all(|detail| !detail.is_some_and(|d| d.contains("counted")))
+    );
+    assert!(details[4].is_some_and(|detail| detail.contains("counted, not recorded")));
+}
+
+#[test]
 fn locking_drops_access_and_either_credential_restores_it() {
     let (daemon, mut client, init) = Daemon::initialised("lock");
     let id = add(&mut client, "Mail", &[("service", "mail")], "hunter2");

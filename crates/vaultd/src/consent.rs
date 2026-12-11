@@ -198,6 +198,9 @@ pub(crate) struct Pending {
     key_use: Option<KeyUse>,
     /// What the answer was, once there is one.
     answered: Level,
+    /// The record of how it ended is written: with the grants it gave,
+    /// as one change.
+    recorded: bool,
 }
 
 struct Cooldown {
@@ -286,6 +289,30 @@ fn hang_up(sock: &UnixStream) {
 }
 
 impl Pending {
+    /// The record of how the request ended.
+    fn ended(
+        &self,
+        shown: &str,
+        granted: &[Id],
+        lifetime: Option<Lifetime>,
+        how: &str,
+    ) -> AuditRecord {
+        let items = match &self.what {
+            What::Access(_) if !granted.is_empty() => granted.to_vec(),
+            What::Access(request) => request.items.clone(),
+            What::Unlock => Vec::new(),
+        };
+        let mut record = self.record(shown, items);
+        note(&mut record, how);
+        if let Some(lifetime) = lifetime.filter(|lifetime| *lifetime != Lifetime::Once) {
+            note(&mut record, lifetime_word(lifetime));
+        }
+        if let Some(relayer) = &self.relayer {
+            note(&mut record, relayed_by(relayer));
+        }
+        record
+    }
+
     fn who(&self) -> Who<'_> {
         Who {
             subject: &self.subject,
@@ -763,6 +790,7 @@ impl State {
             asked: None,
             key_use: None,
             answered: Level::Password,
+            recorded: false,
         })
     }
 
@@ -824,25 +852,13 @@ impl State {
             ConsentState::Dismissed if declined => "denied",
             ConsentState::Dismissed | ConsentState::Pending => "dismissed",
         };
-        let items = match &pending.what {
-            What::Access(_) if !granted.is_empty() => granted.clone(),
-            What::Access(request) => request.items.clone(),
-            What::Unlock => Vec::new(),
-        };
-        let mut record = pending.record(shown, items);
-        note(&mut record, how);
-        if let Some(lifetime) = lifetime.filter(|lifetime| *lifetime != Lifetime::Once) {
-            note(&mut record, lifetime_word(lifetime));
-        }
-        if let Some(relayer) = &pending.relayer {
-            note(&mut record, relayed_by(relayer));
-        }
+        let record = pending.ended(shown, &granted, lifetime, how);
         // An unlock that was answered is in the log already, as the
         // Unlock record written when the store opened.
         let said = pending.what == What::Unlock
             && outcome == ConsentState::Granted
             && close == Close::Answered;
-        if !said {
+        if !said && !pending.recorded {
             self.log(record);
         }
 
@@ -1460,10 +1476,17 @@ impl Inner {
                 shortest = shortest.min(grant.lifetime);
                 granted.push(item);
             }
+            // With the grants, or not at all: a grant the log does not
+            // know of is what the log is there to rule out.
+            if !granted.is_empty() {
+                state.record(pending.ended("granted", &granted, Some(shortest), how))?;
+            }
             Ok::<_, Error>((granted, shortest, plan.refused.len()))
         });
+        let mut pending = pending;
         match granting {
             Ok((granted, shortest, refused)) => {
+                pending.recorded = !granted.is_empty();
                 let outcome = if !granted.is_empty() {
                     ConsentState::Granted
                 } else if refused > 0 {

@@ -1245,6 +1245,16 @@ The core writes an audit record for:
 
 It does not log searches or metadata reads.
 
+A refusal that repeats is written down five times in a minute, counted
+by the process, what it tried, the item and the outcome. The fifth
+record says that more of the same are counted and not recorded, and the
+next one written after the minute says how many there were. A program
+that asks in a loop cannot fill the log, or the disk under it, this way.
+
+The record of a consent that gave grants is written in the transaction
+that gives them: if the record cannot be written, the grants are not
+given.
+
 A record holds the time, the event, the subject (class, package,
 executable, digest, instance, parent chain), the object ids, the
 operation, the outcome, the consent level, the grant id and the channel.

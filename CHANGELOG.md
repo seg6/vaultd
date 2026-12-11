@@ -29,6 +29,9 @@ and 0.2.0 and older refuse it from then on.
   goes: the library can erase the setting once it runs.
 - The cipher, the hashes and the password hashing overwrite their
   working memory when they are done with it.
+- A refusal that repeats is recorded five times in a minute and counted
+  after that, so a program that asks in a loop does not fill the audit
+  log. The fifth record says so, and the next one says how many came.
 - The polkit prompt always shows polkit's message and the action's id,
   also beside a `pkexec` command, and shows a command only for
   `pkexec`'s own action.
@@ -44,6 +47,9 @@ and 0.2.0 and older refuse it from then on.
   program whose file is root's is looked up now.
 - Text in a polkit request could break lines or reorder what was shown
   around it. It is cleaned as the text of a consent prompt is.
+- A permission given at a prompt could be written without its record in
+  the audit log when the log could not be written, such as on a full
+  disk. Both are one change now.
 - `vault-polkit-agent` went on running, answering nothing, after polkit
   was restarted. It registers again.
 - `vault-polkit-agent` could miss a request being taken back while its
