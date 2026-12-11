@@ -594,9 +594,9 @@ fn backup_of(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Puts `contents` at `path`. Gives what to record, or nothing where the
-/// file already said exactly that.
-fn write_file(path: &Path, contents: &str) -> Result<Option<Done>> {
+/// What putting `contents` at `path` will take, without doing any of it:
+/// what to record, or nothing where the file already says exactly that.
+fn writing(path: &Path, contents: &str) -> Result<Option<Done>> {
     let backup = match fs::read(path) {
         Ok(old) if old == contents.as_bytes() => return Ok(None),
         Ok(_) => {
@@ -608,7 +608,6 @@ fn write_file(path: &Path, contents: &str) -> Result<Option<Done>> {
                     path.display()
                 )));
             }
-            fs::rename(path, &backup)?;
             Some(backup)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -620,30 +619,79 @@ fn write_file(path: &Path, contents: &str) -> Result<Option<Done>> {
             )));
         }
     };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    fs::write(path, contents)?;
     Ok(Some(Done::Wrote {
         path: path.to_owned(),
         backup,
     }))
 }
 
-/// Reverses one change.
+/// Puts `contents` at `path`, keeping what was there as `backup`.
+fn write(path: &Path, backup: Option<&Path>, contents: &str) -> Result<()> {
+    if let Some(backup) = backup {
+        fs::rename(path, backup)?;
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(path, contents)?;
+    Ok(())
+}
+
+/// Puts `contents` at `path`. Gives what was done, or nothing where the
+/// file already said exactly that.
+#[cfg(test)]
+fn write_file(path: &Path, contents: &str) -> Result<Option<Done>> {
+    let done = writing(path, contents)?;
+    if let Some(Done::Wrote { path, backup }) = &done {
+        write(path, backup.as_deref(), contents)?;
+    }
+    Ok(done)
+}
+
+/// Reverses one change. A change is recorded before it is made, so what
+/// is to be reversed may never have happened, and may have been reversed
+/// by hand or by the package going away since: each of those is done.
 fn undo_one(host: &mut Host, done: &Done) -> Result<()> {
     match done {
         Done::Enabled { units } => {
             let mut args = vec!["disable", "--now"];
             args.extend(units.iter().map(String::as_str));
-            host.run(&args)
+            let disabled = host.run(&args);
+            // A unit whose file is gone cannot be disabled, and is not
+            // enabled either.
+            let names: Vec<&str> = units.iter().map(String::as_str).collect();
+            match disabled {
+                Err(_) if !host.unit_states(&names).iter().any(|state| enabled(state)) => Ok(()),
+                other => other,
+            }
         }
         Done::Masked { units } => {
             let mut args = vec!["unmask"];
             args.extend(units.iter().map(String::as_str));
-            host.run(&args)
+            let unmasked = host.run(&args);
+            let names: Vec<&str> = units.iter().map(String::as_str).collect();
+            match unmasked {
+                Err(_)
+                    if !host
+                        .unit_states(&names)
+                        .iter()
+                        .any(|state| state == "masked") =>
+                {
+                    Ok(())
+                }
+                other => other,
+            }
         }
         Done::Wrote { path, backup } => {
+            // Without the file that was kept there is nothing to put
+            // back: the write never got that far, or the file was put
+            // back by hand. What is at the path stays.
+            if backup
+                .as_ref()
+                .is_some_and(|backup| fs::symlink_metadata(backup).is_err())
+            {
+                return Ok(());
+            }
             match fs::remove_file(path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
                 _ => {}
@@ -677,7 +725,25 @@ pub fn carry_out(
             if units.iter().any(|unit| unit == FRONT));
         let now = !front || (host.name_free)();
         later |= !now;
-        let done = match step {
+        // What the step changes is written down before it is changed. A
+        // setup that is stopped half way, or a step that fails after it
+        // did part of its work, then leaves nothing that undo does not
+        // know of. Undo takes a change that never happened in its stride.
+        let change = match step {
+            Step::Enable(units) | Step::EnableLater(units) => Some(Done::Enabled {
+                units: units.clone(),
+            }),
+            Step::Mask(units) => Some(Done::Masked {
+                units: units.clone(),
+            }),
+            Step::Write { path, contents, .. } => writing(path, contents)?,
+            _ => None,
+        };
+        if let Some(change) = &change {
+            journal.done.push(change.clone());
+            journal.save(&journal_path)?;
+        }
+        match step {
             Step::Enable(units) | Step::EnableLater(units) => {
                 let mut args = vec!["enable"];
                 if matches!(step, Step::Enable(_)) && now {
@@ -685,9 +751,6 @@ pub fn carry_out(
                 }
                 args.extend(units.iter().map(String::as_str));
                 host.run(&args)?;
-                Some(Done::Enabled {
-                    units: units.clone(),
-                })
             }
             Step::Start(units) => {
                 if now {
@@ -695,52 +758,63 @@ pub fn carry_out(
                     args.extend(units.iter().map(String::as_str));
                     host.run(&args)?;
                 }
-                None
             }
             Step::Mask(units) => {
                 let mut args = vec!["mask", "--now"];
                 args.extend(units.iter().map(String::as_str));
                 host.run(&args)?;
-                Some(Done::Masked {
-                    units: units.clone(),
-                })
             }
-            Step::Write { path, contents, .. } => write_file(path, contents)?,
+            Step::Write { contents, .. } => {
+                if let Some(Done::Wrote { path, backup }) = &change {
+                    write(path, backup.as_deref(), contents)?;
+                }
+            }
             Step::RestartPortal => {
                 // Nothing to restart is no failure.
                 let _ = (host.systemctl)(&["try-restart", "xdg-desktop-portal.service"]);
-                None
             }
-            Step::Init | Step::Import => {
-                store(step)?;
-                None
-            }
-            Step::Manual(_) => None,
-        };
-        if let Some(done) = done {
-            journal.done.push(done);
-            journal.save(&journal_path)?;
+            Step::Init | Step::Import => store(step)?,
+            Step::Manual(_) => {}
         }
     }
     Ok(later)
 }
 
-/// Reverses everything the journal records, newest first. Gives what was
-/// reversed.
+/// Reverses everything the journal records, newest first, and gives what
+/// was reversed. A change that cannot be reversed does not stop the ones
+/// before it from being reversed: it stays in the journal, for the next
+/// undo, and the error names it.
 pub fn undo_all(host: &mut Host) -> Result<Vec<Done>> {
     let journal_path = host.journal();
     let mut journal = Journal::load(&journal_path)?;
     let mut undone = Vec::new();
+    let mut left = Vec::new();
+    let mut failures = Vec::new();
     while let Some(done) = journal.done.pop() {
-        if let Err(err) = undo_one(host, &done) {
-            journal.done.push(done);
-            journal.save(&journal_path)?;
-            return Err(err);
+        match undo_one(host, &done) {
+            Ok(()) => undone.push(done),
+            Err(err) => {
+                failures.push(format!("cannot {}: {}", describe_done(&done), err.0));
+                left.push(done);
+            }
         }
-        undone.push(done);
-        journal.save(&journal_path)?;
+        // What is still to do, oldest first, after every step: an undo
+        // that is stopped starts again where it was.
+        let mut rest = Journal {
+            done: journal.done.clone(),
+        };
+        rest.done.extend(left.iter().rev().cloned());
+        rest.save(&journal_path)?;
     }
-    Ok(undone)
+    if failures.is_empty() {
+        Ok(undone)
+    } else {
+        Err(Failure(format!(
+            "{}. Everything else was undone; run `vaultctl setup --undo` again once that is \
+             put right.",
+            failures.join("; ")
+        )))
+    }
 }
 
 fn describe_done(done: &Done) -> String {
@@ -1316,6 +1390,122 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
         // The same contents again is nothing to do and nothing to record.
         assert_eq!(write_file(&path, "mine\n").unwrap(), None);
+    }
+
+    /// A manager that fails every command with `verb`.
+    fn failing(host: &mut Host, verb: &'static str) {
+        let inner = std::mem::replace(&mut host.systemctl, Box::new(|_| (true, String::new())));
+        let mut inner = inner;
+        host.systemctl = Box::new(move |args| {
+            if args.first() == Some(&verb) {
+                (
+                    false,
+                    format!("Failed to {verb} unit: Unit file does not exist.\n"),
+                )
+            } else {
+                inner(args)
+            }
+        });
+    }
+
+    #[test]
+    fn a_step_that_fails_is_in_the_journal_for_undo_to_find() {
+        let dir = Dir::new("ahead");
+        let manager = manager(&[("oo7-daemon.service", "enabled")]);
+        let mut host = host(&dir, Rc::clone(&manager));
+        failing(&mut host, "mask");
+        let conf = dir.file("home/.config/a.conf", "mine\n");
+        let steps = [
+            Step::Write {
+                path: conf.clone(),
+                contents: "theirs\n".to_owned(),
+                why: String::new(),
+            },
+            Step::Mask(vec!["oo7-daemon.service".to_owned()]),
+        ];
+        assert!(carry_out(&mut host, &steps, &mut |_| Ok(())).is_err());
+        // Whatever `mask --now` got done before it failed, undo knows to
+        // look.
+        let journal = Journal::load(&host.journal()).unwrap();
+        assert_eq!(journal.done.len(), 2);
+        assert!(matches!(journal.done[1], Done::Masked { .. }));
+
+        let undone = undo_all(&mut host).unwrap();
+        assert_eq!(undone.len(), 2);
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "mine\n");
+        assert!(!host.journal().exists());
+    }
+
+    #[test]
+    fn undo_goes_on_past_what_it_cannot_reverse_and_what_is_gone() {
+        let dir = Dir::new("pastit");
+        let manager = manager(&[]);
+        let mut host = host(&dir, Rc::clone(&manager));
+        let kept = dir.file("home/.config/kept.conf", "mine\n");
+        let gone = dir.file("home/.config/gone.conf", "mine\n");
+        let steps = [
+            Step::Write {
+                path: kept.clone(),
+                contents: "theirs\n".to_owned(),
+                why: String::new(),
+            },
+            Step::Enable(vec![CORE.to_owned()]),
+            Step::Write {
+                path: gone.clone(),
+                contents: "theirs\n".to_owned(),
+                why: String::new(),
+            },
+        ];
+        carry_out(&mut host, &steps, &mut |_| Ok(())).unwrap();
+        // The user put one file back by hand, and wrote in it since.
+        fs::remove_file(backup_of(&gone)).unwrap();
+        fs::write(&gone, "mine again\n").unwrap();
+
+        // The package is gone, units and all: nothing is enabled, and
+        // nothing can be disabled.
+        manager.borrow_mut().states.clear();
+        failing(&mut host, "disable");
+        let undone = undo_all(&mut host).unwrap();
+        assert_eq!(undone.len(), 3);
+        assert_eq!(fs::read_to_string(&gone).unwrap(), "mine again\n");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "mine\n");
+        assert!(!host.journal().exists());
+    }
+
+    #[test]
+    fn what_undo_could_not_reverse_stays_for_the_next_undo() {
+        let dir = Dir::new("stays");
+        let manager = manager(&[]);
+        let mut host = host(&dir, Rc::clone(&manager));
+        let conf = dir.file("home/.config/a.conf", "mine\n");
+        let steps = [
+            Step::Enable(vec![CORE.to_owned()]),
+            Step::Write {
+                path: conf.clone(),
+                contents: "theirs\n".to_owned(),
+                why: String::new(),
+            },
+        ];
+        carry_out(&mut host, &steps, &mut |_| Ok(())).unwrap();
+        // Still enabled, and the manager will not disable it.
+        failing(&mut host, "disable");
+        let Err(err) = undo_all(&mut host) else {
+            panic!("the unit is still enabled");
+        };
+        assert!(
+            err.0.contains("cannot disable and stop vaultd.socket"),
+            "{}",
+            err.0
+        );
+        // The file was put back all the same, and only the unit is left.
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "mine\n");
+        let journal = Journal::load(&host.journal()).unwrap();
+        assert_eq!(
+            journal.done,
+            [Done::Enabled {
+                units: vec![CORE.to_owned()]
+            }]
+        );
     }
 
     #[test]

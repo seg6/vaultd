@@ -30,3 +30,15 @@ post_upgrade() {
 MSG
     fi
 }
+
+# The package cannot put back what `vaultctl setup` changed for a user:
+# that is in the user's own files and units, and vaultctl is what knows.
+pre_remove() {
+    cat <<'MSG'
+==> vaultd: each user who switched with `vaultctl setup` should now run
+        vaultctl setup --undo
+    before the package is gone. It unmasks the keyring from before and
+    puts back the files setup replaced. Stores stay in
+    ~/.local/share/vaultd; `vaultctl export` takes the items out first.
+MSG
+}

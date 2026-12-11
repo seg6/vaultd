@@ -69,6 +69,19 @@ vaultd: in system mode, as root: systemctl restart 'vaultd@*.service'
 MSG
 fi
 
+%preun
+# The package cannot put back what `vaultctl setup` changed for a user:
+# that is in the user's own files and units, and vaultctl is what knows.
+if [ "$1" -eq 0 ]; then
+    cat <<'MSG'
+vaultd: each user who switched with `vaultctl setup` should run
+vaultd:     vaultctl setup --undo
+vaultd: before the package is gone. It unmasks the keyring from before and
+vaultd: puts back the files setup replaced. Stores stay in
+vaultd: ~/.local/share/vaultd; `vaultctl export` takes the items out first.
+MSG
+fi
+
 %files
 %license LICENSE
 %doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md docs/design.md docs/stability.md

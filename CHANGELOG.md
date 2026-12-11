@@ -59,6 +59,15 @@ and 0.2.0 and older refuse it from then on.
   answering, and every program asking the keyring for something hung
   with it. A request now fails after two minutes and the next one
   connects again.
+- `vaultctl setup --undo` stopped at the first change it could not
+  reverse and never got past it, such as a unit whose file was gone
+  with the package. It now reverses everything it can, counts what is
+  already gone as done, and names what is left.
+- `vaultctl setup` wrote down a change after making it, so one that was
+  interrupted or failed part way left changes undo did not know of. It
+  writes them down first.
+- The packages say on removal that `vaultctl setup --undo` is to be run
+  first.
 - `vault-polkit-agent` went on running, answering nothing, after polkit
   was restarted. It registers again.
 - `vault-polkit-agent` could miss a request being taken back while its

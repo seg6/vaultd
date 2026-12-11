@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# The package cannot put back what `vaultctl setup` changed for a user:
+# that is in the user's own files and units, and vaultctl is what knows.
+if [ "$1" = remove ]; then
+    echo "vaultd: each user who switched with \`vaultctl setup\` should run"
+    echo "vaultd:     vaultctl setup --undo"
+    echo "vaultd: before the package is gone. It unmasks the keyring from before and"
+    echo "vaultd: puts back the files setup replaced. Stores stay in"
+    echo "vaultd: ~/.local/share/vaultd; \`vaultctl export\` takes the items out first."
+fi
+
+#DEBHELPER#
