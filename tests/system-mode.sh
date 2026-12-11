@@ -245,6 +245,26 @@ core_faults() {
 }
 refused "doctor finds no fault with the core" core_faults
 
+say "vaultd-system off, when it cannot act as the core's user"
+# A setpriv that fails for the core's user and is the real one otherwise:
+# a user database that lost the core's user looks like this. The store is
+# then one vaultd-system cannot see, which is not one that is not there.
+real_setpriv=$(command -v setpriv)
+shim=$(mktemp -d)
+{
+    echo '#!/bin/sh'
+    echo 'case " $* " in'
+    echo '    *" --reuid vaultd-"*) echo "setpriv: no such user" >&2; exit 1 ;;'
+    echo 'esac'
+    echo "exec \"$real_setpriv\" \"\$@\""
+} > "$shim/setpriv"
+chmod 0755 "$shim" "$shim/setpriv"
+refused "it does not turn off" env PATH="$shim:$PATH" vaultd-system off "$owner"
+rm -rf -- "$shim"
+check "the system still holds the store" test -f "$kept/store.db"
+refused "and nothing was put in the owner's home" test -e "$own"
+has "and still answers" "mode: system" as "$owner" vaultctl status
+
 say "vaultd-system off $owner"
 quiet "it is turned off, and says where the store went" vaultd-system off "$owner"
 refused "the system keeps nothing of theirs" test -e "$kept"

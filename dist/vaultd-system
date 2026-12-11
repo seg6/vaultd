@@ -89,14 +89,35 @@ restart_front_end() {
     [ "$front_end" != yes ] || owner_manager restart vault-session.service
 }
 
-# Whether a directory, seen as `$1` sees it, holds a store.
+# Whether a directory, seen as `$1` sees it, holds a store. Not being
+# able to look is neither answer: a directory taken to be empty is one
+# that gets removed, so this stops where it cannot tell.
 holds_store() {
-    "$1" test -f "$2/store.db"
+    "$1" true 2> /dev/null || die "cannot run a command the way $1 does, to look into $2"
+    held=0
+    "$1" sh -c '
+        [ -f "$1/store.db" ] && exit 0
+        [ -e "$1" ] || [ -L "$1" ] || exit 1
+        [ -d "$1" ] && [ -r "$1" ] && [ -x "$1" ] && exit 1
+        exit 2' sh "$2" || held=$?
+    case $held in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) die "cannot look into $2" ;;
+    esac
+}
+
+# The files of a store with their checksums, as `$1` reads them in `$2`.
+sums() {
+    "$1" sh -c 'cd -- "$1" && find . -mindepth 1 -maxdepth 1 -type f -exec sha256sum {} + | sort -k 2' sh "$2"
 }
 
 # Copies the files of a store. $1 and $2 run a command as the user of the
 # directory read from ($3) and of the one written to ($4), which exists
 # and is empty. A store is a few files and no directories.
+#
+# The caller removes what was copied from, so the copy is read back and
+# has to be the same files with the same contents before this returns.
 copy_store() {
     "$1" find "$3" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | while IFS= read -r name; do
         case $name in
@@ -106,6 +127,11 @@ copy_store() {
             die "cannot copy $3/$name"
     done
     "$2" test -f "$4/store.db" || die "the copy in $4 is incomplete (store.db is missing)"
+    "$2" sync -f -- "$4" || die "cannot write the copy in $4 to disk"
+    read_from=$(sums "$1" "$3") || die "cannot read $3 back"
+    written=$(sums "$2" "$4") || die "cannot read $4 back"
+    [ -n "$read_from" ] && [ "$read_from" = "$written" ] ||
+        die "the copy in $4 is not what $3 holds. Nothing was removed."
 }
 
 need_root() {
@@ -191,10 +217,17 @@ off() {
     # The unit removes its socket; one a core left that was started by
     # hand would still say the system keeps the store.
     rm -f -- "$run/$uid.sock" "$run/$uid.ssh-agent.sock" "$run/$uid.admin.sock"
+    moved=no
     if holds_store as_core "$kept"; then
         as_owner mkdir -p -m 0700 -- "$own"
         copy_store as_core as_owner "$kept" "$own"
+        moved=yes
         echo "$me: moved $user's store from $kept to $own"
+    fi
+    # Root's own look, before what is left goes: a store the core's user
+    # did not show is not one to remove.
+    if [ "$moved" = no ] && { [ -e "$kept/store.db" ] || [ -L "$kept/store.db" ]; }; then
+        die "there is a store in $kept that was not moved. Nothing was removed."
     fi
     # Out of the way in one step: the directory is what says the system
     # keeps the store.
@@ -230,7 +263,13 @@ status() {
             *[!0-9]*) continue ;;
         esac
         found=yes
-        status_of "$(id -nu -- "${dir##*/}" 2> /dev/null || echo "${dir##*/}")"
+        # A store whose owner is gone from the user database is still
+        # one the system keeps.
+        if name=$(id -nu -- "${dir##*/}" 2> /dev/null); then
+            status_of "$name"
+        else
+            echo "uid ${dir##*/}: system mode, store in $dir (no such user)"
+        fi
     done
     [ -n "$found" ] || echo "no user in system mode"
 }

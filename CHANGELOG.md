@@ -14,6 +14,15 @@ The README says what stays compatible between releases under
   connection belongs to from a thread that cannot see the owner's
   programs, so it noted nothing, before and after. It now looks the way
   it looks at the caller, as the owner. User mode was not affected.
+- `vaultd-system off` removed a store it had not moved when it could
+  not look into it as the core's user, as on a machine whose user
+  database lost that user. It now stops where it cannot tell whether a
+  store is there, and root looks once more before anything is removed.
+- `vaultd-system on` and `off` read the copy back and compare it with
+  what was copied, file by file, before the original is removed. A copy
+  cut short by a read error passed for a whole one.
+- `vaultd-system status` lists a store whose owner is gone from the user
+  database instead of stopping at it.
 
 ## 0.2.0 - 2026-12-11
 
