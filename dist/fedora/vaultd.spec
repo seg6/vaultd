@@ -3,7 +3,7 @@
 %global debug_package %{nil}
 
 Name:           vaultd
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        A secret store for the desktop that knows which program is asking
 License:        MIT
@@ -111,5 +111,8 @@ fi
 %{_datadir}/fish/vendor_completions.d/vaultctl.fish
 
 %changelog
+* Fri Dec 11 2026 seg6 <hi@seg6.space> - 0.2.0-1
+- Security keys, and vault-polkit-agent.
+
 * Fri Dec 04 2026 seg6 <hi@seg6.space> - 0.1.0-1
 - First package.

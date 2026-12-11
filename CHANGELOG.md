@@ -5,7 +5,12 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
-## Unreleased
+## 0.2.0 - 2026-12-11
+
+Security keys, for the store and its prompts, and a polkit agent that
+asks with the same prompt. The store's format has not changed. In system
+mode, run `sudo vaultd-system on "$USER"` once more after upgrading so
+that the core can reach a key.
 
 ### Added
 
