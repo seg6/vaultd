@@ -1227,6 +1227,12 @@ kernel allows, hidden. Two kinds of intermediate copy are not wiped:
 what the CBOR decoder buffers for a message with flattened fields, and
 the big integers of the front end's key exchange.
 
+The cipher, the hashes and Argon2 are built with their `zeroize`
+features, so the key schedules, the hash states and the memory Argon2
+fills while it works are overwritten when they are dropped, like the
+core's own buffers. That memory is ordinary memory until then: it is not
+locked, and Argon2's is as large as the cost setting makes it.
+
 ## 9. Audit
 
 ### What is recorded

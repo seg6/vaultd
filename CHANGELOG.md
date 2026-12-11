@@ -27,6 +27,8 @@ and 0.2.0 and older refuse it from then on.
   a library from your home loaded. `vaultctl whoami` shows the flag
   `preload`. [docs/security.md](docs/security.md) says how far this
   goes: the library can erase the setting once it runs.
+- The cipher, the hashes and the password hashing overwrite their
+  working memory when they are done with it.
 - The polkit prompt always shows polkit's message and the action's id,
   also beside a `pkexec` command, and shows a command only for
   `pkexec`'s own action.
