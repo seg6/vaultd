@@ -5,8 +5,10 @@ after it, and what vaultd will not do. Nothing here has a date.
 
 ## Now
 
-vaultd has not been released yet. Everything in this table is built and
-tested.
+vaultd is released, and has not reached 1.0: the
+[changelog](../CHANGELOG.md) lists the releases, and
+[stability.md](stability.md) says what stays compatible between them.
+Everything in this table is built and tested.
 
 | Area | State |
 |---|---|

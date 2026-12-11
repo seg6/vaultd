@@ -2069,7 +2069,8 @@ these as one core's user against the other's.
 A secret that has been released is a copy in another program's memory,
 and from then on the store has no say over it. An SSH key does not have
 to be released, because the core can sign with it (13.1). The two
-helpers do release secrets, each for one narrow use (13.2, 13.3).
+helpers do release secrets, each for one narrow use (13.2, 13.3), and
+so does a command started with them (13.4).
 
 ### 13.1 SSH keys
 
@@ -2230,7 +2231,7 @@ That happens when:
 `store` and `erase` do nothing on a locked store, and `erase` forgets a
 password only if it is the one git says was refused.
 
-### 13.3 A command started with secrets
+### 13.4 A command started with secrets
 
 ```
 vaultctl run -e NAME=ITEM -- command
