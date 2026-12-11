@@ -50,6 +50,10 @@ and 0.2.0 and older refuse it from then on.
 - A permission given at a prompt could be written without its record in
   the audit log when the log could not be written, such as on a full
   disk. Both are one change now.
+- `vault-session` waited without end for a core that had stopped
+  answering, and every program asking the keyring for something hung
+  with it. A request now fails after two minutes and the next one
+  connects again.
 - `vault-polkit-agent` went on running, answering nothing, after polkit
   was restarted. It registers again.
 - `vault-polkit-agent` could miss a request being taken back while its

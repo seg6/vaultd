@@ -51,6 +51,8 @@ const SCHEMA_ATTR: &str = "xdg:schema";
 const GENERIC_TYPE: &str = "org.freedesktop.Secret.Generic";
 
 const MAX_SESSIONS: usize = 32;
+/// Bus connections known at once.
+const MAX_PEERS: usize = 512;
 /// Requests one client may have waiting for the user or for `Prompt`.
 const MAX_ASKING: usize = 8;
 /// How long a prompt nobody started is kept.
@@ -459,6 +461,14 @@ impl Service {
     fn know(&mut self, sender: &str) -> Result<(), Fault> {
         if self.peers.contains_key(sender) {
             return Ok(());
+        }
+        // Each one holds a descriptor. A bus lets one user have a few
+        // hundred connections, so this is not reached by programs that
+        // mean well.
+        if self.peers.len() >= MAX_PEERS {
+            return Err(Fault::LimitsExceeded(
+                "too many programs are using the keyring at once".into(),
+            ));
         }
         let pidfd = crate::bus::process_of(&self.bus, sender)?;
         self.peers.insert(

@@ -220,6 +220,7 @@ impl Link {
         let failed = |err: &dyn std::fmt::Display| LinkError::Down(Some(err.to_string()));
         let (mut client, _) = Client::connect_on(&self.0.path, CLIENT_NAME, Channel::Relayed)
             .map_err(|err| down(&err))?;
+        within(client.as_fd(), CORE_ANSWERS_WITHIN).map_err(|err| failed(&err))?;
         client.call(Call::Subscribe).map_err(|err| down(&err))?;
         let generation = self.0.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let socket = client
@@ -233,6 +234,10 @@ impl Link {
             .map_err(|err| failed(&err))?;
         Ok(Live { client, generation })
     }
+
+    /// How long this service waits for the core to answer one request.
+    #[cfg(test)]
+    pub(crate) const ANSWERS_WITHIN: Duration = CORE_ANSWERS_WITHIN;
 
     /// Runs on its own thread for as long as one connection lives.
     fn watch(&self, socket: OwnedFd, generation: u64) {
@@ -272,5 +277,58 @@ fn readable(fd: BorrowedFd<'_>) -> io::Result<()> {
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }
+    }
+}
+
+/// The longest the core takes over one request with room to spare: the
+/// slowest are an unlock, which hashes the password, and bringing a whole
+/// keyring over. Nothing the core is asked here waits for the user.
+const CORE_ANSWERS_WITHIN: Duration = Duration::from_secs(120);
+
+/// Bounds every send and receive on `socket`. This service answers the
+/// whole session bus from one thread, and a core that stopped answering
+/// would stop it with it: every program that keeps a password would hang
+/// in its call. After the wait the request fails, the connection is
+/// dropped, and the next request makes a new one.
+fn within(socket: BorrowedFd<'_>, wait: Duration) -> io::Result<()> {
+    let wait = libc::timeval {
+        tv_sec: wait.as_secs() as libc::time_t,
+        tv_usec: 0,
+    };
+    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: the option takes a timeval, which `wait` is for the
+        // length given.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                (&raw const wait).cast(),
+                size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod deadline {
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_peer_that_says_nothing_is_not_waited_for_forever() {
+        let (ours, _silent) = UnixStream::pair().unwrap();
+        within(ours.as_fd(), Duration::from_secs(1)).unwrap();
+        let asked = Instant::now();
+        assert!(vaultd_proto::frame::recv_reply(ours.as_fd()).is_err());
+        assert!(asked.elapsed() >= Duration::from_millis(900));
+        assert!(asked.elapsed() < Duration::from_secs(10));
+        assert!(Link::ANSWERS_WITHIN >= Duration::from_secs(30));
     }
 }
