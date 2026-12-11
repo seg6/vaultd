@@ -2,7 +2,7 @@
 
 A keyring for the Linux desktop that knows which program is asking.
 
-![A script asks for git's token and gets a prompt](docs/demo.gif)
+![git reads its own token; a script and an unpackaged binary get a prompt that a fingerprint on a security key answers](docs/demo.gif)
 
 vaultd replaces GNOME Keyring, KWallet or oo7. Your programs keep using the
 keyring the way they do now. The difference: a program reads what it stored
