@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Consent prompt for the vaultd secret store"
+description = "Consent prompt for the vaultd secret store and its polkit agent"
 
 [dependencies]
 accesskit_unix.workspace = true

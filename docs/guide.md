@@ -10,6 +10,8 @@ What you can do here:
 - [Check the install](#check-the-install)
 - [Unlock the store](#unlock-the-store), at login or by hand
 - [Recover from a lost password](#recover-from-a-lost-password)
+- [Use a security key](#use-a-security-key), for the store, its prompts
+  and [polkit](#authenticate-to-polkit-the-same-way)
 - [Decide who may read what](#decide-who-may-read-what): the prompt,
   permissions, the audit log
 - [Keep SSH keys in the store](#keep-ssh-keys-in-the-store)

@@ -34,6 +34,9 @@ unmodified, and unlike the keyrings before it it looks at which program is
 asking: a program reads what it stored itself, and for anything else the
 user is asked.
 
+A touch of a FIDO2 security key can answer in place of the password, and
+vault-polkit-agent asks for polkit with the same prompt.
+
 %prep
 %autosetup
 

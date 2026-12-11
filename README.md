@@ -2,12 +2,16 @@
 
 A keyring for the Linux desktop that knows which program is asking.
 
-![git reads its own token; a script and an unpackaged binary get a prompt that a fingerprint on a security key answers](docs/demo.gif)
+![git reads its own token; a script and an unpackaged binary get a prompt that a fingerprint on a security key answers, and pkexec gets the same prompt](docs/demo.gif)
 
 vaultd replaces GNOME Keyring, KWallet or oo7. Your programs keep using the
 keyring the way they do now. The difference: a program reads what it stored
 itself, and for anything else you get a prompt with the program's name and
 path. Every read goes into an audit log.
+
+A touch of a security key can answer the prompt instead of the password.
+The same prompt can also take over from your desktop's polkit agent, so
+`pkexec` and system services ask with it and take the touch too.
 
 ## Features
 

@@ -149,6 +149,7 @@ the user.
 | `vault-session` | user | no | none | implemented |
 | `vault-prompt` | user | no | none | implemented |
 | `vault-token` | as the core | no | none | implemented |
+| `vault-polkit-agent` | user | no | none | implemented |
 | `pam_vaultd.so` | whatever logs the user in | no | none | implemented |
 | `vaultd-system` | root | no | none | implemented |
 
@@ -1728,6 +1729,39 @@ setting takes what a change to the policy takes (12.3).
 
 Collections that take a touch for every read (`gesture`, 8.1) are
 planned.
+
+### 11.4 polkit
+
+`vault-polkit-agent` is a polkit authentication agent with the prompt's
+look. It has nothing to do with the store: it does not talk to the core,
+and the store's password and keys play no part in it.
+
+The agent registers for the user's logind session. Started as a service
+of the user, outside any session, it takes the user's graphical session
+from logind (`User.Display`). For each `BeginAuthentication` it starts
+`vault-prompt --polkit` with one end of a socket pair and sends it the
+request: polkit's message, the program that asked, the user to
+authenticate as, and the cookie. The prompt runs the PAM conversation
+with polkit's helper itself, through `/run/polkit/agent-helper.socket` or
+the setuid `polkit-agent-helper-1`, and the helper reports the outcome to
+polkitd. What the user types or touches goes to PAM and never through
+the agent, and the agent learns only whether the prompt ended
+authenticated or dismissed.
+
+What the prompt shows follows what PAM asks for. A text message that
+asks for a touch or a finger (pam_u2f's cue, pam_fprintd's) shows the
+fingerprint; a question shows a field, for a password or a key's PIN.
+
+For `pkexec`, polkit's message cuts a command longer than 80 characters
+to its two ends. The agent reads the whole command from the arguments
+of the process polkit names as the caller, and passes it only when that
+process is called pkexec and runs with an effective uid of 0: a process
+of the user's could call itself pkexec, but only root could lie about
+what root will run.
+
+The agent answers only calls that come from polkit's bus name. Any
+program of the user's can register an agent of its own in its place,
+as with every polkit agent; polkit serves one agent per session.
 
 ## 12. System mode
 

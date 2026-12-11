@@ -313,9 +313,38 @@ fn serve(sock: &UnixStream, request: &PromptRequest, pretend: Pretend) -> io::Re
 /// A sample polkit request and a helper of the demo's own that answers it:
 /// `touch` reads a wrong finger and then the right one, `password` takes
 /// "demo".
-pub fn polkit(kind: &str) -> Result<(PolkitRequest, Reach), String> {
+///
+/// `touch` with a command is pkexec asking to run it as root for the
+/// program that started the prompt, and one touch answers it.
+pub fn polkit(kind: &str, command: &[String]) -> Result<(PolkitRequest, Reach), String> {
     let user = std::env::var("USER").unwrap_or_else(|_| "ada".into());
     let request = match kind {
+        "touch" if !command.is_empty() => {
+            let command = command.join(" ");
+            // pkexec keeps both ends of a long command and drops the middle.
+            let short = if command.chars().count() > 80 {
+                let chars: Vec<char> = command.chars().collect();
+                let head: String = chars[..38].iter().collect();
+                let tail: String = chars[chars.len() - 37..].iter().collect();
+                format!("{head} ... {tail}")
+            } else {
+                command.clone()
+            };
+            let parent = std::os::unix::process::parent_id();
+            let exe = std::fs::read_link(format!("/proc/{parent}/exe"))
+                .map(|exe| exe.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/usr/bin/bash".into());
+            PolkitRequest {
+                action: "org.freedesktop.policykit.exec".into(),
+                message: format!("Authentication is needed to run `{short}' as the super user"),
+                user,
+                other_user: false,
+                program: Some(PolkitProgram { pid: parent, exe }),
+                command: Some(command),
+                run_as: Some("root".into()),
+                cookie: Secret::from("demo"),
+            }
+        }
         "touch" => PolkitRequest {
             action: "org.freedesktop.systemd1.manage-units".into(),
             message: "Authentication is required to restart 'sshd.service'.".into(),
@@ -356,8 +385,9 @@ pub fn polkit(kind: &str) -> Result<(PolkitRequest, Reach), String> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
     let touch = kind == "touch";
+    // The sample without a command shows a finger that does not match first.
+    let mut fingers = usize::from(!command.is_empty());
     thread::spawn(move || {
-        let mut fingers = 0;
         for sock in listener.incoming() {
             let Ok(sock) = sock else { break };
             let mut lines = BufReader::new(sock.try_clone().expect("clone"));

@@ -44,7 +44,8 @@ Usage: vault-prompt [OPTIONS] --fd N
        vault-prompt [OPTIONS] --demo KIND[:CLASS] [--creator NAME] [--script PATH]
                     [--collection LABEL] [--key offer|only] [LABEL...]
        vault-prompt [OPTIONS] --polkit --fd N
-       vault-prompt [OPTIONS] --polkit --demo touch|password
+       vault-prompt [OPTIONS] --polkit --demo touch [COMMAND...]
+       vault-prompt [OPTIONS] --polkit --demo password
 
 Show one consent prompt for vaultd, or one polkit request for
 vault-polkit-agent.
@@ -74,8 +75,10 @@ Options:
                            on descriptor N, and run PAM through polkit's
                            helper. Exits 0 once the user is authenticated,
                            1 if they closed the prompt. With --demo, a
-                           sample that a touch answers, or a password, which
-                           is \"demo\"
+                           sample that a touch answers, after a finger that
+                           does not match; with a command, pkexec asking to
+                           run it, which one touch answers. Or a password,
+                           which is \"demo\"
   -h, --help               Print help
   -V, --version            Print version
 ";
@@ -273,7 +276,11 @@ fn run_polkit(
             let kind = args
                 .next()
                 .ok_or_else(|| usage("--polkit --demo requires touch or password"))?;
-            demo::polkit(&kind).map_err(usage)?
+            let command: Vec<String> = args.by_ref().collect();
+            if kind != "touch" && !command.is_empty() {
+                return Err(usage("only --polkit --demo touch takes a command"));
+            }
+            demo::polkit(&kind, &command).map_err(usage)?
         }
         _ => return Err(usage("--polkit requires --fd N or --demo touch|password")),
     };

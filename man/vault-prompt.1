@@ -1,6 +1,6 @@
 .TH VAULT\-PROMPT 1 "December 2026" "vaultd 0.1" "User Commands"
 .SH NAME
-vault\-prompt \- the consent prompt of vaultd
+vault\-prompt \- the consent prompt of vaultd and its polkit agent
 .SH SYNOPSIS
 .B vault\-prompt
 .RB [ \-\-window ]
@@ -23,8 +23,10 @@ vault\-prompt \- the consent prompt of vaultd
 .B \-\-polkit
 .RB ( \-\-fd
 .IR N " | "
-.B \-\-demo
-.BR touch | password )
+.B \-\-demo touch
+.RI [ COMMAND ...]
+|
+.B \-\-demo password\fR)
 .SH DESCRIPTION
 .B vault\-prompt
 shows one request. The request says which program wants which secrets,
@@ -108,10 +110,11 @@ where
 sends it. With
 .BR \-\-demo ,
 .B touch
-shows a sample that a touch answers, after a finger that does not match,
-and
+shows a sample that a touch answers, after a finger that does not match;
+followed by a command, it shows pkexec asking to run that command, which
+one touch answers.
 .B password
-one that takes the password "demo".
+shows one that takes the password "demo".
 .SH OVERLAY AND WINDOW
 On a Wayland compositor with the layer shell, the prompt is an overlay.
 sway and the other compositors built on wlroots, Hyprland, niri and KWin
