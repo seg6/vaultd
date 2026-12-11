@@ -1236,6 +1236,22 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        // The new program's mappings come a moment after its name: until
+        // then the list is empty, which reads as one that cannot be read.
+        let maps = format!("/proc/{}/maps", child.id());
+        let mapped = |exe: &Path| {
+            std::fs::read(&maps).is_ok_and(|maps| {
+                let exe = exe.as_os_str().as_bytes();
+                maps.windows(exe.len()).any(|part| part == exe)
+            })
+        };
+        while !std::fs::read_link(&exe).is_ok_and(|exe| mapped(&exe)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never mapped its program"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
