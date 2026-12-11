@@ -296,7 +296,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
             // the one that does know wrote it after it was greeted.
             let confirmed = matches!(&call, Call::Confirm(confirm)
                 if crypto::mac_eq(confirm.token.as_bytes(), expected.as_bytes()));
-            if !confirmed || Some(subject::program(peer)) != program {
+            if !confirmed || Some(core.inspector().program(peer)) != program {
                 return turn_away(
                     sock,
                     ErrorCode::Denied,
@@ -340,7 +340,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
 
         // After the look at the process, not before: had it become another
         // program in between, the look would have been at that one.
-        if program.is_some_and(|pinned| subject::program(peer) != pinned) {
+        if program.is_some_and(|pinned| core.inspector().program(peer) != pinned) {
             return turn_away(
                 sock,
                 ErrorCode::Denied,
@@ -363,7 +363,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 vaultd_proto::random_bytes(&mut bytes);
                 hello.token = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
                 token = Some(hello.token.clone());
-                program = Some(subject::program(peer));
+                program = Some(core.inspector().program(peer));
                 Outcome::Ok(vaultd_proto::Reply::Hello(hello))
             }
             Ok(reply) => Outcome::Ok(reply),

@@ -373,7 +373,10 @@ fn renumbered(path: &Path) -> bool {
 
 /// The file a process runs, by device and inode. An `exec` changes it
 /// and nothing else does.
-pub fn program(pidfd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+///
+/// As this thread sees it, which in system mode is not at all: the link
+/// is closed to another user. [`Inspector::program`] is the one to ask.
+fn program(pidfd: BorrowedFd<'_>) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let pid = pidfd_info(pidfd)
         .map(|info| info.pid)
@@ -597,6 +600,20 @@ impl Inspector {
             // has to do. In system mode that is not the caller's program,
             // and a caller nothing is known of is given nothing.
             _ => self.view.inspect_as(pidfd, true),
+        }
+    }
+
+    /// The file the process behind `pidfd` runs, by device and inode, or
+    /// `None` where the owner could not read it either. An `exec` changes
+    /// it and nothing else does, which is what a connection is pinned by.
+    ///
+    /// Looked at where [`Inspector::inspect`] looks. A core that is not
+    /// the owner sees no process's executable from its own threads, and a
+    /// pin taken there would be `None` before an `exec` and `None` after.
+    pub fn program(&self, pidfd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+        match (&self.readers, pidfd.try_clone_to_owned()) {
+            (Some(readers), Ok(pidfd)) => readers.run(move || program(pidfd.as_fd())),
+            _ => program(pidfd),
         }
     }
 

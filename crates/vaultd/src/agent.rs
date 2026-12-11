@@ -135,7 +135,7 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
         };
         match &owner {
             None => {
-                program = subject::program(sender.as_fd());
+                program = core.inspector().program(sender.as_fd());
                 owner = Some(sender);
             }
             Some(owner) if subject::same_process(owner.as_fd(), sender.as_fd()) => {}
@@ -146,7 +146,7 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
         };
         let subject = core.inspector().inspect(peer);
         // After the look at the process, as on the core's socket.
-        if subject::program(peer) != program {
+        if core.inspector().program(peer) != program {
             return Ok(());
         }
         let caller = Caller {

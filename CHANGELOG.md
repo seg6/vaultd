@@ -5,6 +5,16 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
+## Unreleased
+
+### Fixed
+
+- System mode: a process that wrote its requests and then became another
+  program was answered as that program. The core noted which program a
+  connection belongs to from a thread that cannot see the owner's
+  programs, so it noted nothing, before and after. It now looks the way
+  it looks at the caller, as the owner. User mode was not affected.
+
 ## 0.2.0 - 2026-12-11
 
 Security keys, for the store and its prompts, and a polkit agent that

@@ -14,19 +14,23 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, chown};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use vaultd_proto::frame;
 use vaultd_proto::{
-    AddGrant, AnswerConsent, Authenticate, ById, Call, Client, ClientError, CollectionRef,
-    ConsentState, ConsentWhat, CreateItem, Credential, ErrorCode, Export, Id, Import, Init,
-    Lifetime, Mode, ObjectMatch, Ops, Policy, Reply, RequestAccess, Secret, SetPolicy,
-    StartConsent, SubjectMatch, SubjectSummary, Unlock,
+    AddGrant, AnswerConsent, Authenticate, ById, Call, Channel, Client, ClientError, CollectionRef,
+    Confirm, ConsentState, ConsentWhat, CreateItem, Credential, ErrorCode, Export, Hello, Id,
+    Import, Init, Lifetime, Mode, ObjectMatch, Ops, Outcome, PROTOCOL_VERSION, Policy, Reply,
+    Request, RequestAccess, Response, Secret, SetPolicy, StartConsent, SubjectMatch,
+    SubjectSummary, Unlock,
 };
 
 /// Three users nobody has: the core's, the store's owner, and another.
@@ -115,6 +119,14 @@ fn nobody_but_the_owner_is_answered() {
     play("strangers");
 }
 
+/// What `claims.rs` shows of a core that is the owner, of one that is
+/// not: the core sees the owner's programs through other threads than
+/// the ones that answer, and the connection has to be pinned through them.
+#[test]
+fn a_request_written_before_becoming_another_program_is_not_that_programs() {
+    play("becomes");
+}
+
 #[test]
 fn a_flatpak_app_of_the_owner_is_known_by_its_app_id() {
     play("sandboxed");
@@ -168,6 +180,8 @@ fn stage() {
         "root:works" => root_works(&dir),
         "root:strangers" => root_strangers(&dir),
         "root:marked" => root_marked(&dir),
+        "root:becomes" => root_becomes(&dir),
+        "owner:becomes" => owner_becomes(&dir),
         "owner:boundary" => owner_boundary(&dir),
         "owner:contrast" => owner_contrast(&dir),
         "owner:works" => owner_works(&dir),
@@ -472,6 +486,15 @@ fn root_works(dir: &Path) {
     let user = fs::read_to_string(private.join("whoami")).unwrap();
     assert_eq!(system, user, "a program is another in system mode");
     assert!(system.contains(&OWNER.to_string()), "{system}");
+}
+
+fn root_becomes(dir: &Path) {
+    let core = system_core(dir);
+    passed(
+        "a process that became another program",
+        &as_user(OWNER, "owner:becomes", dir, &core),
+        &core,
+    );
 }
 
 struct Tidy(PathBuf);
@@ -860,6 +883,131 @@ fn owner_works(dir: &Path) {
     // what is given ends when the store locks.
     assert_eq!(done.lifetime, Some(Lifetime::Session));
     assert_eq!(read(&mut asker, item).unwrap(), SECRET);
+}
+
+/// As the owner: a process says hello, writes its requests as the program
+/// it is and becomes another before the core gets to the last of them.
+/// The core has to end the connection there. It sees what the process
+/// runs only as the owner does, and has to have looked that way when it
+/// greeted it, or the program it noted is none, before and after.
+fn owner_becomes(_dir: &Path) {
+    let mut client = connect();
+    init(&mut client);
+    // Something long to answer with, so that the core is still sending
+    // when the process becomes the other program. This program stored
+    // it, and so may read it.
+    let reply = client
+        .call(Call::CreateItem(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "filler".into(),
+            attrs: BTreeMap::from([("service".to_owned(), "filler".to_owned())]),
+            secret: Secret::from("x".repeat(900 * 1024).as_str()),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap();
+    let Reply::Item(long) = reply else {
+        panic!("unexpected reply: {reply:?}");
+    };
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let path = socket().as_os_str().as_bytes().to_vec();
+    let hello = frame::encode(&Request {
+        id: 1,
+        call: Call::Hello(Hello {
+            version: PROTOCOL_VERSION,
+            channel: Channel::Direct,
+            client: "becomes".into(),
+        }),
+    })
+    .unwrap();
+    let mut command = Command::new("/usr/bin/sleep");
+    command.arg("30").stdout(Stdio::null());
+    // SAFETY: between fork and exec the child makes system calls, and
+    // allocates, which the C library allows a forked child.
+    unsafe {
+        command.pre_exec(move || {
+            let mut address: libc::sockaddr_un = std::mem::zeroed();
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in address.sun_path.iter_mut().zip(&path) {
+                *to = *from as libc::c_char;
+            }
+            let sock = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let connected = libc::connect(
+                sock,
+                (&raw const address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            );
+            if sock < 0 || connected != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let sock = BorrowedFd::borrow_raw(sock);
+            frame::send(theirs.as_fd(), b"", Some(sock))?;
+            frame::send(sock, &hello, None)?;
+            for _ in 0..3 {
+                let request = frame::recv(theirs.as_fd())?
+                    .ok_or_else(|| std::io::Error::other("no request to write"))?;
+                frame::send(sock, &request.payload, None)?;
+            }
+            Ok(())
+        });
+    }
+    // Starting it returns once it has become the program, which it does
+    // after it was sent its requests.
+    let child = std::thread::spawn(move || command.spawn().unwrap());
+    let handed = frame::recv(ours.as_fd()).unwrap().unwrap();
+    let connection = UnixStream::from(handed.fd.unwrap());
+    let answer = |what: &str| -> Option<Response> {
+        let frame = frame::recv_reply(connection.as_fd()).unwrap()?;
+        Some(frame::decode(&frame.payload).unwrap_or_else(|err| panic!("{what}: {err}")))
+    };
+    let Some(Response {
+        outcome: Outcome::Ok(Reply::Hello(hello)),
+        ..
+    }) = answer("hello")
+    else {
+        panic!("no hello");
+    };
+    let calls = [
+        Call::Confirm(Confirm { token: hello.token }),
+        Call::GetSecret(ById { id: long.id }),
+        Call::Whoami,
+    ];
+    for (number, call) in calls.into_iter().enumerate() {
+        let request = frame::encode(&Request {
+            id: number as u64 + 2,
+            call,
+        })
+        .unwrap();
+        frame::send(ours.as_fd(), &request, None).unwrap();
+    }
+    // It is the other program from here on.
+    let mut child = child.join().unwrap();
+    assert_eq!(
+        fs::read_link(format!("/proc/{}/exe", child.id())).unwrap(),
+        Path::new("/usr/bin/sleep")
+    );
+
+    let mut ended = false;
+    while let Some(response) = answer("an answer") {
+        if response.id == 4 || response.id == 0 {
+            match response.outcome {
+                Outcome::Ok(reply) => panic!("answered as the other program: {reply:?}"),
+                // Where it ends depends on how far the core had read
+                // when the program changed: at the greeting that was
+                // not confirmed by the one greeted, or at the request.
+                Outcome::Err(body) => {
+                    assert_eq!(body.code, ErrorCode::Denied, "{body:?}");
+                    assert!(body.msg.contains("program"), "{}", body.msg);
+                }
+            }
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "the connection closed without a word");
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 /// What root does for the owner, on the socket that answers root.
