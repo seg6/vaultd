@@ -78,6 +78,10 @@ jobs:
       # unrun, so here they are told not to, and the same for git. The
       # tests against OpenSSH run where its server starts as the user.
       - name: Test
+        # Docker blocks Chromium's nested namespaces. Only the KWallet
+        # test uses this setting, with a temporary profile and local page.
+        env:
+          VAULTD_TEST_CHROMIUM_NO_SANDBOX: "1"
         run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 VAULTD_REQUIRE_INTEGRATIONS=1 cargo test --workspace --locked'
       - name: Verify the desktop token flow with GitHub CLI
         run: |

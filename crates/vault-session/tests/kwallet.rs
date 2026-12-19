@@ -1395,9 +1395,13 @@ fn chromium_keeps_the_key_to_its_cookies_in_the_wallet() {
     // it does not come back.
     let profile = rig.dir.join("profile");
     let browse = |rig: &Rig| {
+        let mut browser = Command::new("timeout");
+        browser.args(["--kill-after=5", "60", "chromium"]);
+        if std::env::var("VAULTD_TEST_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") {
+            browser.arg("--no-sandbox");
+        }
         rig.run(
-            Command::new("timeout")
-                .args(["--kill-after=5", "60", "chromium"])
+            browser
                 .args([
                     "--headless=new",
                     "--password-store=kwallet6",
