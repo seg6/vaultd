@@ -59,7 +59,7 @@ fn check_open(session: &mut Session) -> Result<()> {
             output::plain(problem)
         );
     }
-    Err(Failure(count(found.problems.len(), "problem")))
+    Err(Failure::message(count(found.problems.len(), "problem")))
 }
 
 /// A file that takes the place of `path` once it is complete, so that a
@@ -74,8 +74,9 @@ impl Pending {
     fn create(path: &Path) -> Result<Pending> {
         let mut name = OsString::from(".");
         name.push(
-            path.file_name()
-                .ok_or_else(|| Failure(format!("{} is not a file name", path.display())))?,
+            path.file_name().ok_or_else(|| {
+                Failure::message(format!("{} is not a file name", path.display()))
+            })?,
         );
         name.push(format!(".{}.part", std::process::id()));
         let temporary = path.with_file_name(name);
@@ -86,7 +87,7 @@ impl Pending {
             .mode(0o600)
             .open(&temporary)
             .map_err(|err| {
-                Failure(format!(
+                Failure::message(format!(
                     "cannot create {}: {}",
                     temporary.display(),
                     output::os_error(&err)
@@ -100,18 +101,18 @@ impl Pending {
     }
 
     fn keep(self) -> Result<()> {
-        let done = self
-            .file
-            .sync_all()
-            .and_then(|()| fs::rename(&self.temporary, &self.path));
+        let done = self.file.sync_all().and_then(|()| {
+            crate::publication::Publish::Replace.install(&self.temporary, &self.path)
+        });
         done.map_err(|err| {
             let _ = fs::remove_file(&self.temporary);
-            Failure(format!(
+            Failure::message(format!(
                 "cannot write {}: {}",
                 self.path.display(),
                 output::os_error(&err)
             ))
-        })
+        })?;
+        crate::publication::sync_parent(&self.path)
     }
 
     fn discard(self) {
@@ -153,15 +154,15 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
             "an encrypted backup must go to a file. Only --plain can go to standard output.",
         ));
     }
-    let password = session.store_password()?;
     if plain {
+        session.elevate()?;
         let memory = memory_file()?;
         exported(
             session.call_with_file(|| Call::Export(Export { passphrase: None }), memory.as_fd())?,
         )?;
         let contents = zeroing(everything(&memory)?);
         let backup: Backup = frame::decode(&contents.0).map_err(|err| {
-            Failure(format!(
+            Failure::message(format!(
                 "vaultd returned an export that cannot be read: {err}"
             ))
         })?;
@@ -184,9 +185,10 @@ pub fn export(session: &mut Session, path: &Path, plain: bool, passphrase: bool)
     }
 
     let passphrase = if passphrase {
+        session.elevate()?;
         session.new_password("Backup passphrase")?
     } else {
-        password
+        session.store_password()?
     };
     let pending = Pending::create(path)?;
     let reply = session.call_with_file(
@@ -211,13 +213,12 @@ pub fn import(
     permissions: bool,
 ) -> Result<()> {
     let file = File::open(path).map_err(|err| {
-        Failure(format!(
+        Failure::message(format!(
             "cannot read {}: {}",
             path.display(),
             output::os_error(&err)
         ))
     })?;
-    let password = session.store_password()?;
     let attempt = |session: &mut Session, passphrase: &Secret| {
         session.call_with_file(
             || {
@@ -230,11 +231,13 @@ pub fn import(
         )
     };
     let reply = if ask_passphrase {
+        session.elevate()?;
         let passphrase = session.password("Backup passphrase")?;
         attempt(session, &passphrase)
     } else {
         // Most backups are under the password the store has now. One that
         // is not says so, and only then is there something to ask.
+        let password = session.store_password()?;
         match attempt(session, &password) {
             Err(ClientError::Server(body)) if body.code == ErrorCode::Denied => {
                 let passphrase = session.password("Backup passphrase")?;
@@ -246,7 +249,7 @@ pub fn import(
     let reply = reply.map_err(|err| match err {
         // Which file it is that is not a backup.
         ClientError::Server(body) if body.msg.ends_with("not a vaultd backup") => {
-            Failure(format!("{} is not a vaultd backup", path.display()))
+            Failure::message(format!("{} is not a vaultd backup", path.display()))
         }
         other => other.into(),
     })?;
@@ -319,8 +322,6 @@ impl Drop for Zeroing {
     }
 }
 
-// --- the plain export ------------------------------------------------------
-
 #[derive(Serialize)]
 struct Plain<'a> {
     format: &'static str,
@@ -350,6 +351,12 @@ struct PlainItem<'a> {
     content_type: &'a str,
     created: i64,
     modified: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<PlainSubject<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creator: Option<PlainSubject<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_writer: Option<PlainSubject<'a>>,
     /// The secret, when it is text.
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<&'a str>,
@@ -374,6 +381,7 @@ enum PlainSubject<'a> {
     Package { name: &'a str, exe: &'a str },
     Digest { sha256: &'a str, exe: &'a str },
     Sandbox { engine: &'a str, app_id: &'a str },
+    Instance { instance: u64 },
 }
 
 #[derive(Serialize)]
@@ -410,6 +418,9 @@ fn plain_item(item: &BackupItem) -> PlainItem<'_> {
         content_type: &item.content_type,
         created: item.created,
         modified: item.modified,
+        owner: item.owner.as_ref().map(plain_subject),
+        creator: item.creator.as_ref().map(plain_subject),
+        last_writer: item.written.as_ref().map(|w| plain_subject(&w.by)),
         secret: text,
         secret_base64: text.is_none().then(|| base64(item.secret.expose())),
     }
@@ -438,17 +449,25 @@ fn operations(ops: Ops) -> Vec<&'static str> {
     .collect()
 }
 
-fn plain_permission(grant: &GrantInfo) -> Option<PlainPermission<'_>> {
-    let subject = match &grant.subject {
+fn plain_subject(subject: &SubjectMatch) -> PlainSubject<'_> {
+    match subject {
         SubjectMatch::Package { name, exe } => PlainSubject::Package { name, exe },
         SubjectMatch::Digest { sha256, exe } => PlainSubject::Digest { sha256, exe },
         SubjectMatch::Sandbox { engine, app_id } => PlainSubject::Sandbox { engine, app_id },
-        // Of one process that is gone by the time anyone reads this.
-        SubjectMatch::Instance(_) => return None,
-    };
+        SubjectMatch::Instance(instance) => PlainSubject::Instance {
+            instance: *instance,
+        },
+    }
+}
+
+fn plain_permission(grant: &GrantInfo) -> Option<PlainPermission<'_>> {
+    // Process identities are useful for history only.
+    if matches!(grant.subject, SubjectMatch::Instance(_)) {
+        return None;
+    }
     Some(PlainPermission {
         id: grant.id.to_string(),
-        subject,
+        subject: plain_subject(&grant.subject),
         object: match grant.object {
             ObjectMatch::Item(id) => PlainObject::Item(id.to_string()),
             ObjectMatch::Collection(id) => PlainObject::Collection(id.to_string()),
@@ -469,7 +488,7 @@ fn write_plain(out: &mut impl Write, backup: &Backup) -> Result<()> {
         permissions: backup.grants.iter().filter_map(plain_permission).collect(),
     };
     serde_json::to_writer_pretty(&mut *out, &plain)
-        .map_err(|err| Failure(format!("cannot write the export: {err}")))?;
+        .map_err(|err| Failure::message(format!("cannot write the export: {err}")))?;
     out.write_all(b"\n")?;
     Ok(())
 }

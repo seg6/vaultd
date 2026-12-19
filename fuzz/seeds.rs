@@ -1,6 +1,4 @@
-//! Writes a starting corpus for the `wire`, `server` and `agent` targets:
-//! one of each kind of request, encoded the way a client encodes it. Run from
-//! this directory: `cargo run --bin seeds`.
+//! Write synthetic examples for all targets with `cargo run --bin seeds`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +10,22 @@ fn calls() -> Vec<Call> {
     let id = Id([7; 16]);
     let attrs = BTreeMap::from([("service".to_owned(), "example.org".to_owned())]);
     let password = || Secret::from("pw");
+    let target = ItemRevision { id, revision: 1 };
+    let item = CreateItem {
+        collection: CollectionRef::Alias("default".into()),
+        label: "Mail".into(),
+        attrs: attrs.clone(),
+        secret: Secret::from("hunter2"),
+        content_type: "text/plain".into(),
+        replace: true,
+    };
+    let update = UpdateItem {
+        id,
+        label: Some("Mail".into()),
+        attrs: Some(attrs.clone()),
+        secret: Some(Secret::from("hunter3")),
+        content_type: None,
+    };
     vec![
         Call::Status,
         Call::Whoami,
@@ -44,21 +58,59 @@ fn calls() -> Vec<Call> {
             collection: CollectionRef::Alias("default".into()),
         }),
         Call::GetItem(ById { id }),
-        Call::CreateItem(CreateItem {
-            collection: CollectionRef::Alias("default".into()),
-            label: "Mail".into(),
-            attrs: attrs.clone(),
-            secret: Secret::from("hunter2"),
-            content_type: "text/plain".into(),
-            replace: true,
+        Call::Inventory(InventoryQuery::default()),
+        Call::WalletEntries(Search {
+            attrs,
+            collection: None,
         }),
-        Call::UpdateItem(UpdateItem {
-            id,
-            label: Some("Mail".into()),
-            attrs: Some(attrs),
-            secret: Some(Secret::from("hunter3")),
-            content_type: None,
+        Call::ReplaceRegistry(CreateItem {
+            attrs: Attrs::from([
+                ("service".into(), "docker".into()),
+                ("server".into(), "example.org".into()),
+                ("username".into(), "user".into()),
+            ]),
+            ..item.clone()
         }),
+        Call::CreatePersonal(CreateItem {
+            attrs: Attrs::from([("vaultd:kind".into(), "token".into())]),
+            replace: false,
+            ..item.clone()
+        }),
+        Call::EditPersonal(EditPersonal {
+            target,
+            detail: Some("example.org".into()),
+            label: "Token".into(),
+            value: Some(password()),
+            keep: vec![id],
+        }),
+        Call::RevealPersonal(target),
+        Call::Lookup(LookupCall::Listen {
+            exe: "/usr/bin/gh".into(),
+        }),
+        Call::Lookup(LookupCall::Status),
+        Call::Lookup(LookupCall::Connect {
+            observation: id,
+            target,
+            read: None,
+        }),
+        Call::Lookup(LookupCall::Grant {
+            connection: id,
+            target,
+            read: Lifetime::Session,
+        }),
+        Call::Lookup(LookupCall::Disconnect {
+            connection: id,
+            revoke: None,
+        }),
+        Call::Lookup(LookupCall::Stop),
+        Call::DeletePersonal(target),
+        Call::CreateItem(item),
+        Call::UpdateIfCurrent {
+            update: update.clone(),
+            revision: target.revision,
+        },
+        Call::DeleteIfCurrent(target),
+        Call::UpdateItem(update),
         Call::DeleteItem(ById { id }),
         Call::RequestAccess(RequestAccess {
             items: vec![id],
@@ -166,31 +218,71 @@ fn agent_messages() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+fn write(target: &str, name: &str, bytes: &[u8]) {
+    let dir = Path::new("corpus").join(target);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(name), bytes).unwrap();
+}
+
 fn main() {
-    let wire = Path::new("corpus/wire");
-    let server = Path::new("corpus/server");
-    fs::create_dir_all(wire).unwrap();
-    fs::create_dir_all(server).unwrap();
     let mut session = Vec::new();
+    let mut frames = Vec::new();
+    let mut counts = BTreeMap::new();
     for (n, call) in calls().into_iter().enumerate() {
-        let name = call.name();
+        let method = call.name();
+        let count = counts.entry(method).or_insert(0);
+        *count += 1;
+        let name = if *count == 1 {
+            method.to_owned()
+        } else {
+            format!("{method}-{count}")
+        };
         let payload = frame::encode(&Request {
             id: n as u64 + 2,
             call,
         })
         .unwrap();
-        fs::write(wire.join(name), &payload[..]).unwrap();
-        // For the server target a payload goes behind its length.
-        let mut one = (payload.len() as u16).to_le_bytes().to_vec();
+        write("wire", &name, &payload);
+        // The socket uses four length bytes. The server harness uses two.
+        let len = u16::try_from(payload.len()).unwrap();
+        frames.extend_from_slice(&u32::from(len).to_le_bytes());
+        frames.extend_from_slice(&payload);
+        let mut one = len.to_le_bytes().to_vec();
         one.extend_from_slice(&payload);
-        fs::write(server.join(name), &one).unwrap();
+        write("server", &name, &one);
         session.extend_from_slice(&one);
     }
-    fs::write(server.join("all"), &session).unwrap();
+    write("server", "all", &session);
+    assert!(frames.len() <= 64 * 1024);
+    write("frames", "all", &frames);
+    write("roundtrip", "edit", &[&[7; 25][..], b"Example"].concat());
 
-    let agent = Path::new("corpus/agent");
-    fs::create_dir_all(agent).unwrap();
     for (name, message) in agent_messages() {
-        fs::write(agent.join(name), message).unwrap();
+        write("agent", name, &message);
     }
+    write("pam", "change", b"first\0second\0timeout=5");
+    let path = vault_session::paths::item(&Id([1; 16]), &Id([2; 16]));
+    write("bus", "item", path.as_bytes());
+    write(
+        "exchange",
+        "public",
+        vault_session::dh::Keypair::generate().public(),
+    );
+    let backup = Backup {
+        format: BACKUP_FORMAT,
+        created: 1,
+        collections: vec![],
+        policy: None,
+        grants: vec![],
+    };
+    let contents = frame::encode(&backup).unwrap();
+    write("wire", "backup", &contents);
+    let file = vaultd::backup::seal(
+        b"passphrase",
+        vaultd::crypto::KdfParams::TESTING,
+        backup.created,
+        &contents,
+    )
+    .unwrap();
+    write("backup", "empty", &file);
 }

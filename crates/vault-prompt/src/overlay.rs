@@ -252,23 +252,30 @@ impl State {
         };
         receive_to_fd(offer.inner(), kind, writer.into());
         let (pasted, wake) = (self.pasted.0.clone(), self.wake.clone());
-        thread::spawn(move || {
-            // The field takes no more than its limit, and what is read
-            // here may well be a password.
-            let mut bytes = Zeroizing::new(Vec::new());
-            let most = field::LIMIT as u64 + 4;
-            if reader.take(most).read_to_end(&mut bytes).is_err() {
-                return;
-            }
-            // Cut off in the middle of a character, the rest is still text.
-            let text = match std::str::from_utf8(&bytes) {
-                Ok(text) => text,
-                Err(err) => std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default(),
-            };
-            if pasted.send(text.to_owned()).is_ok() {
-                wake.ping();
-            }
-        });
+        if let Err(err) = thread::Builder::new()
+            .name("clipboard".into())
+            .spawn(move || {
+                // The field takes no more than its limit, and what is read
+                // here may well be a password.
+                let mut bytes = Zeroizing::new(Vec::new());
+                let most = field::LIMIT as u64 + 4;
+                if reader.take(most).read_to_end(&mut bytes).is_err() {
+                    return;
+                }
+                // Cut off in the middle of a character, the rest is still text.
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        std::str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default()
+                    }
+                };
+                if pasted.send(text.to_owned()).is_ok() {
+                    wake.ping();
+                }
+            })
+        {
+            eprintln!("vault-prompt: cannot start clipboard reader: {err}");
+        }
     }
 
     /// A finger stands in for the pointer with its button held.

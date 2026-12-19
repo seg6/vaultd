@@ -155,6 +155,7 @@ fn converse(stream: &UnixStream, core: &Core, session: &mut Session) -> io::Resu
             relayer: None,
             file: None,
             portal_app: None,
+            portal_owner: false,
         };
         let asker = Asker {
             core,

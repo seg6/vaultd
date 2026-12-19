@@ -49,12 +49,12 @@ const APP: &str = "test-app";
 
 type Wire = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
-// --- a prompter that follows a script ---------------------------------------
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Answer {
     Allow(Lifetime),
     Deny,
+    /// Hand the test control of when this prompt is approved.
+    Deferred(mpsc::Sender<mpsc::Sender<Lifetime>>),
 }
 
 /// Answers each prompt with the next scripted answer and, out of script,
@@ -71,7 +71,7 @@ impl Stub {
     }
 
     fn will(&self, answers: &[Answer]) {
-        self.answers.lock().unwrap().extend(answers.iter().copied());
+        self.answers.lock().unwrap().extend(answers.iter().cloned());
     }
 }
 
@@ -105,6 +105,14 @@ impl Launch for Stub {
                     password: Secret::from("pw"),
                     lifetime,
                 }),
+                Some(Answer::Deferred(ready)) => {
+                    let (allow, decision) = mpsc::channel();
+                    ready.send(allow).unwrap();
+                    Some(PromptAnswer::Password {
+                        password: Secret::from("pw"),
+                        lifetime: decision.recv_timeout(SOON).unwrap(),
+                    })
+                }
                 Some(Answer::Deny) => Some(PromptAnswer::Cancel),
                 None => None,
             };
@@ -121,8 +129,6 @@ impl Launch for Stub {
         }))))
     }
 }
-
-// --- the bus, the core and the service --------------------------------------
 
 struct Rig {
     dir: PathBuf,
@@ -337,8 +343,6 @@ impl Drop for Rig {
     }
 }
 
-// --- the test binary as a client --------------------------------------------
-
 fn error_name(err: zbus::Error) -> String {
     match err {
         zbus::Error::MethodError(name, _, _) => name.to_string(),
@@ -540,8 +544,6 @@ fn owner(bus: &Connection, name: &str) -> Option<String> {
     .ok()
     .map(|reply| reply.body().deserialize::<String>().unwrap())
 }
-
-// --- tests -------------------------------------------------------------------
 
 #[test]
 fn a_wallet_opens_under_both_names_and_a_handle_is_its_clients_alone() {
@@ -947,6 +949,24 @@ fn another_programs_entry_waits_for_the_user() {
 }
 
 #[test]
+fn closing_a_handle_while_consent_is_pending_cancels_the_write() {
+    let mut rig = Rig::start("closed-during-consent");
+    let item = rig.orphan("mail", "ada", "plaintext", "original");
+    let app = rig.client();
+    let handle = app.open("kdewallet");
+    let (ready, pending) = mpsc::channel();
+    rig.stub.will(&[Answer::Deferred(ready)]);
+    thread::scope(|scope| {
+        let write = scope.spawn(|| app.write_password(handle, "mail", "ada", "replacement"));
+        let allow = pending.recv_timeout(SOON).unwrap();
+        assert_eq!(app.kw::<_, i32>("close", &(handle, false, APP)), 0);
+        allow.send(Lifetime::Once).unwrap();
+        assert_eq!(write.join().unwrap(), -1);
+    });
+    assert_eq!(rig.admin_secret(item).as_deref(), Some("original"));
+}
+
+#[test]
 fn opening_a_wallet_on_a_locked_store_asks_to_open_the_store() {
     let mut rig = Rig::start("locked");
     let app = rig.client();
@@ -1006,6 +1026,18 @@ fn opening_a_wallet_on_a_locked_store_asks_to_open_the_store() {
     let _: () = app.kw("closeAllWallets", &());
     assert!(!app.kw::<_, bool>("isOpen", &(handle,)));
     assert_eq!(rig.state(), StoreState::Locked);
+}
+
+#[test]
+fn running_out_of_handles_does_not_create_a_wallet() {
+    let rig = Rig::start("handle-limit");
+    let app = rig.client();
+    for _ in 0..64 {
+        assert!(app.open("kdewallet") >= 0);
+    }
+    assert_eq!(app.open("extra"), -1);
+    assert_eq!(app.kw::<_, Vec<String>>("wallets", &()), ["kdewallet"]);
+    assert!(rig.client().open("extra") >= 0);
 }
 
 #[test]
@@ -1221,8 +1253,6 @@ fn a_name_that_has_an_owner_is_left_to_it() {
     assert_eq!(reply.body().deserialize::<String>().unwrap(), "kdewallet");
 }
 
-// --- programs people actually have -------------------------------------------
-
 #[test]
 fn python_keyring_stores_and_reads_through_its_kwallet_backend() {
     let usable = Command::new("python3")
@@ -1330,6 +1360,10 @@ fn chromium_keeps_the_key_to_its_cookies_in_the_wallet() {
         .status()
         .is_ok_and(|status| status.success());
     if !installed {
+        assert!(
+            std::env::var_os("VAULTD_REQUIRE_INTEGRATIONS").is_none(),
+            "CI requires Chromium"
+        );
         eprintln!("skipped: chromium is not installed");
         return;
     }
@@ -1388,25 +1422,27 @@ fn chromium_keeps_the_key_to_its_cookies_in_the_wallet() {
     );
 
     // Its key is an entry of the wallet, and the browser's own: to this
-    // test it is another program's, there and not to be read.
+    // test even an exact lookup must miss it.
     let app = rig.client();
     let handle = app.open("kdewallet");
     let (folder, key) = ("Chromium Keys", "Chromium Safe Storage");
-    assert!(app.has_entry(handle, folder, key), "{first:?}");
-    assert_eq!(app.entry_type(handle, folder, key), 1);
+    assert!(!app.has_entry(handle, folder, key), "{first:?}");
+    assert_eq!(app.entry_type(handle, folder, key), 0);
     assert!(app.entries(handle, folder).is_empty());
     assert!(rig.stub.seen().is_empty(), "storing a key asks nobody");
     let stored = |rig: &mut Rig| {
-        let search = vaultd_proto::Search {
-            attrs: [("server", folder), ("user", key)]
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect(),
-            collection: None,
-        };
-        let Reply::Items(items) = rig.admin.call(Call::Search(search)).unwrap() else {
-            panic!("not items");
-        };
+        let items: Vec<_> = rig
+            .admin
+            .inventory()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .filter(|item| {
+                item.meta
+                    .as_ref()
+                    .is_some_and(|meta| vaultd_proto::is_browser_key(&meta.attrs))
+            })
+            .collect();
         assert_eq!(items.len(), 1);
         rig.admin_secret(items[0].id).unwrap()
     };
@@ -1419,4 +1455,147 @@ fn chromium_keeps_the_key_to_its_cookies_in_the_wallet() {
     assert!(second.status.success(), "{second:?}");
     assert_eq!(stored(&mut rig), made);
     assert!(rig.stub.seen().is_empty());
+}
+
+#[test]
+fn lookup_failure_does_not_report_absence_or_change_the_wallet() {
+    let rig = Rig::start("failed-search");
+    let app = rig.client();
+    let handle = app.open("kdewallet");
+    assert_eq!(app.write_password(handle, "mail", "ada", "original"), 0);
+    assert!(app.kw::<_, bool>("createFolder", &(handle, "empty", APP)));
+
+    // Make only attribute searches fail. The same daemon, handle and
+    // connection must still work when the index becomes available again.
+    let db = rusqlite::Connection::open(rig.dir.join("data/store.db")).unwrap();
+    db.execute_batch("ALTER TABLE attr_tags RENAME TO unavailable")
+        .unwrap();
+    let failed = |method, body: &(i32, &str, &str, &str)| {
+        let err = app
+            .bus
+            .call_method(Some(KWALLETD6), PATH6, Some(KWALLET), method, body)
+            .unwrap_err();
+        assert_eq!(error_name(err), "org.freedesktop.DBus.Error.Failed");
+    };
+    failed("hasEntry", &(handle, "mail", "ada", APP));
+    failed("readPassword", &(handle, "mail", "ada", APP));
+    assert_eq!(app.write_password(handle, "mail", "ada", "replacement"), -1);
+    assert!(!app.kw::<_, bool>("removeFolder", &(handle, "empty", APP)));
+    assert!(!app.kw::<_, bool>("createFolder", &(handle, "new", APP)));
+    db.execute_batch("ALTER TABLE unavailable RENAME TO attr_tags")
+        .unwrap();
+
+    assert_eq!(app.read_password(handle, "mail", "ada"), "original");
+    assert_eq!(app.folders(handle), ["empty", "mail"]);
+    // A real empty result is still a normal negative answer.
+    assert!(!app.has_entry(handle, "mail", "nobody"));
+}
+
+#[test]
+fn a_failed_audit_write_is_not_an_empty_password() {
+    let rig = Rig::start("failed-release");
+    let app = rig.client();
+    let handle = app.open("kdewallet");
+    assert_eq!(app.write_password(handle, "mail", "ada", "sample"), 0);
+    let db = rusqlite::Connection::open(rig.dir.join("data/store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_log BEFORE INSERT ON audit
+        BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;",
+    )
+    .unwrap();
+    let err = app
+        .bus
+        .call_method(
+            Some(KWALLETD6),
+            PATH6,
+            Some(KWALLET),
+            "readPassword",
+            &(handle, "mail", "ada", APP),
+        )
+        .unwrap_err();
+    assert_eq!(error_name(err), "org.freedesktop.DBus.Error.Failed");
+    db.execute_batch("DROP TRIGGER fail_log").unwrap();
+    assert_eq!(app.read_password(handle, "mail", "ada"), "sample");
+}
+
+#[test]
+fn removing_a_wallet_folder_preserves_other_records() {
+    let rig = Rig::start("review-non-wallet");
+    let app = rig.client();
+    let h = app.open("kdewallet");
+    let attrs = [("server", "mail"), ("other", "1")];
+    app.create("Server settings", &attrs, b"sample");
+    let other = [
+        ("server", "mail"),
+        ("user", "other"),
+        ("xdg:schema", "org.example.other"),
+    ];
+    app.create("Other schema", &other, b"other");
+    app.create(
+        "Legacy",
+        &[("server", "mail"), ("user", "legacy")],
+        b"legacy",
+    );
+    assert!(!app.has_entry(h, "mail", "other"));
+    assert_eq!(app.write_password(h, "mail", "ada", "test"), 0);
+    assert_eq!(app.entries(h, "mail"), ["ada", "legacy"]);
+    assert_eq!(app.search(&attrs).len(), 1);
+    let removed: bool = app.kw("removeFolder", &(h, "mail", APP));
+    assert!(removed);
+    assert_eq!(app.search(&other).len(), 1);
+    assert!(app.entries(h, "mail").is_empty());
+    assert_eq!(app.search(&attrs).len(), 1);
+}
+
+#[test]
+#[ignore = "launched from a different executable by the wallet ownership test"]
+fn other_wallet_program() {
+    let Ok(bus) = std::env::var("VAULTD_TEST_WALLET_BUS") else {
+        return;
+    };
+    let client = Client::connect(&bus);
+    let handle = client.open("kdewallet");
+    let (folder, key) = ("Chromium Keys", "Chromium Safe Storage");
+    assert!(!client.has_entry(handle, folder, key));
+    assert_eq!(client.write_password(handle, folder, key, "second"), 0);
+    assert_eq!(client.read_password(handle, folder, key), "second");
+}
+
+#[test]
+fn two_wallet_programs_can_use_the_same_safe_storage_name() {
+    let mut rig = Rig::start("two-wallet-programs");
+    let app = rig.client();
+    let handle = app.open("kdewallet");
+    let (folder, key) = ("Chromium Keys", "Chromium Safe Storage");
+    assert_eq!(app.write_password(handle, folder, key, "first"), 0);
+    let other = rig.dir.join("other-wallet-client");
+    std::fs::copy(std::env::current_exe().unwrap(), &other).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let output = loop {
+        match Command::new(&other)
+            .args([
+                "--ignored",
+                "--exact",
+                "other_wallet_program",
+                "--nocapture",
+            ])
+            .env("VAULTD_TEST_WALLET_BUS", &rig.address)
+            .output()
+        {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(app.read_password(handle, folder, key), "first");
+    assert!(rig.stub.seen().is_empty());
+    let keys = rig.admin.inventory().unwrap().unwrap();
+    assert_eq!(keys.len(), 2);
+    let owners: std::collections::BTreeSet<_> =
+        keys.into_iter().filter_map(|k| k.meta?.owner).collect();
+    assert_eq!(owners.len(), 2);
+    assert!(app.kw::<_, bool>("removeFolder", &(handle, folder, APP)));
+    assert_eq!(rig.admin.inventory().unwrap().unwrap().len(), 1);
 }

@@ -312,31 +312,35 @@ pub mod soft {
 
         /// From now on the key verifies by PIN only, and wants this one.
         pub fn set_pin(&self, pin: &str) {
-            self.state.lock().unwrap().pin = Some(pin.into());
+            self.state().pin = Some(pin.into());
         }
 
         pub fn unplug(&self, unplugged: bool) {
-            self.state.lock().unwrap().unplugged = unplugged;
+            self.state().unplugged = unplugged;
         }
 
         /// Nobody touches the key.
         pub fn ignore(&self, untouched: bool) {
-            self.state.lock().unwrap().untouched = untouched;
+            self.state().untouched = untouched;
         }
 
         /// Report these flags in what it signs.
         pub fn lie_about_flags(&self, flags: u8) {
-            self.state.lock().unwrap().flags = Some(flags);
+            self.state().flags = Some(flags);
         }
 
         /// Turns the counter back, as a clone of the key would.
         pub fn rewind(&self) {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state();
             state.counter = state.counter.saturating_sub(2);
         }
 
         pub fn requests(&self) -> u32 {
-            self.state.lock().unwrap().requests
+            self.state().requests
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().expect("software test key state poisoned")
         }
 
         fn verify_user(state: &State, pin: Option<&Secret>) -> Result<(), TokenError> {
@@ -362,7 +366,7 @@ pub mod soft {
             progress: &mut dyn FnMut(Progress),
             _stop: &dyn Fn() -> bool,
         ) -> Result<TokenEvent, TokenError> {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state();
             state.requests += 1;
             if state.unplugged {
                 progress(Progress::Insert);

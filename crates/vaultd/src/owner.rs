@@ -46,6 +46,12 @@ impl Readers {
     /// Starts `count` of them. Has to be called while this thread is the
     /// only one and still holds the two capabilities.
     pub fn start(uid: u32, gid: u32, count: usize) -> io::Result<Readers> {
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "at least one reader is required",
+            ));
+        }
         let (jobs, queue) = mpsc::channel::<Job>();
         let queue = Arc::new(Mutex::new(queue));
         let (ready, started) = mpsc::channel();
@@ -215,6 +221,13 @@ pub fn powerless() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_pool_is_rejected_before_starting_any_threads() {
+        assert!(
+            matches!(Readers::start(0, 0, 0), Err(err) if err.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
 
     #[test]
     fn a_thread_that_gave_up_is_powerless_and_its_threads_are() {

@@ -2,13 +2,37 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::io::IsTerminal;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::OnceLock;
 
 use vaultd_proto::shown;
 use vaultd_proto::{
     AuditEntry, ConsentInfo, GrantInfo, Id, KeyUse, ObjectMatch, SubjectMatch, SubjectSummary,
 };
+
+pub fn json(value: &impl serde::Serialize) -> crate::session::Result<()> {
+    let data = serde_json::to_string(value)
+        .map_err(|_| crate::session::Failure::new("cannot encode result"))?;
+    writeln!(io::stdout().lock(), "{data}")?;
+    Ok(())
+}
+
+pub fn structured() -> bool {
+    crate::interaction::options().json
+}
+
+pub fn confirm(question: &str) -> io::Result<bool> {
+    let tty = crate::interaction::terminal()?;
+    ask(question, io::BufReader::new(tty.try_clone()?), tty)
+}
+
+fn ask(question: &str, mut input: impl BufRead, mut output: impl Write) -> io::Result<bool> {
+    write!(output, "{question} [y/N] ")?;
+    output.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
+}
 
 /// Number of id digits shown in tables. Commands accept any unique prefix.
 const SHORT: usize = 12;
@@ -17,6 +41,39 @@ const SHORT: usize = 12;
 /// [`shown::short`] cuts them.
 pub fn short(id: impl ToString) -> String {
     id.to_string().chars().take(SHORT).collect()
+}
+
+/// Use the shortest unambiguous prefix of at least twelve digits. Only
+/// adjacent IDs in sorted order can force a longer prefix.
+pub fn identifiers(ids: impl IntoIterator<Item = Id>) -> BTreeMap<Id, String> {
+    let mut ids = ids.into_iter().collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut labels = ids
+        .iter()
+        .map(|id| (*id, short(id)))
+        .collect::<BTreeMap<_, _>>();
+    for pair in ids.windows(2) {
+        let [a, b] = [pair[0], pair[1]];
+        if a.0[..6] != b.0[..6] {
+            continue;
+        }
+        let (one, two) = (a.to_string(), b.to_string());
+        let length = one
+            .bytes()
+            .zip(two.bytes())
+            .take_while(|(a, b)| a == b)
+            .count()
+            + 1;
+        for (id, text) in [(a, one), (b, two)] {
+            if let Some(label) = labels.get_mut(&id)
+                && length > label.len()
+            {
+                *label = text[..length].to_string();
+            }
+        }
+    }
+    labels
 }
 
 /// `UserBinary` → `user-binary`, the spelling the protocol and policy use.
@@ -32,6 +89,10 @@ pub fn word(value: impl Debug) -> String {
 }
 
 /// A time with the date in full: `2026-12-05 10:58:06`.
+pub fn time_zone(ts: i64) -> String {
+    strftime(ts, c"%Y-%m-%d %H:%M:%S %z")
+}
+
 pub fn time(ts: i64) -> String {
     strftime(ts, c"%Y-%m-%d %H:%M:%S")
 }
@@ -59,22 +120,51 @@ fn strftime(ts: i64, format: &std::ffi::CStr) -> String {
     String::from_utf8_lossy(&buf[..written]).into_owned()
 }
 
-/// Text from the store, fit to print. Paths, labels and names are chosen
-/// by the programs they belong to, and a terminal acts on control
-/// characters: a name could otherwise wipe the line above it or write one
-/// of its own, right where the user is about to type the password. Those
-/// characters, and the ones that reorder text, come out as `?`.
+/// Escape untrusted input before measurement. Keep machine and raw output separate.
 pub fn plain(text: &str) -> String {
-    let reorders = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    text.chars()
-        .map(|c| {
-            if c.is_control() || reorders(c) {
-                '?'
-            } else {
-                c
-            }
-        })
-        .collect()
+    let mut out = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_graphic() && ch != '\\' || ch == ' ' {
+            out.push(ch)
+        } else {
+            out.extend(ch.escape_default())
+        }
+    }
+    out
+}
+
+fn columns() -> usize {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: size points to a writable winsize for the duration of ioctl.
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } == 0
+        && size.ws_col >= 24
+    {
+        usize::from(size.ws_col)
+    } else {
+        if std::io::stdout().is_terminal() {
+            80
+        } else {
+            usize::MAX
+        }
+    }
+}
+
+fn wrapped(label: &str, width: usize, value: &str, columns: usize) {
+    let step = columns.saturating_sub(width + 2).max(1);
+    let value = plain(value);
+    if value.is_empty() {
+        println!("{label}");
+        return;
+    }
+    for (i, line) in value.as_bytes().chunks(step).enumerate() {
+        let key = if i == 0 { label } else { "" };
+        println!("{:width$}  {}", key, String::from_utf8_lossy(line));
+    }
 }
 
 /// The few styles the output uses. Each is applied only on a terminal.
@@ -95,7 +185,7 @@ fn wants_colour(terminal: bool) -> bool {
     terminal && !set("NO_COLOR") && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
-fn colour_out() -> bool {
+pub(super) fn colour_out() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| wants_colour(std::io::stdout().is_terminal()))
 }
@@ -125,25 +215,20 @@ pub fn paint(paint: Paint, text: &str) -> String {
     styled(colour_out(), paint, text)
 }
 
-/// Prints an error the way every command does: `vaultctl: message`.
+/// Keep an error on one line even if the message contains control characters.
 pub fn error(message: &str) {
     let on = colour_err();
     eprintln!(
         "{} {}",
-        styled(on, Paint::Red, &styled(on, Paint::Bold, "vaultctl:")),
+        styled(on, Paint::Red, &styled(on, Paint::Bold, "error:")),
         plain(message)
     );
 }
 
-/// Prints a hint after a command that worked, on standard error so that
-/// standard output stays empty: `vaultctl: message`.
+/// Reserve warnings for conditions that require attention.
 pub fn note(message: &str) {
     let on = colour_err();
-    eprintln!(
-        "{} {}",
-        styled(on, Paint::Bold, "vaultctl:"),
-        plain(message)
-    );
+    eprintln!("{} {}", styled(on, Paint::Bold, "warning:"), plain(message));
 }
 
 pub use vaultd_proto::os_error;
@@ -155,7 +240,7 @@ pub fn error_lines(message: &str) {
     let lines: Vec<String> = message.lines().map(plain).collect();
     eprintln!(
         "{} {}",
-        styled(on, Paint::Red, &styled(on, Paint::Bold, "vaultctl:")),
+        styled(on, Paint::Red, &styled(on, Paint::Bold, "error:")),
         lines.join("\n")
     );
 }
@@ -172,7 +257,7 @@ fn tint(header: &str, cell: &str) -> Option<Paint> {
         },
         "OUTCOME" => match cell {
             "ok" => Some(Paint::Green),
-            "denied" | "wrong" => Some(Paint::Red),
+            "denied" | "failed" | "wrong" => Some(Paint::Red),
             "refused" | "asked" => Some(Paint::Yellow),
             _ => None,
         },
@@ -205,9 +290,8 @@ pub fn table(headers: &[&str], rows: &[Vec<String>], none: &str) {
 }
 
 /// The same for cells made of parts in different styles.
-pub fn table_parts(headers: &[&str], rows: &[Vec<Vec<Part>>], none: &str) {
+pub fn table_parts(headers: &[&str], rows: &[Vec<Vec<Part>>], _none: &str) {
     if rows.is_empty() {
-        println!("{}", paint(Paint::Dim, none));
         return;
     }
     let rows: Vec<Vec<Vec<Part>>> = rows
@@ -233,10 +317,44 @@ pub fn table_parts(headers: &[&str], rows: &[Vec<Vec<Part>>], none: &str) {
             *width = (*width).max(len(cell));
         }
     }
+    let width = columns();
+    if widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1) > width {
+        let label_width = headers.iter().map(|h| h.len()).max().unwrap_or(0);
+        for (i, row) in rows.iter().enumerate() {
+            if i != 0 {
+                println!()
+            }
+            for (name, cell) in headers.iter().zip(row) {
+                let value = cell
+                    .iter()
+                    .map(|(text, _)| text.as_str())
+                    .collect::<String>();
+                if value.is_empty() {
+                    continue;
+                }
+                let step = width.saturating_sub(label_width + 2).max(1);
+                for (n, part) in value.as_bytes().chunks(step).enumerate() {
+                    println!(
+                        "{:label_width$}  {}",
+                        if n == 0 { *name } else { "" },
+                        String::from_utf8_lossy(part)
+                    );
+                }
+            }
+        }
+        return;
+    }
     // Padding is counted on the bare text and the style goes on after.
     let line = |cells: &[Vec<Part>]| {
         let mut out = String::new();
         for (index, cell) in cells.iter().enumerate() {
+            let numeric = matches!(
+                headers[index],
+                "ITEMS" | "GRANTS" | "USES" | "RELEASES" | "DENIED" | "CREATED" | "UPDATES"
+            );
+            if numeric {
+                out.push_str(&" ".repeat(widths[index] - len(cell)))
+            }
             for (text, style) in cell {
                 match style {
                     Some(style) => out.push_str(&paint(*style, text)),
@@ -244,7 +362,11 @@ pub fn table_parts(headers: &[&str], rows: &[Vec<Vec<Part>>], none: &str) {
                 }
             }
             if index + 1 < cells.len() {
-                let pad = widths[index] - len(cell) + 2;
+                let pad = if numeric {
+                    2
+                } else {
+                    widths[index] - len(cell) + 2
+                };
                 out.push_str(&" ".repeat(pad));
             }
         }
@@ -263,7 +385,13 @@ pub fn table_parts(headers: &[&str], rows: &[Vec<Vec<Part>>], none: &str) {
 /// Prints `name: value` pairs with the values aligned.
 pub fn fields(pairs: &[(&str, String)]) {
     let width = pairs.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
-    fields_at(pairs, width);
+    for (name, value) in pairs {
+        let mut label = name.to_string();
+        if let Some(first) = label.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        wrapped(&label, width - 1, value, columns())
+    }
 }
 
 /// Where the values of an import report start: after `skipped: `.
@@ -397,7 +525,7 @@ fn relayer(info: &ConsentInfo) -> Option<String> {
     Some(file_name(relayer).to_owned())
 }
 
-fn wanted(info: &ConsentInfo) -> String {
+pub fn wanted(info: &ConsentInfo) -> String {
     if info.unlock {
         return "unlock".to_owned();
     }
@@ -546,7 +674,7 @@ fn audit_row(entry: &AuditEntry, labels: &BTreeMap<Id, String>, verbose: bool) -
             };
             format!("{path} (pid {})", subject.pid)
         }
-        Some(subject) => program(subject),
+        Some(_) => vaultd_proto::application::actor_name(&entry.record),
     };
     let when = if verbose {
         time(entry.ts)
@@ -719,6 +847,18 @@ mod tests {
     }
 
     #[test]
+    fn colliding_ids_grow_only_as_far_as_needed() {
+        let a = Id([0; 16]);
+        let mut b = a;
+        b.0[6] = 1;
+        let c = Id([1; 16]);
+        let labels = identifiers([b, c, a, a]);
+        assert_eq!(labels[&a], "00000000000000");
+        assert_eq!(labels[&b], "00000000000001");
+        assert_eq!(labels[&c], "010101010101");
+    }
+
+    #[test]
     fn os_errors_lose_their_number() {
         let missing = std::io::Error::from_raw_os_error(libc::ENOENT);
         assert_eq!(os_error(&missing), "no such file");
@@ -729,11 +869,32 @@ mod tests {
     #[test]
     fn what_the_store_holds_cannot_drive_the_terminal() {
         assert_eq!(plain("GitHub token"), "GitHub token");
-        assert_eq!(plain("naïve ключ 鍵"), "naïve ключ 鍵");
+        assert_eq!(
+            plain("naïve ключ 鍵"),
+            r"na\u{ef}ve \u{43a}\u{43b}\u{44e}\u{447} \u{9375}"
+        );
         assert_eq!(
             plain("x\x1b[1A\x1b[2Kpassword: \r\n\x07"),
-            "x?[1A?[2Kpassword: ???"
+            r"x\u{1b}[1A\u{1b}[2Kpassword: \r\n\u{7}"
         );
-        assert_eq!(plain("a\u{202e}b\u{200b}c\u{feff}"), "a?b?c?");
+        assert_eq!(
+            plain("a\u{202e}b\u{200b}c\u{feff}"),
+            r"a\u{202e}b\u{200b}c\u{feff}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod confirmation {
+    use super::*;
+
+    #[test]
+    fn an_unwritten_question_cannot_consume_an_answer() {
+        let mut answer = &b"yes\n"[..];
+        let error = ask("Proceed?", &mut answer, &mut [0u8; 1][..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(answer, b"yes\n");
+        assert!(!ask("Proceed?", io::empty(), io::sink()).unwrap());
+        assert!(ask("Proceed?", answer, io::sink()).unwrap());
     }
 }

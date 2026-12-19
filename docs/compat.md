@@ -129,6 +129,17 @@ Test: `another_programs_item_is_locked_until_the_user_agrees`.
 
 ### Chromium and Google Chrome
 
+**Application ownership in this tree.** Vaultd scopes the v1 and v2
+libsecret Safe Storage schemas to the caller. Separate identifiable
+executables can use the same attributes. Shared generic Electron runtimes
+lack a persistent identity. On KWallet, vaultd reserves the exact pairs
+`Chromium Keys` / `Chromium Safe Storage`, `Chrome Keys` / `Chrome Safe Storage`
+and `Brave Keys` / `Brave Safe Storage`. The process identity determines
+ownership. Changing the display label cannot give another app access.
+Tests cover distinct executables, matching attributes and locked discovery
+on both routes. Other folder and key conventions need separate review.
+The browser observations below describe earlier live compatibility tests.
+
 On first start, both browsers create their "Safe Storage" key in the
 store, and on every later start they read it without a prompt. They
 write cookies in the `v11` format, which is encrypted with that key, and
@@ -174,6 +185,10 @@ the proxy's sandbox, so the item belongs to `flatpak app.ilo.browser`. A
 second run read it without a prompt.
 
 ### Flatpak apps through the portal
+
+When the portal loses permission to read an existing assigned key, vaultd
+returns an error and preserves the key. An unidentifiable caller cannot
+create another one. See [application ownership](guide.md#check-application-ownership).
 
 A sandboxed program that calls
 `org.freedesktop.portal.Secret.RetrieveSecret` gets 64 bytes, and the
@@ -227,6 +242,16 @@ use.
 
 ### Programs that use KWallet's interface
 
+An entry needs both `server` and `user` and either the QtKeychain schema
+or no schema. This applies to folder listing, exact searches, renaming
+and removal. A connected personal credential can answer a read without
+becoming a member of the folder.
+
+Folder removal is best effort. It skips inaccessible or changed entries
+and returns false if any discovered entry remains or exceeds the batch
+limit. Successful deletions stay in effect. Other applications' private
+keys are outside the caller's folder view.
+
 To serve these programs, start the front end with `--kwallet`:
 
 ```sh
@@ -239,6 +264,10 @@ vault-session --kwallet
 - Chromium 158, started with `--password-store=kwallet6`, stores its key
   in the folder `Chromium Keys` without a prompt, and a second start
   reads the same key.
+
+A missing password returns the usual empty string. If the store cannot
+complete the lookup or record the read in the audit log, `readPassword`
+returns a D-Bus error. Treat that as a failed read and retry later.
 
 No KDE program was tested against this interface, and the interface was
 not tested in a Plasma session.

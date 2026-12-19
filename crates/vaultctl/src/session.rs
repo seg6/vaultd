@@ -18,28 +18,90 @@ pub type Result<T> = std::result::Result<T, Failure>;
 
 /// What the user is told when a command cannot be carried out.
 #[derive(Debug)]
-pub struct Failure(pub String);
+pub struct Failure {
+    pub message: String,
+    pub kind: FailureKind,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FailureKind {
+    Operation,
+    Usage,
+    Approval,
+    Admin,
+    Server(ErrorCode),
+}
+
+impl FailureKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Operation => "operation_failed",
+            Self::Usage => "usage",
+            Self::Approval => "auth_required",
+            Self::Admin => "admin_required",
+            Self::Server(code) => match code {
+                ErrorCode::Locked => "locked",
+                ErrorCode::NeedsConsent => "auth_required",
+                ErrorCode::Denied => "denied",
+                ErrorCode::NotFound => "not_found",
+                ErrorCode::Exists => "exists",
+                ErrorCode::Invalid => "invalid",
+                ErrorCode::RateLimited => "rate_limited",
+                ErrorCode::Unsupported => "unsupported",
+                ErrorCode::Internal => "internal",
+            },
+        }
+    }
+}
 
 impl Failure {
-    pub fn new(msg: impl Into<String>) -> Failure {
-        Failure(msg.into())
+    pub fn message(msg: String) -> Self {
+        Self::with_kind(msg, FailureKind::Operation)
+    }
+
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self::message(msg.into())
+    }
+
+    pub fn usage(msg: impl Into<String>) -> Self {
+        Self::with_kind(msg.into(), FailureKind::Usage)
+    }
+
+    fn approval() -> Self {
+        Self::with_kind("Vault approval required.".into(), FailureKind::Approval)
+    }
+
+    fn with_kind(message: String, kind: FailureKind) -> Self {
+        Self {
+            message,
+            kind,
+            notes: Vec::new(),
+        }
     }
 }
 
 impl From<ClientError> for Failure {
     fn from(err: ClientError) -> Self {
-        Failure(err.to_string())
+        let kind = match &err {
+            ClientError::Server(body) => FailureKind::Server(body.code),
+            _ => FailureKind::Operation,
+        };
+        Self::with_kind(err.to_string(), kind)
     }
 }
 
 impl From<io::Error> for Failure {
     fn from(err: io::Error) -> Self {
-        Failure(err.to_string())
+        Self::new(err.to_string())
     }
 }
 
 pub struct Session {
     client: Client,
+    pub custom_target: bool,
+    pub purpose: &'static str,
+    unlocked_here: bool,
     pub hello: HelloReply,
     password_fd: Option<i32>,
     /// How many lines were read from the descriptor so far.
@@ -105,9 +167,9 @@ fn end_prompt_line() {
 /// Why `what` could not be read from the terminal.
 fn unreadable(what: &str, err: &io::Error) -> Failure {
     if err.kind() == io::ErrorKind::UnexpectedEof {
-        Failure(format!("no {what} read (end of input)"))
+        Failure::message(format!("no {what} read (end of input)"))
     } else {
-        Failure(format!(
+        Failure::message(format!(
             "cannot read the {what}: {}",
             crate::output::os_error(err)
         ))
@@ -116,50 +178,65 @@ fn unreadable(what: &str, err: &io::Error) -> Failure {
 
 impl Session {
     pub fn connect(socket: &Path, password_fd: Option<i32>) -> Result<Session> {
+        Self::probe(socket, password_fd)?.ok_or_else(|| {
+            Failure::message(format!(
+                "vaultd is not running at {}. Run `vaultctl doctor` for details.",
+                socket.display()
+            ))
+        })
+    }
+
+    pub fn probe(socket: &Path, password_fd: Option<i32>) -> Result<Option<Self>> {
         // Before anything is opened here: a number that is not open now
         // would later be a descriptor of this program's own.
         if let Some(fd) = password_fd {
             // SAFETY: F_GETFD only reports whether the descriptor is open.
             if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-                return Err(Failure(format!("file descriptor {fd} is not open")));
+                return Err(Failure::message(format!(
+                    "file descriptor {fd} is not open"
+                )));
             }
         }
-        let (client, hello) = Client::connect(socket, "vaultctl").map_err(|err| match err {
-            ClientError::Io(io)
+        let (client, hello) = match Client::connect(socket, "vaultctl") {
+            Ok(pair) => pair,
+            Err(ClientError::Io(io))
                 if matches!(io.raw_os_error(), Some(libc::ENOENT | libc::ECONNREFUSED)) =>
             {
-                Failure(format!(
-                    "vaultd is not running at {}. Run `vaultctl doctor` for details.",
-                    socket.display()
-                ))
+                return Ok(None);
             }
-            ClientError::Io(io) => Failure(format!(
-                "cannot connect to vaultd at {}: {}. Run `vaultctl doctor` for details.",
-                socket.display(),
-                crate::output::os_error(&io)
-            )),
-            other => other.into(),
-        })?;
-        Ok(Session {
+            Err(ClientError::Io(io)) => {
+                return Err(Failure::message(format!(
+                    "cannot connect to vaultd at {}: {}. Run `vaultctl doctor` for details.",
+                    socket.display(),
+                    crate::output::os_error(&io)
+                )));
+            }
+            Err(other) => return Err(other.into()),
+        };
+        Ok(Some(Session {
             client,
+            custom_target: true,
+            purpose: "approve this operation",
+            unlocked_here: false,
             hello,
             password_fd,
             lines_read: 0,
             elevated: false,
             presented: None,
-        })
+        }))
     }
 
     /// A password or code, from the next line of the configured descriptor
     /// or typed at the terminal.
     pub fn password(&mut self, prompt: &str) -> Result<Secret> {
         if let Some(fd) = self.password_fd {
-            let line = read_line(fd)
-                .map_err(|err| Failure(format!("cannot read file descriptor {fd}: {err}")))?;
+            let line = read_line(fd).map_err(|err| {
+                Failure::message(format!("cannot read file descriptor {fd}: {err}"))
+            })?;
             self.lines_read += 1;
             if line.is_empty() {
                 let what = prompt.to_lowercase();
-                return Err(Failure(match self.lines_read {
+                return Err(Failure::message(match self.lines_read {
                     1 => format!("file descriptor {fd} has no {what} on it"),
                     nth => format!(
                         "file descriptor {fd} has no {what} on it. Each prompt reads the \
@@ -169,10 +246,13 @@ impl Session {
             }
             return Ok(Secret::new(line));
         }
+        if crate::interaction::options().no_input {
+            return Err(Failure::approval());
+        }
         let what = prompt.to_lowercase();
-        let typed = rpassword::prompt_password(format!("{prompt}: ")).map_err(|err| {
+        let typed = crate::interaction::password(&format!("{prompt}: ")).map_err(|err| {
             if no_terminal(&err) {
-                return Failure(format!(
+                return Failure::message(format!(
                     "no terminal to ask for the {what} on. Pass it with --password-fd."
                 ));
             }
@@ -186,24 +266,72 @@ impl Session {
 
     /// A new password. Asked twice on a terminal.
     pub fn new_password(&mut self, prompt: &str) -> Result<Secret> {
-        let first = self.password(prompt)?;
-        if self.password_fd.is_none() {
-            let second = self.password("Repeat it")?;
-            if first.expose() != second.expose() {
-                return Err(Failure::new("the two entries do not match"));
+        loop {
+            let first = self.password(prompt)?;
+            if self.password_fd.is_none()
+                && first.expose() != self.password("Confirm vault password")?.expose()
+            {
+                crate::interaction::prompt("Passwords differ. Try again.")?;
+                continue;
             }
+            if first.is_empty() {
+                return Err(Failure::new("the password cannot be empty"));
+            }
+            return Ok(first);
         }
-        if first.is_empty() {
-            return Err(Failure::new("the password cannot be empty"));
+    }
+
+    pub fn require_admin(&self, operation: &str, suggest: bool) -> Result<()> {
+        if self.hello.mode == vaultd_proto::Mode::System && !self.hello.admin {
+            let mut reason = Failure::with_kind(
+                format!("{operation} requires administrator approval in system mode"),
+                FailureKind::Admin,
+            );
+            if suggest
+                && operation.starts_with("key ")
+                && operation
+                    .trim_end_matches(" --recovery")
+                    .split(' ')
+                    .skip(2)
+                    .all(|arg| !arg.starts_with('-') && !arg.is_empty())
+                && operation.trim_end_matches(" --recovery").split(' ').count() <= 3
+                && operation
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
+            {
+                reason.notes.push(format!(
+                    "sudo vaultctl --owner {} {operation}",
+                    crate::installation::uid()
+                ));
+            }
+            return Err(reason);
         }
-        Ok(first)
+        Ok(())
+    }
+
+    pub fn supplied(&self) -> bool {
+        self.password_fd.is_some()
+    }
+
+    pub fn opened_here(&self) -> bool {
+        self.unlocked_here
+    }
+
+    pub fn revision(&mut self) -> Result<u64> {
+        match self.call(Call::Revision)? {
+            Reply::Revision(n) => Ok(n),
+            other => Err(vaultd_proto::client::unexpected(&other).into()),
+        }
     }
 
     /// A secret to store: all of standard input when it is piped, otherwise
     /// typed without echo.
     pub fn secret_to_store(&self) -> Result<Secret> {
         if io::stdin().is_terminal() {
-            let typed = rpassword::prompt_password("Secret: ").map_err(|err| {
+            if crate::interaction::options().no_input {
+                return Err(Failure::new("pipe the secret on standard input"));
+            }
+            let typed = crate::interaction::password("Secret: ").map_err(|err| {
                 if no_terminal(&err) {
                     return Failure::new(
                         "no terminal to type the secret on. Pipe it in on standard input.",
@@ -228,7 +356,7 @@ impl Session {
         }
         if len == bytes.len() {
             bytes.zeroize();
-            return Err(Failure("the secret is too large to store".into()));
+            return Err(Failure::message("the secret is too large to store".into()));
         }
         bytes.truncate(len);
         if bytes.last() == Some(&b'\n') {
@@ -237,7 +365,43 @@ impl Session {
         Ok(Secret::new(bytes))
     }
 
+    /// Keep a pending request alive when opening the store reveals a touch rule.
+    pub fn answer_password(
+        &mut self,
+        answer: vaultd_proto::AnswerConsent,
+    ) -> Result<Option<Reply>> {
+        match self.client.call(Call::AnswerConsent(answer)) {
+            Err(ClientError::Server(body))
+                if body.code == ErrorCode::NeedsConsent && body.level == Some(Level::Touch) =>
+            {
+                Ok(None)
+            }
+            other => Ok(Some(other?)),
+        }
+    }
+
     /// One call, exactly as given.
+    pub fn inventory(&mut self) -> Result<Vec<vaultd_proto::ItemRef>> {
+        for _ in 0..3 {
+            if let Some(items) = self.client.inventory()? {
+                return Ok(items);
+            }
+        }
+        Err(Failure::message(
+            "The inventory changed during the scan. Retry when writes finish.".into(),
+        ))
+    }
+
+    pub fn recovery_change(&mut self, call: Call) -> Result<Reply> {
+        self.client.call(call).map_err(|error| match error {
+            ClientError::Server(_) => error.into(),
+            _ => Failure::new(
+                "connection lost. Recovery change outcome unknown. Check the vault and \
+                 rotate the code while another credential works",
+            ),
+        })
+    }
+
     pub fn call(&mut self, call: Call) -> Result<Reply> {
         Ok(self.client.call(call)?)
     }
@@ -253,24 +417,36 @@ impl Session {
     /// most once per run. Where the store takes a security key for consent,
     /// the password only unlocks it, and a touch is asked for after.
     pub fn elevate(&mut self) -> Result<()> {
-        if self.elevated {
+        self.authenticate(false)
+    }
+
+    fn authenticate(&mut self, require_password: bool) -> Result<()> {
+        if self.elevated && (!require_password || self.presented.is_some()) {
             return Ok(());
         }
         let status = match self.call(Call::Status)? {
             Reply::Status(status) => status,
             _ => return Err(Failure::new("vaultd sent an unexpected reply")),
         };
-        if status.state == StoreState::Unlocked && status.touch {
+        if status.state == StoreState::Uninitialised {
+            return Err(Failure::new("vault is not initialized. Run vaultctl init"));
+        }
+        if !require_password && status.state == StoreState::Unlocked && status.touch {
             self.touch_key()?;
             return Ok(());
         }
-        let password = self.password("Password")?;
+        let password = self.password(if status.state == StoreState::Locked {
+            "Vault password to unlock"
+        } else {
+            "Vault password"
+        })?;
         match self.client.call(Call::Authenticate(Authenticate {
             password: copy(&password),
         })) {
             Ok(_) => self.elevated = true,
             Err(ClientError::Server(body)) if body.code == ErrorCode::Locked => {
                 self.unlock(Credential::Password(copy(&password)))?;
+                self.unlocked_here = true;
                 // The store was locked, so whether it takes a key was not
                 // known until now.
                 if let Reply::Status(status) = self.call(Call::Status)?
@@ -282,7 +458,15 @@ impl Session {
             Err(ClientError::Server(body))
                 if body.code == ErrorCode::NeedsConsent && body.level == Some(Level::Touch) =>
             {
+                // Authenticate rejects a password without checking it when
+                // consent requires a key. Unlock checks it even when open.
+                if require_password {
+                    self.unlock(Credential::Password(copy(&password)))?;
+                }
                 self.touch_key()?;
+                if !require_password {
+                    return Ok(());
+                }
             }
             Err(err) => return Err(err.into()),
         }
@@ -299,8 +483,13 @@ impl Session {
         mut take: impl FnMut(Reply) -> Option<T>,
     ) -> Result<T> {
         let mut pin: Option<Secret> = None;
-        for _ in 0..4 {
-            eprintln!("{say}");
+        for attempt in 0..4 {
+            if crate::interaction::options().no_input {
+                return Err(Failure::approval());
+            }
+            if !self.supplied() || std::io::stderr().is_terminal() {
+                crate::interaction::prompt(say)?;
+            }
             match self.client.call(make(pin.as_ref().map(copy))) {
                 Ok(reply) => {
                     return take(reply)
@@ -314,9 +503,18 @@ impl Session {
                 ) =>
                 {
                     if pin.is_some() || !matches!(why, TokenError::PinRequired) {
-                        eprintln!("vaultctl: {why}");
+                        if self.password_fd.is_some() {
+                            return Err(Failure::message(why.to_string()));
+                        }
+                        crate::interaction::prompt(&why.to_string())?;
                     }
                     pin = Some(self.password("Security key PIN")?);
+                }
+                Err(ClientError::Server(ErrorBody {
+                    token: Some(TokenError::NoMatch),
+                    ..
+                })) if attempt < 3 && self.password_fd.is_none() => {
+                    crate::interaction::confirm("Verification failed. Try again?")?;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -327,7 +525,7 @@ impl Session {
     /// Proves presence with a touch of one of the store's keys.
     pub fn touch_key(&mut self) -> Result<KeyInfo> {
         let key = self.with_key(
-            "Touch your security key.",
+            &format!("Touch your security key to {}.", self.purpose),
             |pin| Call::AuthenticateKey(AuthenticateKey { pin }),
             |reply| match reply {
                 Reply::Key(key) => Some(key),
@@ -341,7 +539,7 @@ impl Session {
     /// Unlocks with a touch of one of the store's keys.
     pub fn unlock_key(&mut self) -> Result<()> {
         self.with_key(
-            "Touch your security key.",
+            "Touch your security key to unlock the vault.",
             |pin| {
                 Call::Unlock(Unlock {
                     credential: Credential::Key(KeyPin { pin }),
@@ -366,11 +564,11 @@ impl Session {
 
     /// The store password, asking for it if it was not presented yet.
     pub fn store_password(&mut self) -> Result<Secret> {
-        self.elevate()?;
-        match &self.presented {
-            Some(password) => Ok(copy(password)),
-            None => self.password("Password"),
-        }
+        self.authenticate(true)?;
+        self.presented
+            .as_ref()
+            .map(copy)
+            .ok_or_else(|| Failure::new("store password was not verified"))
     }
 
     /// A call that needs the password presented a moment ago, which
@@ -387,14 +585,14 @@ impl Session {
                 if body.code == ErrorCode::NeedsConsent && body.level == Some(Level::Touch) =>
             {
                 self.touch_key().map_err(|failure| {
-                    ClientError::Server(ErrorBody::new(ErrorCode::Denied, failure.0))
+                    ClientError::Server(ErrorBody::new(ErrorCode::Denied, failure.message))
                 })?;
                 self.client.call_with_fd(make(), file)
             }
-            Err(ClientError::Server(body))
-                if body.code == ErrorCode::NeedsConsent && self.presented.is_some() =>
-            {
-                let password = self.presented.as_ref().map(copy).expect("checked above");
+            Err(ClientError::Server(body)) if body.code == ErrorCode::NeedsConsent => {
+                let Some(password) = self.presented.as_ref().map(copy) else {
+                    return Err(ClientError::Server(body));
+                };
                 self.client
                     .call(Call::Authenticate(Authenticate { password }))?;
                 self.client.call_with_fd(make(), file)

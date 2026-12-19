@@ -29,6 +29,9 @@ pub struct Envelope {
     /// installed with vaultd may pass it on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_app: Option<String>,
+    /// Bus ownership observed by the front end, for attribution only.
+    #[serde(default)]
+    pub portal_owner: bool,
     #[serde(flatten)]
     pub call: Call,
 }
@@ -51,10 +54,14 @@ pub enum Outcome {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
 pub enum Call {
+    Desktop(DesktopCall),
     Hello(Hello),
     Confirm(Confirm),
     Status,
     Whoami,
+    Preview(Preview),
+    Revision,
+    AuditPage(AuditQuery),
     Init(Init),
     Unlock(Unlock),
     Lock,
@@ -69,6 +76,19 @@ pub enum Call {
     DeleteCollection(ById),
     SetAlias(SetAlias),
     Search(Search),
+    Inventory(InventoryQuery),
+    ReplaceRegistry(CreateItem),
+    UpdateIfCurrent {
+        update: UpdateItem,
+        revision: u64,
+    },
+    DeleteIfCurrent(ItemRevision),
+    WalletEntries(Search),
+    Lookup(LookupCall),
+    CreatePersonal(CreateItem),
+    EditPersonal(EditPersonal),
+    DeletePersonal(PersonalTarget),
+    RevealPersonal(PersonalTarget),
     ListItems(ListItems),
     GetItem(ById),
     CreateItem(CreateItem),
@@ -80,6 +100,16 @@ pub enum Call {
     ListGrants,
     RevokeGrant(ById),
     AddGrant(AddGrant),
+    ReviewGrant {
+        exe: String,
+    },
+    GrantIfCurrent {
+        grant: AddGrant,
+        revision: u64,
+        subject: SubjectMatch,
+        assign: bool,
+    },
+    ApproveUpdate(ApproveUpdate),
     GetPolicy,
     SetPolicy(SetPolicy),
     AuditTail(AuditTail),
@@ -109,6 +139,7 @@ impl Call {
     /// Method name as it appears on the wire and in the audit log.
     pub fn name(&self) -> &'static str {
         match self {
+            Call::Desktop(_) => "Desktop",
             Call::Check => "Check",
             Call::Export(_) => "Export",
             Call::Import(_) => "Import",
@@ -122,6 +153,9 @@ impl Call {
             Call::Hello(_) => "Hello",
             Call::Confirm(_) => "Confirm",
             Call::Status => "Status",
+            Call::Preview(_) => "Preview",
+            Call::Revision => "Revision",
+            Call::AuditPage(_) => "AuditPage",
             Call::Whoami => "Whoami",
             Call::Init(_) => "Init",
             Call::Unlock(_) => "Unlock",
@@ -135,6 +169,16 @@ impl Call {
             Call::DeleteCollection(_) => "DeleteCollection",
             Call::SetAlias(_) => "SetAlias",
             Call::Search(_) => "Search",
+            Call::Inventory(_) => "Inventory",
+            Call::ReplaceRegistry(_) => "ReplaceRegistry",
+            Call::UpdateIfCurrent { .. } => "UpdateIfCurrent",
+            Call::DeleteIfCurrent(_) => "DeleteIfCurrent",
+            Call::WalletEntries(_) => "WalletEntries",
+            Call::Lookup(_) => "Lookup",
+            Call::CreatePersonal(_) => "CreatePersonal",
+            Call::EditPersonal(_) => "EditPersonal",
+            Call::DeletePersonal(_) => "DeletePersonal",
+            Call::RevealPersonal(_) => "RevealPersonal",
             Call::ListItems(_) => "ListItems",
             Call::GetItem(_) => "GetItem",
             Call::CreateItem(_) => "CreateItem",
@@ -145,6 +189,9 @@ impl Call {
             Call::ListGrants => "ListGrants",
             Call::RevokeGrant(_) => "RevokeGrant",
             Call::AddGrant(_) => "AddGrant",
+            Call::ReviewGrant { .. } => "ReviewGrant",
+            Call::GrantIfCurrent { .. } => "GrantIfCurrent",
+            Call::ApproveUpdate(_) => "ApproveUpdate",
             Call::GetPolicy => "GetPolicy",
             Call::SetPolicy(_) => "SetPolicy",
             Call::AuditTail(_) => "AuditTail",
@@ -160,23 +207,31 @@ impl Call {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub enum Reply {
+    Desktop(Option<DesktopStatus>),
     Done,
     Hello(HelloReply),
     Status(StatusReply),
     Whoami(SubjectSummary),
+    Preview(AccessPreview),
+    Revision(u64),
+    AuditPage(AuditPage),
     Init(InitReply),
     /// The new recovery code, as [`InitReply::recovery_code`]: shown once.
     RecoveryCode(String),
     Collections(Vec<CollectionInfo>),
     Collection(CollectionInfo),
     Items(Vec<ItemRef>),
+    Inventory(InventoryPage),
+    InventoryChanged,
+    Lookups(LookupStatus),
     Item(ItemRef),
     Access(AccessReply),
     Secret(SecretReply),
     Grants(Vec<GrantInfo>),
     Grant(GrantInfo),
+    GrantSubject(SubjectMatch),
     Policy(Policy),
     Audit(Vec<AuditEntry>),
     AuditVerify(AuditVerifyReply),
@@ -189,6 +244,49 @@ pub enum Reply {
     SshKeys(Vec<SshKeyInfo>),
     Key(KeyInfo),
     Keys(KeysReply),
+}
+
+// Replies may contain recovery codes, tokens and private metadata.
+// Diagnostics need only the variant, even when a peer answers out of order.
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Done => "Done",
+            Self::Hello(_) => "Hello",
+            Self::Status(_) => "Status",
+            Self::Preview(_) => "Preview",
+            Self::Revision(_) => "Revision",
+            Self::AuditPage(_) => "AuditPage",
+            Self::Whoami(_) => "Whoami",
+            Self::Init(_) => "Init",
+            Self::RecoveryCode(_) => "RecoveryCode",
+            Self::Collections(_) => "Collections",
+            Self::Collection(_) => "Collection",
+            Self::Items(_) => "Items",
+            Self::Inventory(_) => "Inventory",
+            Self::InventoryChanged => "InventoryChanged",
+            Self::Lookups(_) => "Lookups",
+            Self::Item(_) => "Item",
+            Self::Access(_) => "Access",
+            Self::Secret(_) => "Secret",
+            Self::Grants(_) => "Grants",
+            Self::Grant(_) => "Grant",
+            Self::GrantSubject(_) => "GrantSubject",
+            Self::Policy(_) => "Policy",
+            Self::Audit(_) => "Audit",
+            Self::AuditVerify(_) => "AuditVerify",
+            Self::Consent(_) => "Consent",
+            Self::Consents(_) => "Consents",
+            Self::Check(_) => "Check",
+            Self::Exported(_) => "Exported",
+            Self::Imported(_) => "Imported",
+            Self::SshKey(_) => "SshKey",
+            Self::SshKeys(_) => "SshKeys",
+            Self::Key(_) => "Key",
+            Self::Keys(_) => "Keys",
+            Self::Desktop(_) => "Desktop",
+        })
+    }
 }
 
 /// Something the core tells a connection without being asked.
@@ -294,8 +392,6 @@ impl ErrorBody {
     }
 }
 
-// --- session ---------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Channel {
@@ -330,6 +426,8 @@ pub struct Hello {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HelloReply {
+    #[serde(default)]
+    pub admin: bool,
     pub version: u32,
     pub mode: Mode,
     pub state: StoreState,
@@ -356,6 +454,8 @@ pub struct StatusReply {
     pub items: u64,
     /// Whether this connection holds a fresh password authentication.
     pub authenticated: bool,
+    /// Remaining lifetime at status sampling time, never extended by polling.
+    pub verification_ms: u64,
     /// Security keys that unlock the store.
     #[serde(default)]
     pub keys: u32,
@@ -364,8 +464,6 @@ pub struct StatusReply {
     #[serde(default)]
     pub touch: bool,
 }
-
-// --- keys ------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Init {
@@ -435,8 +533,6 @@ pub struct SetPassword {
     pub password: Secret,
 }
 
-// --- backup and check ------------------------------------------------------
-
 /// Writes everything the store holds into the regular file whose
 /// descriptor comes with the request. Needs the password presented on this
 /// connection a moment ago, and the direct channel.
@@ -476,8 +572,6 @@ pub struct CheckReply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
 }
-
-// --- collections and items -------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ById {
@@ -581,21 +675,32 @@ pub struct ItemRef {
     pub id: Id,
     pub collection: Id,
     pub access: Access,
+    /// For conditional operations. The core checks permissions again at mutation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     /// Withheld in private collections until the caller holds a grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<ItemMeta>,
+    pub meta: Option<Box<ItemMeta>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemMeta {
+    /// Original portal ID observed from the recognized broker. Never authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal: Option<String>,
     pub label: String,
     pub attrs: Attrs,
     pub content_type: String,
     pub created: i64,
     pub modified: i64,
-    /// Whose the secret is. `None` for an item no program has written
-    /// since it was brought in from a backup or another keyring, and for
-    /// one a store of format 1 wrote.
+    /// Application responsible for this item. Absent for user-managed
+    /// credentials and unassigned imports. Ownership grants no operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SubjectMatch>,
+    /// Original creator, independent of subsequent assignments and writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<SubjectMatch>,
+    /// Last secret writer and the grant cutoff for that version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<Written>,
 }
@@ -640,8 +745,6 @@ pub struct UpdateItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
 }
-
-// --- access ----------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -739,8 +842,6 @@ pub struct SecretReply {
     pub content_type: String,
 }
 
-// --- keys the core signs with ----------------------------------------------
-
 /// Content type of an item that is an SSH key. The core signs with such a
 /// key for a program that may read the item, and gives its secret to
 /// nobody: reading it is using it.
@@ -758,8 +859,6 @@ pub const SSH_COLLECTION: &str = "ssh";
 pub struct SshGenerate {
     pub label: String,
 }
-
-// --- security keys -------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct KeyAdd {
@@ -830,8 +929,6 @@ pub enum KeyUse {
     Other,
 }
 
-// --- consent ---------------------------------------------------------------
-
 /// Asks the user. The reply comes at once; the outcome follows as an
 /// [`Event::ConsentCompleted`] on the same connection unless the reply
 /// already carries it.
@@ -886,6 +983,9 @@ pub enum ConsentClose {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsentInfo {
+    /// Proof required for a pending access request, once policy is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<Level>,
     pub id: Id,
     pub state: ConsentState,
     /// The request is for unlocking the store, not for items.
@@ -936,9 +1036,7 @@ pub struct AnswerConsent {
     pub lifetime: Option<Lifetime>,
 }
 
-// --- grants ----------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SubjectMatch {
     /// A file installed by a package, wherever its contents change to.
@@ -951,7 +1049,7 @@ pub enum SubjectMatch {
     Instance(u64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ObjectMatch {
     Item(Id),
@@ -967,6 +1065,15 @@ pub enum Origin {
     Consent,
     /// Assigned through an administrative command.
     Admin,
+}
+
+/// Move one private key between reviewed builds at the same path.
+/// The daemon independently resolves the executable before committing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApproveUpdate {
+    pub item: Id,
+    pub previous: SubjectMatch,
+    pub sha256: String,
 }
 
 /// Gives the program in an executable file a standing permission, without
@@ -1000,11 +1107,20 @@ pub struct GrantInfo {
     pub seq: u64,
 }
 
+impl GrantInfo {
+    /// Scope and writer cutoff only. Identity, policy, key ownership and
+    /// freshness still have to be evaluated by the core on each operation.
+    pub fn covers(&self, id: Id, collection: Id, written: Option<&Written>, op: Op) -> bool {
+        self.ops.allows(op)
+            && (self.object == ObjectMatch::Item(id)
+                || self.object == ObjectMatch::Collection(collection))
+            && written.is_none_or(|w| w.by == self.subject || self.seq > w.at)
+    }
+}
+
 fn before_grants_were_numbered() -> u64 {
     1
 }
-
-// --- policy ----------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1111,7 +1227,30 @@ pub struct SetPolicy {
     pub policy: Policy,
 }
 
-// --- audit -----------------------------------------------------------------
+impl SubjectSummary {
+    /// Exact attribution for display only. In particular, legacy summaries
+    /// without an engine cannot establish a specific sandbox identity.
+    pub fn identifies(&self, identity: &SubjectMatch) -> bool {
+        match identity {
+            SubjectMatch::Instance(i) => self.instance == *i,
+            SubjectMatch::Package { name, exe } => {
+                self.class == Class::Package
+                    && self.package.as_ref() == Some(name)
+                    && self.exe == *exe
+            }
+            SubjectMatch::Digest { exe, sha256 } => {
+                matches!(self.class, Class::System | Class::UserBinary)
+                    && self.exe == *exe
+                    && self.sha256.as_ref() == Some(sha256)
+            }
+            SubjectMatch::Sandbox { engine, app_id } => {
+                self.class == Class::Sandboxed
+                    && self.engine.as_ref() == Some(engine)
+                    && self.app_id.as_ref() == Some(app_id)
+            }
+        }
+    }
+}
 
 /// The core's view of a calling process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1124,6 +1263,9 @@ pub struct SubjectSummary {
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
+    /// Older audit records omitted the sandbox engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     /// pidfs inode: unique for one process instance.
     pub instance: u64,
     pub pid: u32,
@@ -1139,7 +1281,16 @@ pub struct SubjectSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortalAttribution {
+    pub app_id: String,
+    pub service_owner: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
+    /// Reported client, distinct from the inspected subject even for sandboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal: Option<PortalAttribution>,
     pub event: String,
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1195,4 +1346,55 @@ pub struct AuditVerifyReply {
     /// The store the records belong to, as the journal's copy names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+}
+
+mod desktop;
+pub use desktop::*;
+
+mod management;
+pub use management::*;
+
+/// Evaluate for a new connection or a pending single-operation request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Preview {
+    Application {
+        application: crate::application::Application,
+        item: Id,
+        op: Op,
+        channel: Channel,
+    },
+    Request(Id),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionKind {
+    Allow,
+    Ask,
+    Deny,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessPreview {
+    pub decision: DecisionKind,
+    pub reason: String,
+    pub grant: Option<Id>,
+    pub approval: Option<Level>,
+    pub channel: Channel,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditQuery {
+    pub after: u64,
+    pub through: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuditPage {
+    pub pruned_through: u64,
+    pub through: u64,
+    pub entries: Vec<AuditEntry>,
+    pub unreadable: Vec<u64>,
+    pub next: Option<u64>,
 }

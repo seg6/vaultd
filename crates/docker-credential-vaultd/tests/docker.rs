@@ -185,3 +185,33 @@ fn a_locked_store_lists_nothing_and_a_missing_vaultd_is_said() {
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).starts_with("docker-credential-vaultd "));
 }
+
+#[test]
+fn concurrent_logins_leave_one_complete_registry_entry() {
+    let rig = Rig::new();
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        for name in ["one", "two", "three", "four"] {
+            let (barrier, rig) = (&barrier, &rig);
+            s.spawn(move || {
+                barrier.wait();
+                rig.login("registry.example", name, name);
+            });
+        }
+    });
+    let (ok, result) = rig.get("registry.example");
+    assert!(ok);
+    let reply: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(reply["Username"], reply["Secret"]);
+    let vaultd_proto::Reply::Items(items) = rig
+        .client()
+        .call(Call::Search(vaultd_proto::Search {
+            attrs: [("server".into(), "registry.example".into())].into(),
+            collection: None,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+}

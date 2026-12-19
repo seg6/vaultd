@@ -6,6 +6,7 @@ members = [
     "crates/git-credential-vaultd",
     "crates/docker-credential-vaultd",
     "crates/vault-prompt",
+    "crates/vault-desktop",
     "crates/vault-session",
     "crates/vault-token",
     "crates/vault-polkit-agent",
@@ -23,6 +24,7 @@ default-members = [
     "crates/git-credential-vaultd",
     "crates/docker-credential-vaultd",
     "crates/vault-prompt",
+    "crates/vault-desktop",
     "crates/vault-session",
     "crates/vault-token",
     "crates/vault-polkit-agent",
@@ -31,7 +33,7 @@ default-members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-dev.1"
 edition = "2024"
 # The newest compiler a dependency asks for, which is what building takes.
 rust-version = "1.96"
@@ -40,7 +42,6 @@ authors = ["null"]
 repository = "https://github.com/seg6/vaultd"
 # Releases are packages and source archives. Nothing goes to crates.io.
 publish = false
-description = "A split secret store for the Linux desktop with per-client attribution, consent and grants"
 
 [workspace.dependencies]
 accesskit_unix = "0.24"

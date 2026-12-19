@@ -5,13 +5,16 @@ order and explains how to run the fuzz targets before a release.
 
 ## Checklist
 
-1. Run the checks on the commit you will tag. All four must be clean.
+1. Run the checks on a clean checkout of the commit you will tag.
 
    ```sh
-   cargo fmt --all --check
-   cargo clippy --workspace --all-targets -- -D warnings
+   sh dist/check-rust.sh
    cargo test --workspace
-   cargo deny check
+   cargo deny --all-features --locked check
+   cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check
+   sh dist/check-release.sh
+   sh tests/store-copy.sh
+   sh tests/switch-recovery.sh
    ```
 
 2. If the store or backup format changed, make sure that the format
@@ -19,10 +22,12 @@ order and explains how to run the fuzz targets before a release.
    format. `crates/vaultd/tests/fixtures` also needs a store of the new
    format, or the test
    `every_format_ever_written_still_opens_with_everything_in_it` fails.
-3. Set the version in `Cargo.toml`, `dist/arch/PKGBUILD`,
+3. Set the version in `Cargo.toml`, the three Arch recipes,
    `dist/fedora/vaultd.spec` and `dist/debian/changelog`, and update the
    dates in `man/`. In `CHANGELOG.md`, move the entries under
-   "Unreleased" to a heading with the version and date. Commit.
+   "Unreleased" to a heading with the version and date. Refresh both
+   Cargo lockfiles. Run `sh dist/check-release.sh vX.Y.Z` with the intended tag.
+   This checks release inputs, archive names and package versions. Commit.
 4. Tag the commit with a signed tag and push both.
 
    ```sh
@@ -37,8 +42,10 @@ order and explains how to run the fuzz targets before a release.
    the version's section of `CHANGELOG.md`. To try the packaging before
    tagging, start the workflow by hand: it builds the packages and keeps
    them as the run's artifacts.
-6. Put the checksum of the tag's archive into `sha256sums` in
-   `dist/arch/PKGBUILD`, for whoever builds it with makepkg.
+6. Verify that the published Arch recipe pins the digest of the published
+   source tarball. The workflow fills in the digest after archiving the
+   commit. For a build from the template, supply `VAULTD_SOURCE_SHA256`
+   from the verified release checksums.
 7. On a machine with the package installed, check that `vaultctl doctor`
    reports no problem and that a store made by the previous release
    opens.
@@ -82,6 +89,7 @@ toolchain. Each one feeds a different input to vaultd:
 | Target | Input |
 |---|---|
 | `wire` | every message of both protocols |
+| `roundtrip` | generated personal edits and secret replies, checked field by field |
 | `frames` | bytes off a socket |
 | `server` | requests against a running core |
 | `backup` | a backup file |
@@ -94,7 +102,7 @@ With `cargo-fuzz` installed, make a starting corpus and run a target:
 
 ```sh
 cd fuzz
-cargo run --bin seeds        # a starting corpus for wire, server and agent
+cargo run --locked --bin seeds
 cargo +nightly fuzz run server -- -max_total_time=86400
 ```
 

@@ -55,7 +55,7 @@ pub fn show(bus: &Connection, alert: &Alert) {
 /// The notification's summary and body.
 pub fn words(alert: &Alert) -> (String, String) {
     let record = &alert.record;
-    let program = shown::program(record.subject.as_ref());
+    let program = vaultd_proto::application::actor_name(record);
     let items = named(alert);
     if record.event == "Sweep" {
         let summary = format!("{program} is reading many secrets");
@@ -113,6 +113,7 @@ mod tests {
 
     fn record(event: &str, outcome: &str) -> AuditRecord {
         AuditRecord {
+            portal: None,
             event: event.into(),
             outcome: outcome.into(),
             subject: Some(SubjectSummary {
@@ -121,6 +122,7 @@ mod tests {
                 exe: "/usr/bin/grab".into(),
                 sha256: None,
                 app_id: None,
+                engine: None,
                 instance: 1,
                 pid: 2,
                 uid: 1000,

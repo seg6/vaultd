@@ -2,6 +2,7 @@
 //! the core reads from a client, what a client reads from the core, what
 //! passes between the core and the prompter, and the contents of a backup.
 //! Whatever decodes is encoded and decoded again.
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

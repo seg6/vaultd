@@ -408,7 +408,7 @@ impl View {
             } else {
                 text::password()
             };
-            let field = self.field.show(ui, look, editing, &label);
+            let field = self.field.show(ui, look.palette, editing, &label);
             ui.ctx().accesskit_node_builder(field.id, |node| {
                 node.set_description(asked);
             });
@@ -431,7 +431,7 @@ impl View {
                 _ => Mark::Still,
             };
             let spoken = format!("{}. {asked}", text::key_touch(&self.request));
-            widgets::touch(ui, look, mark, &spoken);
+            widgets::touch(ui, look.palette, mark, &spoken);
             None
         };
 

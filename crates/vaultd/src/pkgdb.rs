@@ -1049,6 +1049,10 @@ mod tests {
     #[test]
     fn ndb_reads_a_database_that_the_rpm_installed_here_writes() {
         if !rpm_is_installed() {
+            assert!(
+                std::env::var_os("VAULTD_REQUIRE_INTEGRATIONS").is_none(),
+                "CI requires rpm, rpmdb and rpmbuild"
+            );
             eprintln!("skipped: rpm, rpmdb and rpmbuild are not installed");
             return;
         }

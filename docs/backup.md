@@ -38,6 +38,7 @@ explains how.
 | Items: id, label, attributes, secret, content type, times | yes | yes |
 | The policy, if one was set | yes | yes |
 | Standing permissions (which program may read what without asking) | yes | yes, to read |
+| Saved application lookup connections | no | no |
 | The audit log | no | no |
 | Passwords, the recovery code, keys | no | no |
 
@@ -47,6 +48,42 @@ installation and stays with it. You can still read it there with
 restored store gets a new password and a new recovery code from
 `vaultctl init`.
 
+Personal items are included. After restoring to a new vault, review any
+restored read grants and [connect the lookups again](guide.md#connect-a-personal-secret).
+
+## Recover from a damaged lookup table
+
+An integrity check reads the same saved connections as unlock. It names
+the subsystem without printing the lookup attributes. If a check reports
+damaged connections while the store is still open, export an encrypted
+backup before locking it. A locked store with an invalid table refuses to
+unlock. Use a known good backup in that case.
+
+Keep the original store directory, including its service key and any
+SQLite side files. Restore to a new directory first. For example, in
+user mode, run a separate core in a terminal and keep it open.
+
+```sh
+umask 077
+recovery=$(mktemp -d "$HOME/vault-recovery.XXXXXXXX")
+printf '%s\n' "$recovery"
+vaultd --data-dir "$recovery/data" --socket "$recovery/core.sock" --no-prompter --no-ssh-agent
+```
+
+In another terminal set `recovery` to the printed directory and run
+the following commands. Save the new recovery code privately.
+
+```sh
+vaultctl --socket "$recovery/core.sock" init
+vaultctl --socket "$recovery/core.sock" import backup.vaultd
+vaultctl --socket "$recovery/core.sock" check
+vaultctl --socket "$recovery/core.sock" apps
+```
+
+Review the restored items and permissions before switching over. Reconnect
+the lookups you still want. No command above changes the original store.
+A restored backup only includes changes made before the export.
+
 ## Make a backup
 
 ```sh
@@ -54,7 +91,18 @@ vaultctl export backup.vaultd
 ```
 
 `export` asks for the store password, writes the file and prints nothing
-when it succeeds. The export is recorded in the audit log.
+when it succeeds. The audit records when the core starts the export and whether its write
+succeeds. The core limits the complete file to 256 MiB so the importer
+can read it. When consent takes a security key, the default encrypted
+export checks the password used to encrypt the backup as well as asking
+for touch. With `--passphrase` or `--plain`, an unlocked store requires
+only the configured proof of consent in addition to any backup passphrase.
+
+The backup preserves recorded owners, creators and last writers. Restoring
+without permissions retains ownership and omits the grants. For example,
+restore the portal's permission before restarting a sandboxed app. An
+unassigned private key from an earlier store needs explicit assignment.
+See [application ownership](guide.md#check-application-ownership).
 
 The backup is encrypted under the store password as it was at the moment
 you made it. If you change the store password later, the old password
@@ -178,8 +226,9 @@ To leave the permissions out, pass `--no-permissions`:
 vaultctl import --no-permissions backup.vaultd
 ```
 
-Every program then has to ask once. An item that comes back this way
-belongs to no program until you allow one to read it.
+The owner stays recorded even when the grant is omitted. Review the
+grant before starting apps that need existing private keys. Existing
+collection grants and policy can also affect access.
 
 Use `--no-permissions` for a backup that someone else made. A backup
 states which programs may read what, and the store accepts what it
@@ -212,7 +261,7 @@ changes nothing. This is what it looks at:
 When everything holds, `check` prints a single line of counts:
 
 ```
-format 2, 2 collections, 8 items, 3 grants, 46 audit records
+format 3, 2 collections, 8 items, 3 grants, 46 audit records
 ```
 
 When something does not hold, it prints one line for each problem it
@@ -286,7 +335,8 @@ it, so a header that was edited fails in the same way as a wrong
 passphrase.
 
 The decrypted body is CBOR and carries its own format number, separate
-from the file version.
+from the file version. This build writes contents format 2, including
+application ownership, and accepts contents formats 1 and 2.
 
 Limits and compatibility:
 
@@ -299,7 +349,9 @@ Limits and compatibility:
 ## Plain export format
 
 The plain export is one JSON object. Times are in seconds since 1970, and
-ids are 32 hex digits.
+ids are 32 hex digits. Items include `owner`, `creator` and `last_writer`
+when known. Each uses the subject format of a permission. A historical
+process can also have the kind `instance` and a numeric `instance` field.
 
 ```json
 {

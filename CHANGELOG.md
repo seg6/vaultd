@@ -5,6 +5,33 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
+## Unreleased
+
+- The desktop and vaultctl share application grouping and permission evidence.
+  Portal requests retain both the reported client ID and the original caller.
+  Access previews use daemon policy without reading a secret.
+- Desktop sessions now expire on inactivity, screen lock or suspend. Sensitive
+  actions use separate verification. Settings are saved in the vault.
+- Vault Desktop prefers a connected security key for sign-in and approvals.
+  Scrollbars stay at the edges of panes and clear of dialog controls.
+- Added personal secret creation, replacement, lookup connections, reviewed
+  key assignment, filtered audit history, JSON queries and local noun defaults.
+- Breaking CLI changes. Recovery codes require a terminal or a separate
+  `--recovery-fd`. Use `item reveal` for terminal display. Plain `unlock` is
+  silent on an open vault. Human reports and diagnostics have changed.
+  Update scripts before deploying protocol 8.
+
+- Added application ownership, personal credentials and exact lookup connections
+  in vault-desktop. Browser Safe Storage keys are scoped to their owners on
+  Secret Service and on recognized KWallet folder and key pairs.
+- This development build uses store format 3, backup contents format 2 and
+  core protocol 8. Upgrade clients and services together. Review unassigned
+  keys with `vaultctl apps`.
+- Fixed KWallet folder deletion, failed lookup changes, integrity checks,
+  setup undo and portal edits during import. Imports use the backup size limit.
+- Added revision-checked helper changes, atomic registry replacement and
+  paged inventory reads. System mode keeps the source through activation.
+
 ## 0.3.0 - 2026-12-11
 
 Closes the gaps a review of 0.2.0 found. The store's format is now 2.

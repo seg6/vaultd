@@ -81,10 +81,20 @@ pub fn event(record: &AuditRecord) -> String {
         "DeleteItem" | "DeleteCollection" => "delete",
         "Unlock" => "unlock",
         "Lock" => "lock",
+        "AuthenticateKey" => "verify key",
+        "KeyAdd" => "add key",
+        "KeyRemove" => "remove key",
+        "SetKeyConsent" => "change approval",
+        "ConnectLookup" => "connect lookup",
+        "DisconnectLookup" => "disconnect lookup",
+        "GrantLookup" => "grant read",
+        "CreatePersonal" => "create secret",
+        "EditPersonal" => "edit secret",
         "Authenticate" => "password",
         "SetPassword" => "passwd",
         "NewRecoveryCode" => "recovery",
         "AddGrant" => "grant",
+        "ApproveUpdate" => "approve update",
         "RevokeGrant" => "revoke",
         "SetAlias" => "alias",
         "SetPolicy" => "policy",
@@ -107,12 +117,10 @@ pub fn op_word(op: Op) -> &'static str {
     }
 }
 
-/// The outcome: ok, denied, wrong, refused, asked or closed.
+/// The outcome: ok, denied, failed, refused, asked or closed.
 pub fn outcome(record: &AuditRecord) -> String {
     let word = match record.outcome.as_str() {
         "ok" | "released" | "granted" | "signed" => "ok",
-        "denied" => "denied",
-        "failed" => "wrong",
         "dismissed" => "closed",
         "needs-consent" if refused(record) => "refused",
         "needs-consent" => "asked",
@@ -323,6 +331,7 @@ mod tests {
             exe: exe.into(),
             sha256: None,
             app_id: None,
+            engine: None,
             instance: 1,
             pid: 42,
             uid: 1000,
@@ -334,6 +343,7 @@ mod tests {
 
     fn record(event: &str, outcome: &str, detail: Option<&str>) -> AuditRecord {
         AuditRecord {
+            portal: None,
             event: event.into(),
             outcome: outcome.into(),
             subject: Some(subject("/usr/bin/secret-tool")),
@@ -444,6 +454,12 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_key_check_does_not_imply_a_wrong_credential() {
+        let event = record("AuthenticateKey", "failed", None);
+        assert_eq!(outcome(&event), "failed");
+    }
+
+    #[test]
     fn a_request_for_access_and_a_touch_are_asked() {
         let mut access = record("RequestAccess", "needs-consent", None);
         access.channel = Some(Channel::Direct);
@@ -453,6 +469,24 @@ mod tests {
         touch.channel = Some(Channel::Direct);
         touch.level = Some(Level::Touch);
         assert_eq!(outcome(&touch), "asked");
+    }
+
+    #[test]
+    fn sandbox_attribution_requires_engine_id_and_class() {
+        let mut s = subject("/bin/app");
+        let target = crate::SubjectMatch::Sandbox {
+            engine: "flatpak".into(),
+            app_id: "org.example.App".into(),
+        };
+        s.class = Class::Sandboxed;
+        s.app_id = Some("org.example.App".into());
+        assert!(!s.identifies(&target));
+        s.engine = Some("snap".into());
+        assert!(!s.identifies(&target));
+        s.engine = Some("flatpak".into());
+        assert!(s.identifies(&target));
+        s.class = Class::Opaque;
+        assert!(!s.identifies(&target));
     }
 
     #[test]

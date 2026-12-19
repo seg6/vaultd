@@ -32,7 +32,7 @@ key-insert = Plug in your security key
 key-needed = The store is open. This needs your security key as well.
 key-pin = Enter the key's PIN.
 # The key is waiting again after these.
-key-no-match = Fingerprint not recognised. Try again.
+key-no-match = Verification failed. Try again.
 key-not-enrolled = That key is not one of the store's. Try another.
 
 # The heading. For a request about one item it is the item's label and

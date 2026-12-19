@@ -27,8 +27,6 @@ const MAX_SHOWN: usize = 64;
 const FINGERPRINT_ATTR: &str = "fingerprint";
 const ALGORITHM_ATTR: &str = "algorithm";
 
-// --- SSH's way of writing things -------------------------------------------
-
 /// Reads the numbers and strings of an SSH message. Nothing is taken on
 /// the word of a length: a string that claims more than is there is an
 /// error.
@@ -115,8 +113,6 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
 pub fn fingerprint(public: &[u8]) -> String {
     format!("SHA256:{}", base64(&Sha256::digest(public), false))
 }
-
-// --- a key ------------------------------------------------------------------
 
 /// A key pair, held for as long as it takes to store it or to sign with it.
 pub struct Key {
@@ -226,8 +222,6 @@ fn describe(key_use: &KeyUse) -> String {
         KeyUse::Other => "over data that vaultd does not recognise".to_owned(),
     }
 }
-
-// --- keys in the store ------------------------------------------------------
 
 fn kind_attr() -> Attrs {
     let (name, value) = SSH_KEY_ATTR;

@@ -76,11 +76,23 @@ refuse to act in these cases:
 .I USER
 is root, or is a system user that a core runs as.
 .IP \(bu
-There is a store in both places. Remove one of them first.
+Both locations contain a store and no matching switch is recorded.
 .IP \(bu
 For
 .BR on ,
 a core of the user's own is still running. Stop it first.
+.IP \(bu
+The source contains unexpected entries, a staging directory from an
+earlier move exists, or the destination of a copy contains files.
+Inspect both locations before retrying. The copy is checked against
+the source before removal.
+.PP
+The original remains available until the destination core answers a
+status request. For a logged-out user a temporary core checks the user
+store. If activation fails, fix the service problem and repeat the same
+command. The switch journal in /var/lib/vaultd records its direction
+and the checksums of the copied files. A changed source or destination
+requires inspection. Preserve both copies until the correct one is known.
 .SH WHAT TAKES ROOT
 The store password is what a look-alike of the prompt collects. In
 system mode the core refuses these commands unless root runs them:
@@ -95,13 +107,19 @@ From a backup or from another keyring.
 .B vaultctl grant add
 A standing grant for a program named by the path of its executable.
 .TP
+.B vaultctl apps approve\-update
+Assign one existing private key to a reviewed executable build.
+.TP
+.BR "vaultctl key add" ", " "key rm" ", " "key consent"
+Change enrolled security keys or the consent setting.
+.TP
 .B vaultctl policy set
 A new policy.
 .PP
 The core answers root on a separate socket,
 .IR /run/vaultd/UID.admin.sock ,
-and answers nobody else there. Root still has to give the store
-password. Both are needed.
+and answers nobody else there. Root still has to authenticate
+to the store with the required credential.
 .PP
 .EX
 sudo vaultctl \-\-owner alice export /root/alice.vaultd
@@ -175,8 +193,7 @@ The store in user mode.
 The command succeeded.
 .TP
 .B 1
-The command failed. The store is where it was unless the message says
-otherwise.
+The command failed. Check the reported paths for a pending switch.
 .TP
 .B 2
 The command line was not understood.

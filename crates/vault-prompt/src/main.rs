@@ -8,13 +8,11 @@
 mod app;
 mod demo;
 mod dialog;
-mod field;
 mod helper;
 mod keys;
 mod overlay;
 mod polkit;
 mod text;
-mod theme;
 mod view;
 mod widgets;
 mod window;
@@ -27,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, ColorImage, TextureOptions};
 use helper::Reach;
+use vault_prompt::{field, harden, theme};
 use vaultd_proto::frame;
 use vaultd_proto::polkit::{EXIT_AUTHENTICATED, EXIT_DISMISSED, PolkitRequest};
 use vaultd_proto::prompt::{EXIT_NO_DISPLAY, PromptAnswer, PromptRequest, PromptSubject};
@@ -211,7 +210,8 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
     fonts.install(&ctx);
     let face = face_of(&ctx, known.icon, request.subject.class, letter);
     let view = View::new(request, fonts.strong, name, face, true, size.x);
-    let mut dialog = Dialog::new(view, sock, overlay.waker());
+    let mut dialog = Dialog::new(view, sock, overlay.waker())
+        .map_err(|err| format!("cannot start prompt: {err}"))?;
     let shown = overlay.run(&mut dialog);
     if shown.is_err() {
         // Nobody can answer a prompt that is not there.
@@ -323,7 +323,7 @@ fn run_polkit(
             None => Face::Letter(letter),
         };
         let view = polkit::PolkitView::new(request, fonts.strong, name, face, round, size.x);
-        Box::new(polkit::PolkitDialog::new(view, reach, wake)) as Box<dyn Prompt>
+        Ok(Box::new(polkit::PolkitDialog::new(view, reach, wake)) as Box<dyn Prompt>)
     };
     let ending = show(window, text::polkit_window(), size, make)?;
     Ok(ExitCode::from(match ending {
@@ -340,7 +340,8 @@ fn show(
     window: bool,
     title: String,
     size: egui::Vec2,
-    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> Box<dyn Prompt> + 'static,
+    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> std::io::Result<Box<dyn Prompt>>
+    + 'static,
 ) -> Result<Option<Ending>, String> {
     let overlay = if window {
         Err(Unavailable::Absent)
@@ -357,7 +358,7 @@ fn show(
         }
     };
     let ctx = overlay.ctx().clone();
-    let mut prompt = make(&ctx, true, Box::new(overlay.waker()));
+    let mut prompt = make(&ctx, true, Box::new(overlay.waker())).map_err(|err| err.to_string())?;
     let shown = overlay.run(prompt.as_mut());
     if shown.is_err() {
         prompt.cancel();
@@ -376,7 +377,8 @@ fn show(
 fn open_window(
     title: String,
     size: egui::Vec2,
-    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> Box<dyn Prompt> + 'static,
+    make: impl FnOnce(&egui::Context, bool, Box<dyn Fn() + Send>) -> std::io::Result<Box<dyn Prompt>>
+    + 'static,
 ) -> Option<Ending> {
     // The prompt has no title bar or frame on any desktop: it draws its own
     // outline. Its corners are round where what is behind them can show
@@ -388,7 +390,7 @@ fn open_window(
     let ending = Arc::new(Mutex::new(Ending::None));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(title.clone())
+            .with_title(title)
             .with_decorations(false)
             .with_transparent(round)
             .with_app_id("vault-prompt")
@@ -412,7 +414,7 @@ fn open_window(
             Box::new(move |cc| {
                 let ctx = cc.egui_ctx.clone();
                 let waker = ctx.clone();
-                let prompt = make(&ctx, round, Box::new(move || waker.request_repaint()));
+                let prompt = make(&ctx, round, Box::new(move || waker.request_repaint()))?;
                 Ok(Box::new(Window::new(prompt, ending)))
             }),
         )
@@ -479,7 +481,7 @@ fn show_window(
         fonts.install(ctx);
         let face = face_of(ctx, icon, request.subject.class, letter);
         let view = View::new(request, fonts.strong, name, face, round, size.x);
-        Box::new(Dialog::new(view, sock, wake)) as Box<dyn Prompt>
+        Dialog::new(view, sock, wake).map(|dialog| Box::new(dialog) as Box<dyn Prompt>)
     };
     match open_window(title, size, make) {
         None => ExitCode::from(EXIT_NO_DISPLAY),
@@ -509,22 +511,6 @@ fn letter_of(subject: &PromptSubject, entry: Option<&str>, name: &str) -> char {
         _ => None,
     };
     found.or_else(|| first(name)).unwrap_or('?')
-}
-
-/// Keeps the typed password out of core dumps and away from debuggers.
-fn harden() {
-    // SAFETY: two settings of this process: whether it can be dumped and
-    // attached to, and how large a dump may be. Neither takes a pointer
-    // beyond the limit struct, which lives on this stack.
-    unsafe {
-        let no: libc::c_ulong = 0;
-        libc::prctl(libc::PR_SET_DUMPABLE, no, no, no, no);
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        libc::setrlimit(libc::RLIMIT_CORE, &none);
-    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! program on the message bus sends the front end. A target of its own
 //! because every run is two modular exponentiations, and a fuzzer that
 //! had anything quicker to do would never come here.
+
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

@@ -29,10 +29,12 @@ pamdir=${PAMDIR:-$prefix/lib/security}
 share=$dest$prefix/share
 
 install -Dm755 -t "$dest$prefix/bin" \
-    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" "$out/vault-token" \
+    "$out/vaultd" "$out/vaultctl" "$out/vault-session" "$out/vault-prompt" "$out/vault-desktop" "$out/vault-token" \
     "$out/vault-polkit-agent" "$out/git-credential-vaultd" "$out/docker-credential-vaultd" \
     dist/vaultd-system
 install -Dm755 "$out/libpam_vaultd.so" "$dest$pamdir/pam_vaultd.so"
+install -Dm644 -t "$share/applications" dist/vault-desktop.desktop
+install -Dm644 -t "$share/icons/hicolor/scalable/apps" crates/vault-desktop/assets/vault-desktop.svg
 
 install -Dm644 -t "$dest$prefix/lib/systemd/user" \
     dist/systemd/vaultd.socket dist/systemd/vaultd.service dist/systemd/vault-session.service \
@@ -61,7 +63,7 @@ install -Dm644 -t "$share/vaultd" \
     dist/pam/vaultd.example
 
 install -Dm644 -t "$share/man/man1" \
-    man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1 man/vault-token.1 \
+    man/vaultd.1 man/vaultctl.1 man/vault-session.1 man/vault-prompt.1 man/vault-desktop.1 man/vault-token.1 \
     man/vault-polkit-agent.1 man/git-credential-vaultd.1 man/docker-credential-vaultd.1
 install -Dm644 -t "$share/man/man8" man/pam_vaultd.8 man/vaultd-system.8
 
@@ -73,7 +75,7 @@ install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \
 
 install -Dm644 -t "$share/doc/vaultd" README.md CHANGELOG.md \
     docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md \
-    docs/design.md docs/stability.md
+    docs/design.md docs/stability.md docs/application-experience.md
 
 # Into a package, whose install hook does the rest.
 [ -z "$dest" ] || exit 0

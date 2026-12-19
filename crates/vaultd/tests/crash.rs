@@ -539,6 +539,7 @@ impl Rig {
                     Reply::Item(ItemRef {
                         id: *id,
                         collection: self.default,
+                        revision: None,
                         access: Access::Granted,
                         meta: None,
                     })

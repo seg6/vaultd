@@ -5,9 +5,10 @@ A keyring for the Linux desktop that knows which program is asking.
 ![git reads its own token; a script and an unpackaged binary get a prompt that a fingerprint on a security key answers, and pkexec gets the same prompt](docs/demo.gif)
 
 vaultd replaces GNOME Keyring, KWallet or oo7. Your programs keep using the
-keyring the way they do now. The difference: a program reads what it stored
-itself, and for anything else you get a prompt with the program's name and
-path. Every read goes into an audit log.
+keyring the way they do now. A program can read what it stored. You can
+approve sharing ordinary credentials with another program. Chromium Safe
+Storage and portal keys stay private to their application. Every secret
+release goes into an audit log.
 
 A touch of a security key can answer the prompt instead of the password.
 The same prompt can also take over from your desktop's polkit agent, so
@@ -17,7 +18,11 @@ The same prompt can also take over from your desktop's polkit agent, so
 
 - Secret Service, the secret portal and KWallet. Browsers, git, `gh`, mail
   clients and Flatpak apps work unmodified.
-- A prompt when a program asks for a secret it didn't store. Allow it once
+- [Application ownership and activity](docs/application-experience.md) in `vaultctl apps`.
+- [Personal secrets](docs/guide.md#connect-a-personal-secret) in `vault-desktop`.
+  Manage passwords, API tokens and secure notes. See the lookup an app
+  actually makes and decide whether it may read a particular item.
+- A prompt when a program asks for a shareable secret it didn't store. Allow it once
   or while the program runs.
 - An audit log of every read that shows tampering (`vaultctl audit verify`).
 - An SSH agent that signs with your keys without handing them out.
@@ -44,7 +49,7 @@ sudo dnf install ./vaultd-0.3.0-1.fc45.x86_64.rpm
 sudo pacman -U vaultd-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
-From source (Rust 1.97, PAM and libxkbcommon headers):
+From source (Rust 1.97, PAM, libfido2, libudev and libxkbcommon headers):
 
 ```sh
 dist/cargo.sh build --release
@@ -54,6 +59,11 @@ sudo dist/install.sh
 You need Linux 6.9, dbus 1.15.8 or dbus-broker 34, and systemd. Debian 12
 and Ubuntu 24.04 are too old.
 
+To try the desktop from a release build before installing, run
+`python3 tests/try-desktop.py` in a terminal with `gh` and `dbus-daemon`
+installed. It uses a private bus and a disposable store. Use sample data only.
+This tree uses core protocol 8. Update the clients and services together.
+
 ## Set up
 
 ```sh
@@ -62,13 +72,14 @@ vaultctl doctor
 ```
 
 `setup` imports your current keyring, switches the session over to vaultd
-and creates the store. It prints a recovery code once: write it down.
+and creates the store. Save the recovery code shown on the terminal.
+For unattended setup, see [recovery delivery](docs/guide.md#recovery-delivery).
 `--dry-run` shows what it would change, `--undo` puts it all back.
 
 Then, as you like:
 
 ```sh
-vaultctl ssh generate                        # an SSH key that stays in the store
+vaultctl ssh generate main                   # an SSH key that stays in the store
 git config --global credential.helper vaultd # git passwords and tokens
 sudo vaultd-system on "$USER"                # system mode
 ```

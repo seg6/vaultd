@@ -9,13 +9,13 @@
 # ../git/PKGBUILD. For a release, use ../PKGBUILD.
 
 pkgname=vaultd-git
-pkgver=0.3.0
+pkgver=0.4.0dev1
 pkgrel=1
 pkgdesc="A secret store for the desktop that knows which program is asking"
 arch=('x86_64' 'aarch64')
 url="https://github.com/seg6/vaultd"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'libfido2' 'procps-ng' 'util-linux')
+depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'libfido2' 'systemd-libs' 'procps-ng' 'util-linux')
 makedepends=('cargo' 'pkgconf' 'git')
 optdepends=(
     'wayland: the consent prompt on Wayland'
@@ -41,7 +41,7 @@ pkgver() {
     cd vaultd
     local version
     version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+    printf '%s.r%s.g%s' "${version/-dev./dev}" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 prepare() {

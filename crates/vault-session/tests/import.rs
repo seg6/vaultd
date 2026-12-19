@@ -44,8 +44,6 @@ const SOON: Duration = Duration::from_secs(10);
 
 type Wire = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
-// --- a user who allows whatever is asked -------------------------------------
-
 #[derive(Clone, Default)]
 struct Agrees {
     asked: Arc<AtomicUsize>,
@@ -88,8 +86,6 @@ impl Launch for Agrees {
         }))))
     }
 }
-
-// --- a vaultd with its Secret Service on a bus of its own --------------------
 
 struct Vaultd {
     dir: PathBuf,
@@ -688,7 +684,7 @@ fn there_has_to_be_another_keyring_to_read() {
 }
 
 /// Asks for a sandboxed program's key the way the desktop portal does.
-fn retrieve(bus: &Connection, app: &str) -> Vec<u8> {
+fn retrieve(bus: &Connection, app: &str) -> (u32, Vec<u8>) {
     let (mut reader, writer) = std::io::pipe().unwrap();
     let reply = bus
         .call_method(
@@ -706,10 +702,9 @@ fn retrieve(bus: &Connection, app: &str) -> Vec<u8> {
         .unwrap();
     drop(writer);
     let (response, _): (u32, HashMap<String, OwnedValue>) = reply.body().deserialize().unwrap();
-    assert_eq!(response, 0);
     let mut key = Vec::new();
     reader.read_to_end(&mut key).unwrap();
-    key
+    (response, key)
 }
 
 #[test]
@@ -758,12 +753,30 @@ fn a_sandboxed_programs_key_survives_the_move_once_the_portal_is_let_in() {
         }))
         .unwrap();
     let bus = rig.connect();
-    assert_eq!(retrieve(&bus, "org.example.Mail"), [7u8; 64]);
+    assert_eq!(retrieve(&bus, "org.example.Mail"), (0, vec![7u8; 64]));
 
-    // The other program is handed a key that was made just now, which does
-    // not open what it encrypted under the old one. Nobody was asked.
-    let chat = retrieve(&bus, "org.example.Chat");
-    assert_eq!(chat.len(), 64);
-    assert_ne!(chat, [9u8; 64]);
+    // No permission for the portal's other key. Keep it intact and
+    // refuse the request instead of issuing a replacement key.
+    let (response, chat) = retrieve(&bus, "org.example.Chat");
+    assert_ne!(response, 0);
+    assert!(chat.is_empty());
     assert_eq!(rig.user.asked.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn import_stops_when_the_reviewed_bus_owner_changes() {
+    let rig = Vaultd::start("provider-switch", false);
+    let observer = rig.connect();
+    let first = rig.connect();
+    let second = rig.connect();
+    let empty = import::Binding::inspect(&observer).unwrap();
+    assert!(empty.provider().is_none());
+    first.request_name(NAME).unwrap();
+    assert!(empty.verify().is_err());
+    let bound = import::Binding::inspect(&observer).unwrap();
+    assert!(bound.provider().is_some());
+    first.release_name(NAME).unwrap();
+    second.request_name(NAME).unwrap();
+    assert!(bound.verify().is_err());
+    assert!(bound.read(&mut |_| {}).is_err());
 }

@@ -23,4 +23,5 @@ zbus.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 vaultd = { path = "../vaultd" }

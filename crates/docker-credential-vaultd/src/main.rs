@@ -253,7 +253,7 @@ fn store(client: &mut Client, state: StoreState, input: &Input) -> Done {
     attrs.insert(MARK.0.to_owned(), MARK.1.to_owned());
     attrs.insert(SERVER.to_owned(), server.to_owned());
     attrs.insert(USERNAME.to_owned(), login.username.clone());
-    let reply = client.call(Call::CreateItem(CreateItem {
+    let reply = client.call(Call::ReplaceRegistry(CreateItem {
         collection: CollectionRef::Alias("default".to_owned()),
         label: format!("Docker: {server}"),
         attrs,
@@ -261,15 +261,9 @@ fn store(client: &mut Client, state: StoreState, input: &Input) -> Done {
         content_type: "text/plain".to_owned(),
         replace: true,
     }))?;
-    let Reply::Item(kept) = reply else {
+    let Reply::Item(_) = reply else {
         return Err(vaultd_proto::client::unexpected(&reply).into());
     };
-    // One login to a registry: one under another name is the old one.
-    for item in own(client, Some(server))? {
-        if item.id != kept.id {
-            client.call(Call::DeleteItem(ById { id: item.id }))?;
-        }
-    }
     Ok(())
 }
 
@@ -281,7 +275,7 @@ fn erase(client: &mut Client, state: StoreState, input: &Input) -> Done {
         return Err(Failed::NotFound);
     }
     for item in found {
-        client.call(Call::DeleteItem(ById { id: item.id }))?;
+        client.delete_if_current(&item)?;
     }
     Ok(())
 }

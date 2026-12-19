@@ -282,6 +282,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
         let Ok(Envelope {
             id,
             portal_app,
+            portal_owner,
             call,
         }) = frame::decode::<Envelope>(&request.payload)
         else {
@@ -325,6 +326,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                 relayer: Some(&peer_subject),
                 file: None,
                 portal_app: portal_app.as_deref(),
+                portal_owner,
             },
             None => Caller {
                 subject: &peer_subject,
@@ -335,6 +337,7 @@ fn converse(sock: BorrowedFd<'_>, core: &Core, session: &mut Session) -> io::Res
                     Channel::Relayed => None,
                 },
                 portal_app: portal_app.as_deref(),
+                portal_owner,
             },
         };
 

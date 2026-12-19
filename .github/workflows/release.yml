@@ -18,13 +18,18 @@ jobs:
       name: ${{ steps.archive.outputs.name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: The source archive, as GitHub makes it for the tag
+      - name: Check package versions and archive the release commit
         id: archive
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
             echo "the tag ${GITHUB_REF_NAME} is not the version in Cargo.toml, $version" >&2
             exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            sh dist/check-release.sh "$GITHUB_REF_NAME"
+          else
+            sh dist/check-release.sh
           fi
           git archive --prefix="vaultd-$version/" -o "vaultd-$version.tar.gz" HEAD
           echo "name=vaultd-$version" >> "$GITHUB_OUTPUT"
@@ -80,6 +85,9 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           cd assets
+          checksum=$(sha256sum "vaultd-$version.tar.gz")
+          sed "s|^sha256sums=.*|sha256sums=('${checksum%% *}')|" ../dist/arch/PKGBUILD > PKGBUILD
+          cp ../dist/arch/vaultd.install .
           sha256sum -- * > SHA256SUMS
           # The changelog's section for this version is the release's text.
           awk -v v="$version" '

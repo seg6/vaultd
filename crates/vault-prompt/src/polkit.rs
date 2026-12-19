@@ -404,7 +404,7 @@ impl PolkitView {
         let field = match &self.mode {
             Mode::Field(label) => {
                 let label = label.clone();
-                let field = self.field.show(ui, look, editing, &label);
+                let field = self.field.show(ui, look.palette, editing, &label);
                 ui.ctx().accesskit_node_builder(field.id, |node| {
                     node.set_description(asked);
                 });
@@ -424,7 +424,7 @@ impl PolkitView {
                     _ => Mark::Still,
                 };
                 let spoken = format!("{}. {asked}", text::polkit_touch());
-                widgets::touch(ui, look, mark, &spoken);
+                widgets::touch(ui, look.palette, mark, &spoken);
                 None
             }
         };

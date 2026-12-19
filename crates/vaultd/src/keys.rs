@@ -135,9 +135,9 @@ impl Inner {
             last_used: None,
         };
         let mut audit = cx.record("KeyAdd", "ok");
-        note(&mut audit, crate::core::bare(&record.label));
         let record = state.atomically(|state| {
             let record = state.vault.add_key(hmac.expose(), record)?;
+            note(&mut audit, format!("key {}", record.slot));
             state.record(audit)?;
             Ok(record)
         })?;
@@ -183,7 +183,7 @@ impl Inner {
         }
         let cx = state.cx(session, caller);
         let mut audit = cx.record("AuthenticateKey", "ok");
-        note(&mut audit, crate::core::bare(&record.label));
+        note(&mut audit, format!("key {}", record.slot));
         state.log(audit);
         drop(state);
         session.authenticate(epoch, Level::Touch);
@@ -282,8 +282,19 @@ impl State {
         let Some(record) = self.keys.keys.iter().find(|key| key.slot == *id) else {
             return Err(Error::NotFound("security key"));
         };
+        if self.keys.keys.len() == 1
+            && self
+                .policy
+                .rules
+                .iter()
+                .any(|r| r.level == Some(Level::Touch))
+        {
+            return Err(Error::invalid(
+                "a policy rule requires a key. Add a replacement or change the policy before removing the last key.",
+            ));
+        }
         let mut audit = cx.record("KeyRemove", "ok");
-        note(&mut audit, crate::core::bare(&record.label));
+        note(&mut audit, format!("key {}", record.slot));
         if self.keys.touch && self.keys.keys.len() == 1 {
             note(&mut audit, "consent back to the password");
         }
@@ -320,6 +331,7 @@ impl State {
             state.record(audit)
         })?;
         self.keys = records;
+        self.invalidate_inventory();
         Ok(Reply::Done)
     }
 

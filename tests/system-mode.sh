@@ -126,10 +126,15 @@ vaultd-system off "$stranger" > /dev/null 2>&1
 stop_own_core
 as "$owner" rm -rf "$own"
 own_core
-check "a store is made" with_password --socket "$by_hand" init
-has "it is the owner's own core" "mode: user" as "$owner" vaultctl --socket "$by_hand" status
+create_store() {
+    local who=$1
+    shift
+    echo pw | as "$who" sh -c 'umask 077; exec vaultctl --password-fd 0 --recovery-fd 3 "$@" init 3>"$HOME/test-recovery"' sh "$@"
+}
+check "a store is made" create_store "$owner" --socket "$by_hand"
+has "it is the owner's own core" "Mode user" as "$owner" vaultctl --socket "$by_hand" status
 printf 's3cret' | as "$owner" vaultctl --socket "$by_hand" item add --label moved -a app=system-mode > /dev/null
-has "an item is in it" "items: 1" as "$owner" vaultctl --socket "$by_hand" status
+has "an item is in it" "Items 1" as "$owner" vaultctl --socket "$by_hand" status
 stop_own_core
 
 say "vaultd-system on $owner"
@@ -143,8 +148,8 @@ has "so is the socket it serves SSH keys on" "600 $owner" stat -c '%a %U' "/run/
 has "root is told who is kept" "system mode, store in" vaultd-system status "$owner"
 
 say "$owner uses it as before"
-has "clients find the system's core by themselves" "mode: system" as "$owner" vaultctl status
-has "the store came over locked" "state: locked" as "$owner" vaultctl status
+has "clients find the system's core by themselves" "Mode system" as "$owner" vaultctl status
+has "the store came over locked" "Vault locked" as "$owner" vaultctl status
 check "the owner's password opens it" with_password unlock
 has "what was in it is still there" "s3cret" with_password item get -a app=system-mode
 
@@ -212,7 +217,7 @@ refused "another user gets no word out of it" as "$stranger" vaultctl --socket "
 
 say "$stranger has a store with the system too, and the two are apart"
 stranger_init() {
-    echo pw | as "$stranger" vaultctl --password-fd 0 init
+    create_store "$stranger"
 }
 check "it is turned on for them" vaultd-system on "$stranger"
 check "a store is made" stranger_init
@@ -263,7 +268,7 @@ refused "it does not turn off" env PATH="$shim:$PATH" vaultd-system off "$owner"
 rm -rf -- "$shim"
 check "the system still holds the store" test -f "$kept/store.db"
 refused "and nothing was put in the owner's home" test -e "$own"
-has "and still answers" "mode: system" as "$owner" vaultctl status
+has "and still answers" "Mode system" as "$owner" vaultctl status
 
 say "vaultd-system off $owner"
 quiet "it is turned off, and says where the store went" vaultd-system off "$owner"

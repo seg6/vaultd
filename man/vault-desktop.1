@@ -1,0 +1,61 @@
+.TH VAULT-DESKTOP 1
+.SH NAME
+vault-desktop \- manage personal credentials and application lookups
+.SH SYNOPSIS
+.B vault-desktop
+.RB [ \-\-socket " path" ]
+.SH DESCRIPTION
+Open an existing vault with its password or security key.
+When the vault has an enrolled key and a FIDO device is present, the
+desktop asks for a touch or fingerprint first. If the key requires a PIN,
+enter it when prompted. A password unlock still requires a subsequent
+touch if the vault requires key approval.
+.PP
+Choose New secret to save a token, password or secure note. Select Use with to connect
+an existing personal credential. Enter a program name or an absolute path,
+then select Detect lookup. In the application, request a credential.
+.PP
+For 60 seconds the daemon collects unmatched searches from the selected
+executable. Review the identity and exact attributes before connecting.
+An empty value is different from an absent attribute.
+Retry the action in the application and look for Secret released.
+A release does not establish that the remote service accepted the credential.
+.PP
+In Applications, select an app and open Lookups.
+Choose Manage to test or disconnect a lookup.
+Security lists all connected lookups and lets you lock the vault.
+.PP
+A connection survives a lock but only resolves while the store is unlocked.
+Read permissions apply to an item. They can expire or be revoked separately.
+In system mode, use the normal consent prompt when the app retries.
+Password and token values are single lines. Notes accept line breaks.
+All three have a limit of 1024 bytes.
+.PP
+Edit changes the name, service or username and can replace the value.
+Delete asks for confirmation. Reveal asks before reading a value and
+hides it after 15 seconds or on loss of focus.
+Check access evaluates a desktop request without reading the secret.
+For portal clients it checks retrieval of the client's own key.
+.PP
+Press Ctrl+L to lock the entire vault or Ctrl+Shift+L to lock only
+this window. Desktop lock clears unsaved fields and leaves the vault
+available to applications. Copy value explicitly sends the revealed
+value to the clipboard, where it may persist after locking.
+.SH SETTINGS
+Desktop sessions expire after five minutes without focused input.
+Choose 1, 5, 15 or 30 minutes in Settings. The maximum is eight hours
+regardless of activity. Screen lock and suspend close the desktop session
+by default. The separate vault-session suspend policy still applies.
+.PP
+Revealing values and connecting applications require verification by
+default. Each category can instead reuse verification for up to 60
+seconds. Changing settings requires verification and ends other desktop
+sessions. Activity never extends the verification interval.
+.SH OPTIONS
+.TP
+.BI \-\-socket " path"
+Connect to this core socket instead of the default for this user.
+.SH SEE ALSO
+.BR vaultd (1),
+.BR vault-session (1),
+.BR vaultctl (1)

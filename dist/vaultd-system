@@ -53,6 +53,7 @@ account() {
     own=$home/.local/share/vaultd
     kept=$state/$uid
     unit=vaultd@$uid
+    pending=$state/$uid.switch
 }
 
 # Runs a command as the store's owner, and one as the core's user. What
@@ -107,31 +108,110 @@ holds_store() {
     esac
 }
 
-# The files of a store with their checksums, as `$1` reads them in `$2`.
+# Every entry must be representable in the manifest. Run all checks and
+# reads as the account that owns this side of the move. Keep failures out
+# of pipelines where a successful last command could hide them.
 sums() {
-    "$1" sh -c 'cd -- "$1" && find . -mindepth 1 -maxdepth 1 -type f -exec sha256sum {} + | sort -k 2' sh "$2"
+    "$1" sh -ec '
+        export LC_ALL=C
+        [ ! -L "$1" ] && cd -- "$1" || exit 1
+        for name in .[!.]* ..?* *; do
+            [ -e "$name" ] || [ -L "$name" ] || continue
+            case $name in
+                .* | *[!A-Za-z0-9._-]*) exit 1 ;;
+            esac
+            [ -f "$name" ] && [ ! -L "$name" ] || exit 1
+            sha256sum -- "$name" || exit 1
+        done' sh "$2"
 }
 
-# Copies the files of a store. $1 and $2 run a command as the user of the
-# directory read from ($3) and of the one written to ($4), which exists
-# and is empty. A store is a few files and no directories.
-#
-# The caller removes what was copied from, so the copy is read back and
-# has to be the same files with the same contents before this returns.
+# $1 and $2 are the wrappers for the source and destination accounts.
 copy_store() {
-    "$1" find "$3" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | while IFS= read -r name; do
-        case $name in
-            '' | .* | *[!A-Za-z0-9._-]*) die "unexpected file in $3: $name" ;;
-        esac
-        "$1" cat -- "$3/$name" | "$2" sh -c 'umask 077; cat > "$1"' sh "$4/$name" ||
+    manifest=$(sums "$1" "$3") || die "unexpected entry or read error in $3"
+    existing=$(sums "$2" "$4") || die "cannot verify an empty directory at $4"
+    [ -z "$existing" ] || die "$4 is not empty. Nothing was copied."
+    "$1" test -f "$3/store.db" || die "no store in $3"
+    while read -r checksum name; do
+        [ -n "$checksum" ] && [ -n "$name" ] || die "empty store in $3"
+        "$1" cat -- "$3/$name" | "$2" sh -c 'umask 077; set -C; cat > "$1"' sh "$4/$name" ||
             die "cannot copy $3/$name"
-    done
-    "$2" test -f "$4/store.db" || die "the copy in $4 is incomplete (store.db is missing)"
+    done <<EOF
+$manifest
+EOF
     "$2" sync -f -- "$4" || die "cannot write the copy in $4 to disk"
     read_from=$(sums "$1" "$3") || die "cannot read $3 back"
     written=$(sums "$2" "$4") || die "cannot read $4 back"
-    [ -n "$read_from" ] && [ "$read_from" = "$written" ] ||
+    [ "$manifest" = "$read_from" ] && [ "$manifest" = "$written" ] ||
         die "the copy in $4 is not what $3 holds. Nothing was removed."
+}
+
+# Remove only the entries in the verified copy. A late arrival must
+# survive even if it makes the final rmdir fail.
+remove_copied_files() {
+    current=$(sums "$1" "$2") || die "cannot check $2 before removal"
+    [ "$manifest" = "$current" ] || die "$2 changed after copying. Nothing was removed."
+    [ -n "$manifest" ] || return 0
+    while read -r checksum name; do
+        "$1" rm -- "$2/$name" || die "cannot remove $2/$name"
+    done <<EOF
+$manifest
+EOF
+}
+
+# The journal lives outside both writable stores. Publish it before the
+# directory rename so a retry knows which copy came from which account.
+begin_switch() {
+    temp=$(mktemp "$state/.switch.XXXXXXXX")
+    printf '%s\n%s\n' "$1" "$manifest" > "$temp"
+    mv -T -- "$temp" "$pending"
+    sync -f -- "$state"
+}
+
+read_switch() {
+    direction=$(head -n 1 "$pending")
+    [ "$direction" = "$1" ] || die "finish vaultd-system $direction $user first"
+    manifest=$(tail -n +2 "$pending")
+}
+
+# A retry can find a prefix already removed. Every remaining file
+# must still be one of the files verified before publication.
+retire_source() {
+    if "$1" test -d "$2"; then
+        remaining=$(sums "$1" "$2") || die "cannot verify remaining files in $2"
+        if [ -n "$remaining" ]; then
+            while IFS= read -r line; do
+                printf '%s\n' "$manifest" | grep -Fxq -- "$line" ||
+                    die "source changed in $2. Both copies kept for inspection."
+            done <<EOF
+$remaining
+EOF
+        fi
+        manifest=$remaining
+        remove_copied_files "$1" "$2"
+        if [ "$1" = as_core ]; then
+            rmdir -- "$2"
+        else
+            "$1" rmdir -- "$2"
+            "$1" sync -f -- "$(dirname "$2")"
+        fi
+    else
+        "$1" test ! -e "$2" || die "cannot inspect $2"
+    fi
+    rm -- "$pending"
+    sync -f -- "$state"
+}
+
+# SQLite creates transient side files on open. The published database
+# and service key must still match the original before retrying activation.
+check_destination() {
+    [ -n "$manifest" ] || return 0
+    "$1" test -f "$2/store.db" || die "no store in $2. Source retained."
+    current=$(sums "$1" "$2") || die "cannot inspect $2"
+    for file in store.db service.key; do
+        original=$(printf '%s\n' "$manifest" | awk -v file="$file" '$2==file{print $1}')
+        copied=$(printf '%s\n' "$current" | awk -v file="$file" '$2==file{print $1}')
+        [ "$original" = "$copied" ] || die "$2/$file changed. Source retained for inspection."
+    done
 }
 
 need_root() {
@@ -164,84 +244,150 @@ remove_core_user() {
         echo "$me: could not remove the user $service_user. Remove it with: userdel $service_user" >&2
 }
 
+lock_switch() {
+    install -d -m 0755 "$state"
+    exec 9>"$state/.$uid.lock"
+    flock -n 9 || die "another switch is running for $user"
+    if [ -f "$pending" ]; then
+        read_switch "$1"
+    fi
+}
+
 on() {
     need_root
     account "$1"
+    lock_switch on
     note_front_end
     make_core_user
 
-    if [ -d "$kept" ]; then
+    if [ -d "$kept" ] && [ ! -f "$pending" ]; then
         if holds_store as_owner "$own"; then
-            die "$user has a store in both $kept and $own. Remove one and run this again."
+            die "$user has a store in both $kept and $own. Inspect both before continuing."
         fi
         echo "$me: $user's store is already in $kept"
     else
         owner_manager stop vaultd.socket vaultd.service
         if running=$(pgrep -u "$uid" -x vaultd); then
-            # Nothing has moved yet: put back what was just stopped.
             owner_manager start vaultd.socket
             restart_front_end
             die "$user's own vaultd is still running (pid $(echo "$running" | head -n 1)). Stop it and run this again."
         fi
-        install -d -m 0755 "$state"
-        rm -rf -- "$kept.new"
-        install -d -m 0700 -o "$service_user" -g "$service_user" "$kept.new"
-        if holds_store as_owner "$own"; then
-            copy_store as_owner as_core "$own" "$kept.new"
+        if [ ! -f "$pending" ]; then
+            [ ! -e "$kept.new" ] && [ ! -L "$kept.new" ] || die "inspect the previous staging directory at $kept.new"
+            install -d -m 0700 -o "$service_user" -g "$service_user" "$kept.new"
+            if holds_store as_owner "$own"; then
+                copy_store as_owner as_core "$own" "$kept.new"
+                begin_switch on
+            else
+                echo "$me: $user has no store yet, vaultctl init creates it in $kept"
+            fi
+        fi
+        if [ ! -d "$kept" ]; then
+            if [ -f "$pending" ]; then
+                [ "$(sums as_core "$kept.new")" = "$manifest" ] || die "staged copy changed in $kept.new"
+            fi
             mv -T -- "$kept.new" "$kept"
-            as_owner rm -rf -- "$own"
-            echo "$me: moved $user's store from $own to $kept"
-        else
-            mv -T -- "$kept.new" "$kept"
-            echo "$me: $user has no store yet, \`vaultctl init\` creates it in $kept"
+            sync -f -- "$state"
         fi
     fi
 
-    systemctl enable --now "$unit.socket"
-    restart_front_end
-    as_owner "$bindir/vaultctl" --socket "$run/$uid.sock" status > /dev/null ||
+    if [ -f "$pending" ]; then check_destination as_core "$kept"; fi
+    systemctl enable --now "$unit.socket" || die "could not enable $unit.socket. Retry vaultd-system on $user."
+    answer=$(as_owner "$bindir/vaultctl" --socket "$run/$uid.sock" status) ||
         die "vaultd does not answer $user. Check: journalctl -u $unit.service"
+    if [ -f "$pending" ]; then
+        printf '%s\n' "$answer" | grep -Eq '^(Vault|state:)[[:space:]]+(locked|unlocked)$' ||
+            die "system mode did not open the copied store. Original retained."
+        retire_source as_owner "$own"
+        echo "$me: moved $user's store from $own to $kept"
+    fi
+    restart_front_end
+}
+
+user_health() {
+    if [ -S "/run/user/$uid/systemd/private" ]; then
+        as_owner env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user start vaultd.socket || return 1
+        answer=$(as_owner "$bindir/vaultctl" --socket "/run/user/$uid/vaultd/core.sock" status) || return 1
+    else
+        # A logged-out user has no service manager. Open the published
+        # store as that user and check the same status RPC on a private socket.
+        answer=$(as_owner sh -eu -c '
+            probe=$(mktemp -d /tmp/vaultd-health.XXXXXXXX)
+            "$1/vaultd" --socket "$probe/core.sock" --data-dir "$2" --no-prompter --no-ssh-agent &
+            child=$!
+            cleanup() {
+                kill "$child" 2>/dev/null || true
+                wait "$child" 2>/dev/null || true
+                rm -f -- "$probe/core.sock"
+                rmdir "$probe"
+            }
+            trap cleanup EXIT
+            i=0
+            while [ ! -S "$probe/core.sock" ]; do
+                kill -0 "$child" && [ "$i" -lt 100 ] || exit 1
+                sleep 0.05
+                i=$((i + 1))
+            done
+            "$1/vaultctl" --socket "$probe/core.sock" status
+        ' sh "$bindir" "$own") || return 1
+    fi
+    printf '%s\n' "$answer" | grep -Eq '^(Vault|state:)[[:space:]]+(locked|unlocked)$'
 }
 
 off() {
     need_root
     account "$1"
-    [ -d "$kept" ] || die "system mode is not on for $user"
+    lock_switch off
     note_front_end
-    if holds_store as_core "$kept" && holds_store as_owner "$own"; then
-        die "$user has a store in both $kept and $own. Remove one and run this again."
+    if [ ! -f "$pending" ]; then
+        [ -d "$kept" ] || die "system mode is not on for $user"
+        if holds_store as_core "$kept" && holds_store as_owner "$own"; then
+            die "$user has a store in both $kept and $own. Inspect both before continuing."
+        fi
+        [ ! -e "$kept.off" ] && [ ! -L "$kept.off" ] || die "inspect the previous staging directory at $kept.off"
+        systemctl disable --now "$unit.socket"
+        systemctl stop "$unit.service"
+        rm -f -- "$run/$uid.sock" "$run/$uid.ssh-agent.sock" "$run/$uid.admin.sock"
+        manifest=
+        if holds_store as_core "$kept"; then
+            as_owner mkdir -p -m 0700 -- "$(dirname "$own")"
+            as_owner mkdir -m 0700 -- "$own.new"
+            copy_store as_core as_owner "$kept" "$own.new"
+        elif [ -e "$kept/store.db" ] || [ -L "$kept/store.db" ]; then
+            die "there is a store in $kept that was not moved. Nothing was removed."
+        fi
+        begin_switch off
     fi
-
-    systemctl disable --now "$unit.socket"
-    systemctl stop "$unit.service"
-    # The unit removes its socket; one a core left that was started by
-    # hand would still say the system keeps the store.
-    rm -f -- "$run/$uid.sock" "$run/$uid.ssh-agent.sock" "$run/$uid.admin.sock"
-    moved=no
-    if holds_store as_core "$kept"; then
-        as_owner mkdir -p -m 0700 -- "$own"
-        copy_store as_core as_owner "$kept" "$own"
-        moved=yes
+    if [ -d "$kept" ]; then
+        [ "$(sums as_core "$kept")" = "$manifest" ] || die "unverified files remain in $kept"
+        if [ -n "$manifest" ]; then
+            if as_owner test -d "$own.new"; then
+                [ "$(sums as_owner "$own.new")" = "$manifest" ] || die "staged copy changed in $own.new"
+                as_owner mv -T -- "$own.new" "$own"
+                as_owner sync -f -- "$own"
+            fi
+            check_destination as_owner "$own"
+        fi
+        mv -T -- "$kept" "$kept.off"
+        sync -f -- "$state"
+    fi
+    if [ -n "$manifest" ]; then
+        check_destination as_owner "$own"
+        user_health || die "user mode did not answer. Original kept in $kept.off. Retry vaultd-system off $user."
         echo "$me: moved $user's store from $kept to $own"
+    else
+        owner_manager start vaultd.socket
     fi
-    # Root's own look, before what is left goes: a store the core's user
-    # did not show is not one to remove.
-    if [ "$moved" = no ] && { [ -e "$kept/store.db" ] || [ -L "$kept/store.db" ]; }; then
-        die "there is a store in $kept that was not moved. Nothing was removed."
-    fi
-    # Out of the way in one step: the directory is what says the system
-    # keeps the store.
-    rm -rf -- "$kept.off"
-    mv -T -- "$kept" "$kept.off"
-    rm -rf -- "$kept.off"
+    retire_source as_core "$kept.off"
     remove_core_user
-
-    owner_manager start vaultd.socket
     restart_front_end
 }
 
 status_of() {
     account "$1"
+    if [ -f "$pending" ]; then
+        echo "$user: incomplete switch. Inspect $pending and rerun the same command."
+    fi
     if [ -d "$kept" ]; then
         socket=$(systemctl is-enabled "$unit.socket" 2> /dev/null || true)
         core=$(systemctl is-active "$unit.service" 2> /dev/null || true)

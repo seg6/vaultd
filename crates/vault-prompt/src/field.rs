@@ -12,8 +12,10 @@ use eframe::egui::{
 use vaultd_proto::Secret;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::theme::Palette;
 use crate::theme::{BODY, CONTROL_HEIGHT, RADIUS};
-use crate::widgets::{Look, lock};
+use eframe::egui::{Color32, Pos2, epaint::PathShape};
+use std::f32::consts::PI;
 
 /// Bytes of password accepted. The buffer is allocated once at this size.
 pub const LIMIT: usize = 1024;
@@ -27,12 +29,31 @@ const RIGHT: f32 = 12.0;
 
 pub struct PasswordField {
     text: Zeroizing<String>,
+    filtered: bool,
+    multiline: bool,
+}
+
+impl Default for PasswordField {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PasswordField {
     pub fn new() -> Self {
         PasswordField {
             text: Zeroizing::new(String::with_capacity(LIMIT)),
+            filtered: false,
+            multiline: false,
+        }
+    }
+
+    /// The desktop note field shares the password buffer and masking.
+    /// Authentication fields never accept line breaks.
+    pub fn note() -> Self {
+        Self {
+            multiline: true,
+            ..Self::new()
         }
     }
 
@@ -40,7 +61,12 @@ impl PasswordField {
         self.text.is_empty()
     }
 
+    pub fn filtered(&self) -> bool {
+        self.filtered
+    }
+
     pub fn clear(&mut self) {
+        self.filtered = false;
         // Wipes the whole allocation and keeps it for the next attempt.
         self.text.zeroize();
     }
@@ -52,14 +78,16 @@ impl PasswordField {
         secret
     }
 
-    pub(crate) fn push(&mut self, input: &str) {
+    pub fn push(&mut self, input: &str) {
         for c in input.chars() {
-            if c.is_control() {
+            if c.is_control() && !(self.multiline && c == '\n') {
+                self.filtered = true;
                 continue;
             }
             // Staying within the first allocation means no stale copy is
             // left behind by a reallocation.
             if self.text.len() + c.len_utf8() > LIMIT {
+                self.filtered = true;
                 break;
             }
             self.text.push(c);
@@ -71,6 +99,11 @@ impl PasswordField {
             Event::Text(text) | Event::Paste(text) | Event::Ime(ImeEvent::Commit(text)) => {
                 self.push(text);
             }
+            Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                ..
+            } if self.multiline => self.push("\n"),
             Event::Key {
                 key: Key::Backspace,
                 pressed: true,
@@ -94,7 +127,7 @@ impl PasswordField {
     }
 
     /// Draws the field. `label` is what a screen reader calls it.
-    pub fn show(&mut self, ui: &mut Ui, look: &Look, enabled: bool, label: &str) -> Response {
+    pub fn show(&mut self, ui: &mut Ui, palette: Palette, enabled: bool, label: &str) -> Response {
         let sense = if enabled {
             Sense::click()
         } else {
@@ -120,7 +153,6 @@ impl PasswordField {
             response.mark_changed();
         }
 
-        let palette = look.palette;
         let stroke = if focused {
             Stroke::new(1.5, palette.accent)
         } else {
@@ -200,6 +232,27 @@ impl PasswordField {
     }
 }
 
+/// A padlock about 10 by 12 points at `scale` 1.
+pub fn lock(painter: &egui::Painter, centre: Pos2, scale: f32, color: Color32) {
+    let body = Rect::from_center_size(
+        centre + vec2(0.0, 2.2 * scale),
+        vec2(9.5 * scale, 7.0 * scale),
+    );
+    painter.rect_filled(body, CornerRadius::same(2), color);
+    let top = pos2(centre.x, centre.y - 1.4 * scale);
+    let reach = 2.9 * scale;
+    let shackle: Vec<Pos2> = (0..=12)
+        .map(|step| {
+            let angle = PI + PI * step as f32 / 12.0;
+            pos2(top.x + reach * angle.cos(), top.y + reach * angle.sin())
+        })
+        .collect();
+    let mut points = vec![pos2(top.x - reach, top.y + 1.6 * scale)];
+    points.extend(shackle);
+    points.push(pos2(top.x + reach, top.y + 1.6 * scale));
+    painter.add(PathShape::line(points, Stroke::new(1.5 * scale, color)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,6 +266,17 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn only_notes_accept_line_breaks() {
+        let mut field = PasswordField::note();
+        field.handle(&Event::Paste("one\ntwo".into()));
+        field.handle(&key(Key::Enter, Modifiers::NONE));
+        assert_eq!(field.take().expose(), b"one\ntwo\n");
+        let mut password = PasswordField::new();
+        password.push("one\ntwo");
+        assert!(password.filtered());
     }
 
     #[test]

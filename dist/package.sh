@@ -34,7 +34,7 @@ debian | ubuntu)
     apt-get update
     apt-get install -y --no-install-recommends \
         build-essential ca-certificates curl debhelper dpkg-dev fakeroot \
-        libfido2-dev libpam0g-dev libxkbcommon-dev pkgconf
+        libfido2-dev libpam0g-dev libudev-dev libxkbcommon-dev pkgconf
     if [ "$kind" = ubuntu ]; then
         apt-get install -y --no-install-recommends cargo-1.97 rustc-1.97
         path=/usr/lib/rust-1.97/bin:/usr/bin:/bin
@@ -62,13 +62,15 @@ fedora)
     ;;
 arch)
     pacman -Syu --noconfirm --needed base-devel rust pam libcap dbus \
-        libfido2 libxkbcommon pkgconf procps-ng util-linux
+        libfido2 systemd-libs libxkbcommon pkgconf procps-ng util-linux
     # The PKGBUILD fetches the tag's archive from GitHub; here it is given.
     tar xOf "$archive" "$name/dist/arch/PKGBUILD" > "$work/PKGBUILD"
     tar xOf "$archive" "$name/dist/arch/vaultd.install" > "$work/vaultd.install"
     cp "$archive" "$work/"
     sed -i "s|^source=.*|source=('$name.tar.gz')|" "$work/PKGBUILD"
-    if [ "$(sed -n 's/^pkgver=//p' "$work/PKGBUILD")" != "$version" ]; then
+    checksum=$(sha256sum "$archive")
+    sed -i "s|^sha256sums=.*|sha256sums=('${checksum%% *}')|" "$work/PKGBUILD"
+    if [ "$(sed -n 's/^_version=//p' "$work/PKGBUILD")" != "$version" ]; then
         echo "dist/package.sh: dist/arch/PKGBUILD is not at $version" >&2
         exit 1
     fi

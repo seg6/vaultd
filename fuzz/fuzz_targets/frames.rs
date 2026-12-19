@@ -1,5 +1,6 @@
 //! Arbitrary bytes on a socket, read as frames the way the core reads
 //! them, until they run out or one is refused.
+
 #![no_main]
 
 use std::io::Write;

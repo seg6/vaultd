@@ -1,7 +1,7 @@
 //! The SQLite file. This layer stores and fetches rows; it never sees a key
 //! or a plaintext.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS audit (
 
 /// The format this code writes. It goes up whenever a store written by
 /// this version could not be read by the one before.
-pub const FORMAT_VERSION: u8 = 2;
+pub const FORMAT_VERSION: u8 = 3;
 
 /// One step from a format to the next. It runs inside the transaction that
 /// brings a store up to date, so it either happens or does not.
@@ -102,10 +102,20 @@ pub struct Step {
 /// here. The number goes up all the same: a version that knows nothing
 /// of the note would write an item back without it, and a permission
 /// that was no longer good for the item would be again.
-pub const STEPS: &[Step] = &[Step {
-    from: 1,
-    run: |_| Ok(()),
-}];
+///
+/// Format 3 keeps the creator and owner apart from the writer. Older
+/// cores would ignore and then erase this boundary. Existing rows stay
+/// unassigned until reviewed, so the step only advances the format.
+pub const STEPS: &[Step] = &[
+    Step {
+        from: 1,
+        run: |_| Ok(()),
+    },
+    Step {
+        from: 2,
+        run: |_| Ok(()),
+    },
+];
 
 pub const SLOT_PASSWORD: i64 = 0;
 pub const SLOT_FIDO2: i64 = 1;
@@ -166,6 +176,7 @@ pub struct Db {
     failed: Cell<bool>,
     /// `total_changes` when the outermost transaction began.
     changes: Cell<u64>,
+    after_commit: RefCell<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 fn id_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Id> {
@@ -177,6 +188,53 @@ fn id_at(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Id> {
             "identifier is not 16 bytes".into(),
         )
     })
+}
+
+/// Keep the owner available to nested operations while a transaction is
+/// active. Only this scope can finish it. An unwind always rolls it back.
+struct Transaction<T> {
+    owner: T,
+    db: fn(&T) -> &Db,
+    active: bool,
+}
+
+impl<T> Drop for Transaction<T> {
+    fn drop(&mut self) {
+        if self.active {
+            // The caller is already unwinding. Never run commit effects.
+            let _ = (self.db)(&self.owner).end(false);
+        }
+    }
+}
+
+/// On failure, tell the owner whether SQLite undid writes or failed to
+/// finish the transaction. Either can invalidate cached state.
+pub(crate) fn transaction_on<T, R>(
+    owner: T,
+    db: fn(&T) -> &Db,
+    work: impl FnOnce(&mut T) -> Result<R>,
+    failed: impl FnOnce(&mut T, bool),
+) -> Result<R> {
+    db(&owner).begin()?;
+    let mut transaction = Transaction {
+        owner,
+        db,
+        active: true,
+    };
+    let result = work(&mut transaction.owner);
+    transaction.active = false;
+    match db(&transaction.owner).end(result.is_ok()) {
+        Err(err) => {
+            failed(&mut transaction.owner, true);
+            Err(err)
+        }
+        Ok(undone) => {
+            if result.is_err() {
+                failed(&mut transaction.owner, undone);
+            }
+            result
+        }
+    }
 }
 
 impl Db {
@@ -225,6 +283,7 @@ impl Db {
             depth: Cell::new(0),
             failed: Cell::new(false),
             changes: Cell::new(0),
+            after_commit: RefCell::default(),
         })
     }
 
@@ -332,9 +391,18 @@ impl Db {
         Ok(problems)
     }
 
+    /// Effects visible outside SQLite must wait for the outermost commit.
+    pub(crate) fn after_commit(&self, effect: impl FnOnce() + Send + 'static) {
+        if self.depth.get() == 0 {
+            effect();
+        } else {
+            self.after_commit.borrow_mut().push(Box::new(effect));
+        }
+    }
+
     /// Starts a transaction, or joins the one that is open. Every `begin`
     /// is followed by one [`Db::end`].
-    pub fn begin(&self) -> Result<()> {
+    fn begin(&self) -> Result<()> {
         if self.depth.get() == 0 {
             self.conn.execute_batch("BEGIN IMMEDIATE")?;
             self.failed.set(false);
@@ -350,8 +418,12 @@ impl Db {
     ///
     /// Returns true when rows that had already been changed were put back:
     /// whoever keeps a picture of the store in memory has to refresh it.
-    pub fn end(&self, ok: bool) -> Result<bool> {
-        let depth = self.depth.get().saturating_sub(1);
+    fn end(&self, ok: bool) -> Result<bool> {
+        let depth = self
+            .depth
+            .get()
+            .checked_sub(1)
+            .ok_or_else(|| Error::Internal("no active transaction".into()))?;
         self.depth.set(depth);
         if !ok {
             self.failed.set(true);
@@ -359,17 +431,23 @@ impl Db {
         if depth > 0 {
             return Ok(false);
         }
+        let effects = self.after_commit.take();
         let touched = self.conn.total_changes() != self.changes.get();
         if !self.failed.get() {
             match self.conn.execute_batch("COMMIT") {
-                Ok(()) => return Ok(false),
+                Ok(()) => {
+                    for effect in effects {
+                        effect();
+                    }
+                    return Ok(false);
+                }
                 Err(err) => {
                     let _ = self.conn.execute_batch("ROLLBACK");
                     return Err(err.into());
                 }
             }
         }
-        let _ = self.conn.execute_batch("ROLLBACK");
+        self.conn.execute_batch("ROLLBACK")?;
         if ok {
             // The caller believes it worked, and it did not.
             return Err(Error::Internal(
@@ -382,13 +460,8 @@ impl Db {
     /// Runs `work` in one transaction, rolling back if it fails. Inside
     /// another transaction it becomes part of that one.
     pub fn transaction<T>(&self, work: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
-        self.begin()?;
-        let result = work(self);
-        self.end(result.is_ok())?;
-        result
+        transaction_on(self, |db| db, |db| work(db), |_, _| {})
     }
-
-    // --- meta ---
 
     pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self
@@ -405,8 +478,6 @@ impl Db {
         )?;
         Ok(())
     }
-
-    // --- keyslots ---
 
     pub fn keyslot_insert(&self, slot: &Keyslot) -> Result<()> {
         self.conn.execute(
@@ -472,8 +543,6 @@ impl Db {
         Ok(())
     }
 
-    // --- collections ---
-
     pub fn collection_put(&self, row: &CollectionRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO collections (id, version, protection, metadata, meta_ct)
@@ -538,8 +607,6 @@ impl Db {
             })? as u64)
     }
 
-    // --- aliases ---
-
     pub fn alias_get(&self, name: &str) -> Result<Option<Id>> {
         Ok(self
             .conn
@@ -581,8 +648,6 @@ impl Db {
         })
     }
 
-    // --- items ---
-
     pub fn item_put(&self, row: &ItemRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO items (id, collection_id, version, meta_ct, secret_ct)
@@ -603,21 +668,31 @@ impl Db {
     }
 
     pub fn item(&self, id: &Id) -> Result<Option<ItemRow>> {
+        self.item_row(
+            id,
+            "SELECT id, collection_id, version, meta_ct, secret_ct FROM items WHERE id = ?1",
+        )
+    }
+
+    pub(super) fn descriptor(&self, id: &Id) -> Result<Option<ItemRow>> {
+        self.item_row(
+            id,
+            "SELECT id, collection_id, version, meta_ct, X'' FROM items WHERE id = ?1",
+        )
+    }
+
+    fn item_row(&self, id: &Id, query: &str) -> Result<Option<ItemRow>> {
         Ok(self
             .conn
-            .query_row(
-                "SELECT id, collection_id, version, meta_ct, secret_ct FROM items WHERE id = ?1",
-                [id.as_bytes()],
-                |r| {
-                    Ok(ItemRow {
-                        id: id_at(r, 0)?,
-                        collection: id_at(r, 1)?,
-                        version: r.get::<_, i64>(2)? as u64,
-                        meta_ct: r.get(3)?,
-                        secret_ct: r.get(4)?,
-                    })
-                },
-            )
+            .query_row(query, [id.as_bytes()], |r| {
+                Ok(ItemRow {
+                    id: id_at(r, 0)?,
+                    collection: id_at(r, 1)?,
+                    version: r.get::<_, i64>(2)? as u64,
+                    meta_ct: r.get(3)?,
+                    secret_ct: r.get(4)?,
+                })
+            })
             .optional()?)
     }
 
@@ -660,8 +735,6 @@ impl Db {
         };
         Ok(count as u64)
     }
-
-    // --- attribute tags ---
 
     pub fn tags_replace(&self, item: &Id, tags: &[[u8; 16]]) -> Result<()> {
         self.transaction(|db| {
@@ -710,6 +783,17 @@ impl Db {
     }
 
     /// Every item, optionally within one collection.
+    pub fn item_page(&self, after: Option<Id>, limit: usize) -> Result<Vec<(Id, Id)>> {
+        let start = after.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,collection_id FROM items WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let rows = stmt.query_map(params![start, limit as i64], |r| {
+            Ok((id_at(r, 0)?, id_at(r, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn all_items(&self, collection: Option<&Id>) -> Result<Vec<(Id, Id)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, collection_id FROM items
@@ -720,8 +804,6 @@ impl Db {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-
-    // --- grants ---
 
     pub fn grant_put(&self, id: &Id, ct: &[u8]) -> Result<()> {
         self.conn.execute(
@@ -762,8 +844,6 @@ impl Db {
             > 0)
     }
 
-    // --- sealed blobs ---
-
     pub fn sealed_get(&self, name: &str) -> Result<Option<(u64, Vec<u8>)>> {
         Ok(self
             .conn
@@ -783,8 +863,6 @@ impl Db {
         )?;
         Ok(())
     }
-
-    // --- audit ---
 
     pub fn audit_append(&self, row: &AuditRow) -> Result<()> {
         self.conn.execute(
@@ -825,6 +903,18 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn audit_range(&self, after: u64, through: u64) -> Result<Vec<AuditRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, ts, record, mac FROM audit
+             WHERE seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT 129",
+        )?;
+        let rows = stmt.query_map(
+            [after, through].map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+            Self::audit_from,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// When the oldest record was written.
     pub fn audit_oldest(&self) -> Result<Option<i64>> {
         Ok(self
@@ -835,12 +925,14 @@ impl Db {
             .optional()?)
     }
 
-    /// The newest record written before `ts`.
+    /// The last record in the expired prefix. Wall time can go backwards.
     pub fn audit_last_before(&self, ts: i64) -> Result<Option<AuditRow>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT seq, ts, record, mac FROM audit WHERE ts < ?1 ORDER BY seq DESC LIMIT 1",
+                "SELECT seq, ts, record, mac FROM audit
+                 WHERE seq < COALESCE((SELECT MIN(seq) FROM audit WHERE ts >= ?1), 9223372036854775807)
+                 ORDER BY seq DESC LIMIT 1",
                 [ts],
                 Self::audit_from,
             )
@@ -873,6 +965,25 @@ impl Db {
 mod tests {
     use super::*;
     use crate::vault::tests::TempDir;
+
+    #[test]
+    fn unwinding_discards_writes_and_commit_effects() {
+        let dir = TempDir::new("db-unwind");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db = Db::open(&dir.0.join("store.db")).unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = db.transaction(|db| {
+                db.meta_set("pending", b"value")?;
+                db.after_commit(|| panic!("rolled back effect ran"));
+                panic!("interrupted transaction");
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(db.meta_get("pending").unwrap(), None);
+        assert!(db.conn.is_autocommit());
+        assert!(db.after_commit.borrow().is_empty());
+        db.transaction(|db| db.meta_set("next", b"value")).unwrap();
+    }
 
     #[test]
     fn transactions_nest_and_one_failure_undoes_all_of_it() {

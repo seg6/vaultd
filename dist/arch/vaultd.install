@@ -12,6 +12,7 @@ post_install() {
 ==> vaultd: not set up yet. As the user who keeps the store:
         systemctl --user enable --now vaultd.socket vault-session.service
         vaultctl init
+    Save the recovery code shown on the terminal.
         vaultctl doctor
     From another keyring: /usr/share/doc/vaultd/switching.md
 MSG
@@ -19,6 +20,8 @@ MSG
 
 post_upgrade() {
     _capability
+    echo '==> vaultd: protocol 8 needs matching clients and services.'
+    echo '    For unattended init or recovery rotation, supply --recovery-fd FD.'
     # What runs keeps running the old programs until it is restarted.
     if pgrep -x 'vaultd|vault-session' >/dev/null 2>&1; then
         cat <<'MSG'

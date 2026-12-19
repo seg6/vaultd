@@ -36,7 +36,7 @@ const VERSION: u8 = 1;
 /// A header is a salt and four numbers.
 const MAX_HEADER: usize = 1024;
 /// Far more than a keyring holds, and little enough to read into memory.
-pub const MAX_BACKUP: u64 = 256 << 20;
+pub const MAX_BACKUP: u64 = vaultd_proto::MAX_BACKUP_BYTES as u64;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -128,18 +128,21 @@ pub fn write(mut file: &File, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Everything `file` holds, from its start.
-pub fn read(mut file: &File) -> Result<Zeroizing<Vec<u8>>> {
-    let size = file.metadata()?.len();
+fn check_size(size: u64) -> Result<()> {
     if size > MAX_BACKUP {
         return Err(Error::invalid("the file is too large to be a backup"));
     }
+    Ok(())
+}
+
+/// Everything `file` holds, from its start.
+pub fn read(mut file: &File) -> Result<Zeroizing<Vec<u8>>> {
+    let size = file.metadata()?.len();
+    check_size(size)?;
     file.seek(SeekFrom::Start(0))?;
     let mut contents = Zeroizing::new(Vec::with_capacity(size as usize));
     file.take(MAX_BACKUP + 1).read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_BACKUP {
-        return Err(Error::invalid("the file is too large to be a backup"));
-    }
+    check_size(contents.len() as u64)?;
     Ok(contents)
 }
 
@@ -161,7 +164,7 @@ impl Inner {
         export: Export,
     ) -> Result<Reply> {
         let created = now();
-        let (file, contents, exported) = {
+        let (file, contents, exported, mut record) = {
             let state = self.lock();
             let cx = state.cx(session, caller);
             state.may_back_up(&cx)?;
@@ -176,8 +179,9 @@ impl Inner {
                     .sum(),
                 grants: backup.grants.len() as u64,
             };
-            let contents = frame::encode_large(&backup)?;
-            let mut record = cx.record("Export", "ok");
+            let contents = frame::encode_bounded(&backup, vaultd_proto::MAX_BACKUP_BYTES)
+                .map_err(|_| Error::invalid("the backup exceeds 256 MiB"))?;
+            let mut record = cx.record("Export", "started");
             note(
                 &mut record,
                 match export.passphrase {
@@ -187,16 +191,23 @@ impl Inner {
             );
             note(&mut record, format!("{} items", exported.items));
             // No record, no export.
-            state.record(record)?;
-            (file, contents, exported)
+            state.record(record.clone())?;
+            (file, contents, exported, record)
         };
-        let written = match &export.passphrase {
-            Some(passphrase) => {
-                Zeroizing::new(seal(passphrase.expose(), self.kdf(), created, &contents)?)
-            }
-            None => contents,
-        };
-        write(&file, &written).map_err(|err| file_error("write", err))?;
+        let result = (|| {
+            check_size(contents.len() as u64)?;
+            let written = match &export.passphrase {
+                Some(passphrase) => {
+                    Zeroizing::new(seal(passphrase.expose(), self.kdf(), created, &contents)?)
+                }
+                None => contents,
+            };
+            check_size(written.len() as u64)?;
+            write(&file, &written).map_err(|err| file_error("write", err))
+        })();
+        record.outcome = if result.is_ok() { "ok" } else { "failed" }.into();
+        self.lock().record(record)?;
+        result?;
         Ok(Reply::Exported(exported))
     }
 
@@ -229,10 +240,9 @@ impl Inner {
         };
         let backup: Backup = frame::decode(&contents).map_err(|_| unreadable())?;
         drop(contents);
-        if backup.format != BACKUP_FORMAT {
+        if !(1..=BACKUP_FORMAT).contains(&backup.format) {
             return Err(Error::invalid(format!(
-                "the backup contents have format {}, but this vaultd reads format \
-                 {BACKUP_FORMAT}. It was written by a newer vaultd.",
+                "unsupported backup contents format {}. This vaultd reads formats 1 through {BACKUP_FORMAT}.",
                 backup.format
             )));
         }
@@ -301,12 +311,31 @@ impl State {
 
     fn restore(&mut self, cx: &Cx<'_>, backup: Backup, with_grants: bool) -> Result<Imported> {
         let policy = match &backup.policy {
-            Some(policy) => Some(frame::encode(policy)?),
-            None => None,
+            Some(policy) if self.vault.sealed_get("policy")?.is_none() => {
+                if self.keys.keys.is_empty()
+                    && policy
+                        .rules
+                        .iter()
+                        .any(|r| r.level == Some(vaultd_proto::Level::Touch))
+                {
+                    return Err(Error::invalid(
+                        "the backup policy requires a security key. Add a key before importing.",
+                    ));
+                }
+                Some(frame::encode(policy)?)
+            }
+            _ => None,
         };
         let mut record = cx.record("Import", "ok");
         let (restored, imported) = self.atomically(|state| {
             let restored = state.vault.restore(&backup.collections)?;
+            let mut newest = state.grants.clock();
+            for (id, _) in &restored.items_added {
+                if let Some(writer) = state.vault.item_meta(id)?.written {
+                    newest = newest.max(writer.at);
+                }
+            }
+            state.grants.advance(&state.vault, newest)?;
             for collection in &restored.collections_removed {
                 state
                     .grants
@@ -324,7 +353,7 @@ impl State {
             }
             // A store that has a policy of its own keeps it.
             let policy_restored = match &policy {
-                Some(sealed) if state.vault.sealed_get("policy")?.is_none() => {
+                Some(sealed) => {
                     state.vault.sealed_put("policy", sealed)?;
                     true
                 }
@@ -357,6 +386,7 @@ impl State {
             && let Some(policy) = backup.policy
         {
             self.policy = policy;
+            self.invalidate_inventory();
         }
         for id in restored.collections_added {
             self.emit(Event::CollectionCreated(ById { id }));
@@ -378,6 +408,12 @@ impl State {
         cx.require_fresh()?;
         let checked = self.vault.check()?;
         let mut problems = checked.problems;
+        if self.vault.desktop_settings().is_err() {
+            problems.push("desktop settings cannot be verified".into());
+        }
+        if crate::lookups::Lookups::read(&self.vault).is_err() {
+            problems.push("saved lookup connections cannot be verified".into());
+        }
 
         let rows = self.vault.grant_rows()?;
         let stored = self.vault.grants_load()?;
@@ -439,6 +475,15 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limit_includes_the_encrypted_envelope() {
+        let overhead = seal(b"pw", KdfParams::TESTING, 1, b"").unwrap().len() as u64;
+        assert!(overhead > 0);
+        let payload = MAX_BACKUP - overhead;
+        assert!(check_size(payload + overhead).is_ok());
+        assert!(check_size(payload + 1 + overhead).is_err());
+    }
 
     #[test]
     fn a_backup_opens_with_its_passphrase_and_nothing_else() {

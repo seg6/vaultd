@@ -24,6 +24,12 @@ use vaultd::crypto::KdfParams;
 use vaultd::server;
 use vaultd_proto::*;
 
+#[path = "claims/faults.rs"]
+mod faults;
+
+#[path = "claims/desktop.rs"]
+mod desktop;
+
 struct Daemon {
     dir: PathBuf,
     socket: PathBuf,
@@ -984,7 +990,18 @@ fn as_another_program(daemon: &Daemon, act: &str, item: Option<Id>) -> Result<St
     if let Some(item) = item {
         command.env("VAULTD_CLAIMS_ITEM", item.to_string());
     }
-    assert!(command.status().unwrap().success(), "{act} did not run");
+    // A concurrent test can fork during the copy. Its child holds the
+    // writable descriptor until exec, so retry only that transient error.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match command.status() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert!(status.success(), "{act} did not run");
     let said = std::fs::read_to_string(&said).unwrap();
     match said.split_once(':').unwrap() {
         ("ok", told) => Ok(told.to_owned()),
@@ -1009,6 +1026,19 @@ fn another_program() {
     let mut client = Client::connect(&socket, "another").unwrap().0;
     let attrs: Attrs = [("service".to_owned(), "forge".to_owned())].into();
     let result = match act.as_str() {
+        "wallet" => client.call(wallet_key("second")).map(|reply| {
+            let Reply::Item(item) = reply else { panic!() };
+            item.id.to_string()
+        }),
+        "browser" => client.call(browser_key("second", true)).map(|reply| {
+            let Reply::Item(item) = reply else { panic!() };
+            item.id.to_string()
+        }),
+        "browser-search" => Ok(browser_search(&mut client)
+            .iter()
+            .map(|i| i.id.to_string())
+            .collect::<Vec<_>>()
+            .join(",")),
         // An item where the other program will look for its own.
         "plant" => client
             .call(Call::CreateItem(CreateItem {
@@ -1127,4 +1157,366 @@ fn a_program_that_leaves_an_item_for_another_does_not_get_what_the_other_stores(
         }))
         .unwrap();
     assert_eq!(read(&mut daemon.connect(), id).unwrap(), "token 2");
+}
+
+#[test]
+fn review_reapprove_after_writer_changes() {
+    let (daemon, mut owner) = Daemon::initialised("reviewwriter");
+    let id: Id = as_another_program(&daemon, "plant", None)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let allow = |ops| {
+        Call::AddGrant(AddGrant {
+            exe: "/usr/bin/sleep".into(),
+            object: ObjectMatch::Item(id),
+            ops,
+        })
+    };
+    let Reply::Grant(old) = owner.call(allow(Ops::ALL)).unwrap() else {
+        panic!()
+    };
+    owner
+        .call(Call::UpdateItem(UpdateItem {
+            id,
+            label: None,
+            attrs: None,
+            secret: Some(Secret::from("new")),
+            content_type: None,
+        }))
+        .unwrap();
+    let Reply::Grant(renewed) = owner.call(allow(Ops::READ)).unwrap() else {
+        panic!()
+    };
+    let Reply::Item(item) = owner.call(Call::GetItem(ById { id })).unwrap() else {
+        panic!()
+    };
+    let meta = item.meta.unwrap();
+    let written = meta.written.unwrap();
+    assert_eq!(meta.owner, meta.creator);
+    assert_ne!(meta.owner.as_ref().unwrap(), &written.by);
+    assert_ne!(renewed.subject, written.by);
+    assert!(old.seq <= written.at);
+    assert!(renewed.seq > written.at);
+    assert_eq!(renewed.ops, Ops::READ);
+}
+
+fn browser_attrs() -> Attrs {
+    [
+        (
+            "xdg:schema".into(),
+            "chrome_libsecret_os_crypt_password_v2".into(),
+        ),
+        ("application".into(), "chromium".into()),
+    ]
+    .into()
+}
+
+fn browser_key(secret: &str, replace: bool) -> Call {
+    Call::CreateItem(CreateItem {
+        collection: CollectionRef::Alias("default".into()),
+        label: "Chromium Safe Storage".into(),
+        attrs: browser_attrs(),
+        secret: Secret::from(secret),
+        content_type: "text/plain".into(),
+        replace,
+    })
+}
+
+fn browser_search(client: &mut Client) -> Vec<ItemRef> {
+    let Reply::Items(items) = client
+        .call(Call::Search(Search {
+            attrs: browser_attrs(),
+            collection: None,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    items
+}
+
+#[test]
+fn same_chromium_attributes_stay_separate_across_clients_and_lock() {
+    let (daemon, mut admin) = Daemon::initialised("safe-storage");
+    let mut app = daemon.connect();
+    let Reply::Item(first) = app.call(browser_key("first", true)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        as_another_program(&daemon, "browser-search", None).unwrap(),
+        ""
+    );
+    let second: Id = as_another_program(&daemon, "browser", None)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(first.id, second);
+    assert_eq!(
+        as_another_program(&daemon, "browser-search", None).unwrap(),
+        second.to_string()
+    );
+    assert_eq!(browser_search(&mut app).len(), 1);
+    assert_eq!(
+        code(app.call(browser_key("duplicate", false))),
+        ErrorCode::Exists
+    );
+    assert_eq!(read(&mut app, first.id).unwrap(), "first");
+    assert_eq!(read(&mut app, second).unwrap_err().code, ErrorCode::Denied);
+    let Reply::Items(list) = app
+        .call(Call::ListItems(ListItems {
+            collection: CollectionRef::Alias("default".into()),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, first.id);
+    for action in ["read", "write", "delete"] {
+        assert_eq!(
+            as_another_program(&daemon, action, Some(first.id)).unwrap_err(),
+            "Denied"
+        );
+    }
+    assert_eq!(
+        code(app.call(Call::UpdateItem(UpdateItem {
+            id: first.id,
+            label: None,
+            secret: None,
+            attrs: Some(Attrs::new()),
+            content_type: None
+        }))),
+        ErrorCode::Invalid
+    );
+    assert_eq!(
+        code(admin.call(Call::AddGrant(AddGrant {
+            exe: "/usr/bin/sleep".into(),
+            object: ObjectMatch::Item(first.id),
+            ops: Ops::READ
+        }))),
+        ErrorCode::Denied
+    );
+    admin.call(Call::Lock).unwrap();
+    assert_eq!(
+        as_another_program(&daemon, "browser-search", None).unwrap(),
+        second.to_string()
+    );
+    let locked = browser_search(&mut app);
+    assert_eq!(locked.len(), 1);
+    assert_eq!(locked[0].access, Access::Locked);
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+    let Reply::Item(replaced) = app.call(browser_key("updated", true)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(replaced.id, first.id);
+    assert_eq!(
+        as_another_program(&daemon, "read", Some(second)).unwrap(),
+        "second"
+    );
+    assert_eq!(read(&mut app, first.id).unwrap(), "updated");
+    let Reply::Check(check) = admin.call(Call::Check).unwrap() else {
+        panic!()
+    };
+    assert!(check.ok, "{:?}", check.problems);
+}
+
+#[test]
+fn an_updated_build_needs_review_and_keeps_the_existing_key() {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let (daemon, mut admin) = Daemon::initialised("build-change");
+    let id: Id = as_another_program(&daemon, "browser", None)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let metadata = |client: &mut Client| {
+        let Reply::Item(item) = client.call(Call::GetItem(ById { id })).unwrap() else {
+            panic!()
+        };
+        item.meta.unwrap()
+    };
+    let before = metadata(&mut admin);
+    let path = daemon.dir.join("another-program");
+    // A different, still runnable ELF at exactly the same path.
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"new build")
+        .unwrap();
+    let digest = hex::encode(&Sha256::digest(std::fs::read(path).unwrap()));
+    assert_eq!(
+        as_another_program(&daemon, "browser", None).unwrap_err(),
+        "Denied"
+    );
+    assert_eq!(
+        as_another_program(&daemon, "read", Some(id)).unwrap_err(),
+        "Denied"
+    );
+    let approve = |sha256: String| {
+        Call::ApproveUpdate(ApproveUpdate {
+            item: id,
+            previous: before.owner.clone().unwrap(),
+            sha256,
+        })
+    };
+    assert_eq!(
+        code(daemon.connect().call(approve(digest.clone()))),
+        ErrorCode::NeedsConsent
+    );
+    assert_eq!(code(admin.call(approve("0".repeat(64)))), ErrorCode::Denied);
+    assert_eq!(metadata(&mut admin).owner, before.owner);
+    let Reply::Grant(new) = admin.call(approve(digest.clone())).unwrap() else {
+        panic!()
+    };
+    assert_eq!(new.ops, Ops::READ);
+    assert_eq!(code(admin.call(approve(digest))), ErrorCode::Denied);
+    assert_eq!(grants(&mut admin).len(), 1);
+    let after = metadata(&mut admin);
+    assert_eq!(after.creator, before.creator);
+    assert_eq!(after.written, before.written);
+    assert_eq!(after.owner, Some(new.subject));
+    assert_ne!(after.owner, before.owner);
+    admin.call(Call::Lock).unwrap();
+    assert_eq!(
+        as_another_program(&daemon, "browser-search", None).unwrap(),
+        id.to_string()
+    );
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+    assert_eq!(
+        as_another_program(&daemon, "read", Some(id)).unwrap(),
+        "second"
+    );
+    let Reply::Audit(log) = admin
+        .call(Call::AuditTail(AuditTail { count: 100 }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        log.iter()
+            .filter(|e| e.record.event == "ApproveUpdate" && e.record.items == [id])
+            .count(),
+        1
+    );
+}
+
+fn wallet_attrs() -> Attrs {
+    [
+        ("server", "Chromium Keys"),
+        ("user", "Chromium Safe Storage"),
+        ("type", "plaintext"),
+        ("xdg:schema", "org.qt.keychain"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect()
+}
+
+fn wallet_key(value: &str) -> Call {
+    let Call::CreateItem(mut create) = browser_key(value, true) else {
+        unreachable!()
+    };
+    create.attrs = wallet_attrs();
+    create.label = "A label chosen by the caller".into();
+    Call::CreateItem(create)
+}
+
+#[test]
+fn wallet_safe_storage_is_scoped_to_the_executable_even_while_locked() {
+    let (daemon, mut admin) = Daemon::initialised("wallet-private");
+    let mut app = daemon.connect();
+    let Reply::Item(first) = app.call(wallet_key("first")).unwrap() else {
+        panic!()
+    };
+    let other: Id = as_another_program(&daemon, "wallet", None)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(other, first.id);
+    assert_eq!(read(&mut app, first.id).unwrap(), "first");
+    assert_eq!(read(&mut app, other).unwrap_err().code, ErrorCode::Denied);
+    assert_eq!(
+        as_another_program(&daemon, "delete", Some(first.id)).unwrap_err(),
+        "Denied"
+    );
+    for locked in [false, true] {
+        if locked {
+            admin.call(Call::Lock).unwrap();
+        }
+        let Reply::Items(items) = app
+            .call(Call::WalletEntries(Search {
+                attrs: wallet_attrs(),
+                collection: None,
+            }))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, first.id);
+    }
+}
+
+#[test]
+fn stale_erase_cannot_delete_a_replacement() {
+    let (daemon, _admin) = Daemon::initialised("stale-erase");
+    let mut app = daemon.connect();
+    let Reply::Item(old) = app.call(browser_key("rejected", true)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(read(&mut app, old.id).unwrap(), "rejected");
+    daemon.connect().call(browser_key("new", true)).unwrap();
+    assert!(app.delete_if_current(&old).is_err());
+    assert_eq!(read(&mut app, old.id).unwrap(), "new");
+}
+
+#[test]
+fn a_registry_replacement_failure_retains_the_original_entry_and_grant() {
+    let (daemon, mut admin) = Daemon::initialised("registry-fault");
+    let mut helper = daemon.connect();
+    let login = |user: &str| {
+        Call::ReplaceRegistry(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "Registry".into(),
+            attrs: [
+                ("server", "registry.example"),
+                ("service", "docker"),
+                ("username", user),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            secret: Secret::from(user),
+            content_type: "text/plain".into(),
+            replace: true,
+        })
+    };
+    let Reply::Item(first) = helper.call(login("old")).unwrap() else {
+        panic!()
+    };
+    let db = daemon.database();
+    db.execute_batch("CREATE TRIGGER fail_registry BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'registry write failure'); END;").unwrap();
+    assert!(helper.call(login("new")).is_err());
+    db.execute_batch("DROP TRIGGER fail_registry").unwrap();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("pw")),
+        }))
+        .unwrap();
+    assert_eq!(read(&mut helper, first.id).unwrap(), "old");
+    let Reply::Item(second) = helper.call(login("new")).unwrap() else {
+        panic!()
+    };
+    assert_eq!(read(&mut helper, second.id).unwrap(), "new");
+    assert_eq!(admin.inventory().unwrap().unwrap().len(), 1);
 }

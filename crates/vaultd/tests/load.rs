@@ -284,6 +284,7 @@ fn a_list_too_long_to_send_is_a_refusal_and_the_connection_goes_on() {
     };
     assert_eq!(told.code, ErrorCode::Invalid);
     assert!(told.msg.contains("too long to send"), "{told:?}");
+    assert_eq!(owner.inventory().unwrap().unwrap().len(), many);
     // The same connection, and another program's, carry on.
     assert!(answered(&mut owner) < AT_ONCE);
     let one = add(&mut owner, "Thin", &[("service", "mail")], "hunter2");
@@ -522,4 +523,89 @@ fn a_process_that_asks_and_asks_fills_only_its_own_part_of_the_queue() {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+#[test]
+fn status_during_paged_inventory() {
+    let (daemon, mut owner) = Daemon::initialised("review-inventory");
+    for i in 0..4000 {
+        add(
+            &mut owner,
+            &format!("Account {i}"),
+            &[("server", "demo"), ("username", &i.to_string())],
+            "sample",
+        );
+    }
+    let mut observer = daemon.connect();
+    let target = search(&mut owner, "username", "1")[0].id;
+    let mut locker = daemon.connect();
+    println!("idle status {:?}", answered(&mut observer));
+    let scan = thread::spawn(move || {
+        let start = Instant::now();
+        let items = owner.inventory().unwrap().unwrap();
+        assert_eq!(items.len(), 4000);
+        println!("scan {:?}", start.elapsed());
+        owner
+    });
+    let mut max = Duration::ZERO;
+    let mut max_read = Duration::ZERO;
+    while !scan.is_finished() {
+        thread::sleep(Duration::from_millis(20));
+        max = max.max(answered(&mut observer));
+        let start = Instant::now();
+        assert_eq!(read(&mut observer, target), "sample");
+        max_read = max_read.max(start.elapsed());
+    }
+    let mut owner = scan.join().unwrap();
+    println!("max concurrent status {max:?}, read {max_read:?}");
+    assert!(max < AT_ONCE && max_read < AT_ONCE);
+    let (ready, began) = std::sync::mpsc::channel();
+    let scan = thread::spawn(move || {
+        let Reply::Inventory(first) = owner
+            .call(Call::Inventory(InventoryQuery::default()))
+            .unwrap()
+        else {
+            panic!()
+        };
+        ready.send(()).unwrap();
+        let mut after = first.items.last().unwrap().id;
+        loop {
+            let call = Call::Inventory(InventoryQuery {
+                after: Some(after),
+                revision: Some(first.revision),
+            });
+            match owner.call(call) {
+                Ok(Reply::Inventory(page)) if page.more => after = page.items.last().unwrap().id,
+                Err(ClientError::Server(body)) if body.code == ErrorCode::Locked => return,
+                other => panic!("lock failed to interrupt scan: {other:?}"),
+            }
+        }
+    });
+    began.recv().unwrap();
+    timed("locking during paged inventory", AT_ONCE, || {
+        locker.call(Call::Lock).unwrap()
+    });
+    scan.join().unwrap();
+}
+
+#[test]
+fn a_page_cursor_cannot_cross_a_write_or_lock() {
+    let (_daemon, mut owner) = Daemon::initialised("page-boundaries");
+    let id = add(&mut owner, "First", &[("service", "example")], "one");
+    let Reply::Inventory(first) = owner
+        .call(Call::Inventory(InventoryQuery::default()))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let next = || {
+        Call::Inventory(InventoryQuery {
+            after: Some(id),
+            revision: Some(first.revision),
+        })
+    };
+    add(&mut owner, "Next", &[("service", "next")], "two");
+    assert!(matches!(owner.call(next()), Ok(Reply::InventoryChanged)));
+    owner.call(Call::Lock).unwrap();
+    assert_eq!(code(owner.call(next())), ErrorCode::Locked);
 }

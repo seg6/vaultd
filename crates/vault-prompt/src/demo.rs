@@ -217,13 +217,15 @@ pub fn request(spec: &str, args: Vec<String>) -> Result<(PromptRequest, Pretend)
 /// Starts the stand-in and returns the prompter's end of the socket pair.
 pub fn start(request: PromptRequest, pretend: Pretend) -> io::Result<(OwnedFd, JoinHandle<()>)> {
     let (ours, theirs) = UnixStream::pair()?;
-    let core = thread::spawn(move || {
-        let line = match serve(&theirs, &request, pretend) {
-            Ok(line) => line,
-            Err(err) => format!("error: {err}"),
-        };
-        say(&line);
-    });
+    let core = thread::Builder::new()
+        .name("demo-core".into())
+        .spawn(move || {
+            let line = match serve(&theirs, &request, pretend) {
+                Ok(line) => line,
+                Err(err) => format!("error: {err}"),
+            };
+            say(&line);
+        })?;
     Ok((ours.into(), core))
 }
 
@@ -393,37 +395,40 @@ pub fn polkit(kind: &str, command: &[String]) -> Result<(PolkitRequest, Reach), 
     let touch = kind == "touch";
     // The sample without a command shows a finger that does not match first.
     let mut fingers = usize::from(!command.is_empty());
-    thread::spawn(move || {
-        for sock in listener.incoming() {
-            let Ok(sock) = sock else { break };
-            let mut lines = BufReader::new(sock.try_clone().expect("clone"));
-            let mut writer = sock;
-            let mut line = String::new();
-            for _ in 0..2 {
-                line.clear();
-                let _ = lines.read_line(&mut line);
-            }
-            let mut say = |text: &str| writeln!(writer, "{text}");
-            if touch {
-                let _ = say("PAM_TEXT_INFO Please touch the FIDO authenticator.");
-                thread::sleep(Duration::from_secs(3));
-                if fingers == 0 {
-                    fingers += 1;
-                    let _ = say("PAM_ERROR_MSG Failed to match fingerprint");
-                    thread::sleep(Duration::from_secs(3));
+    thread::Builder::new()
+        .name("demo-polkit".into())
+        .spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(sock) = sock else { break };
+                let mut lines = BufReader::new(&sock);
+                let mut writer = &sock;
+                let mut line = String::new();
+                for _ in 0..2 {
+                    line.clear();
+                    let _ = lines.read_line(&mut line);
                 }
-                let _ = say("SUCCESS");
-            } else {
-                let _ = say("PAM_PROMPT_ECHO_OFF Password: ");
-                line.clear();
-                let _ = lines.read_line(&mut line);
-                let _ = say(if line.trim_end_matches('\n') == "demo" {
-                    "SUCCESS"
+                let mut say = |text: &str| writeln!(writer, "{text}");
+                if touch {
+                    let _ = say("PAM_TEXT_INFO Please touch the FIDO authenticator.");
+                    thread::sleep(Duration::from_secs(3));
+                    if fingers == 0 {
+                        fingers += 1;
+                        let _ = say("PAM_ERROR_MSG Failed to match fingerprint");
+                        thread::sleep(Duration::from_secs(3));
+                    }
+                    let _ = say("SUCCESS");
                 } else {
-                    "FAILURE"
-                });
+                    let _ = say("PAM_PROMPT_ECHO_OFF Password: ");
+                    line.clear();
+                    let _ = lines.read_line(&mut line);
+                    let _ = say(if line.trim_end_matches('\n') == "demo" {
+                        "SUCCESS"
+                    } else {
+                        "FAILURE"
+                    });
+                }
             }
-        }
-    });
+        })
+        .map_err(|err| err.to_string())?;
     Ok((request, Reach::Socket(path)))
 }

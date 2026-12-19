@@ -87,7 +87,12 @@ pub fn encode<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
 /// answer, or the contents of a backup, which does not travel as a frame
 /// at all.
 pub fn encode_large<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut out = WipingWriter(Vec::with_capacity(512));
+    encode_bounded(msg, usize::MAX)
+}
+
+/// Stop serialization before the destination exceeds its own size limit.
+pub fn encode_bounded<T: Serialize>(msg: &T, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut out = WipingWriter(Vec::with_capacity(512.min(limit)), limit);
     ciborium::into_writer(msg, &mut out).map_err(|e| invalid(e.to_string()))?;
     Ok(Zeroizing::new(mem::take(&mut out.0)))
 }
@@ -365,7 +370,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 
 /// A growable buffer that wipes its old allocation whenever it moves, and
 /// what it still holds when serialising fails half way.
-struct WipingWriter(Vec<u8>);
+struct WipingWriter(Vec<u8>, usize);
 
 impl Drop for WipingWriter {
     fn drop(&mut self) {
@@ -375,9 +380,13 @@ impl Drop for WipingWriter {
 
 impl io::Write for WipingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.1 - self.0.len() {
+            return Err(invalid("encoded data exceeds the size limit"));
+        }
         let needed = self.0.len() + buf.len();
         if needed > self.0.capacity() {
-            let mut grown = Vec::with_capacity(needed.max(self.0.capacity() * 2));
+            let mut grown =
+                Vec::with_capacity(needed.max(self.0.capacity().saturating_mul(2)).min(self.1));
             grown.extend_from_slice(&self.0);
             self.0.zeroize();
             self.0 = grown;
@@ -400,6 +409,14 @@ mod tests {
 
     use super::*;
     use crate::{Call, Credential, Request, Secret, Unlock};
+
+    #[test]
+    fn bounded_encoding_accepts_the_exact_limit() {
+        let text = "x".repeat(4096);
+        let full = encode_large(&text).unwrap();
+        assert_eq!(encode_bounded(&text, full.len()).unwrap(), full);
+        assert!(encode_bounded(&text, full.len() - 1).is_err());
+    }
 
     #[test]
     fn frames_survive_a_socket() {

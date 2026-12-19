@@ -16,6 +16,7 @@ libc.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 vault-session = { path = "../vault-session" }
 vaultd-proto = { path = "../vaultd-proto" }

@@ -98,9 +98,9 @@ pub enum TokenError {
     PinBlocked,
     /// The key has no PIN and no fingerprint, so it cannot verify anyone.
     NoVerification,
-    /// The fingerprint did not match.
+    /// The authenticator rejected user verification.
     NoMatch,
-    /// The fingerprint did not match too often; the PIN is needed.
+    /// Built-in verification is blocked. A PIN is required.
     UvBlocked,
     /// None of the credentials is on the key that was touched.
     NotEnrolled,
@@ -128,11 +128,10 @@ impl std::fmt::Display for TokenError {
                 "the security key has no PIN and no fingerprint. Set a PIN on it first \
                  (ykman fido access change-pin)."
             ),
-            TokenError::NoMatch => write!(f, "the fingerprint did not match"),
-            TokenError::UvBlocked => write!(
-                f,
-                "the fingerprint did not match too many times; the key wants its PIN"
-            ),
+            TokenError::NoMatch => write!(f, "security key verification failed"),
+            TokenError::UvBlocked => {
+                write!(f, "verification is blocked. Enter the security key PIN")
+            }
             TokenError::NotEnrolled => write!(f, "this security key is not one of the store's"),
             TokenError::Unsupported => write!(
                 f,

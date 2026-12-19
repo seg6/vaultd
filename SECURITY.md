@@ -51,4 +51,4 @@ welcome as an ordinary issue.
 
 ## Supported versions
 
-The latest release. There is no release yet.
+The latest release.

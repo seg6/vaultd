@@ -5,12 +5,12 @@
 //! connection that has said hello, from the process that created the
 //! store and so owns what is in it. What comes back is read and dropped:
 //! the finding is a core that panics, hangs or stops answering.
+
 #![no_main]
 
 use std::io::Read;
 use std::net::Shutdown;
 use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use vaultd::consent::Settings;
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
 use vaultd::server;
-use vaultd_proto::{Call, Channel, Client, Hello, Init, PROTOCOL_VERSION, Request, Secret, frame};
+use vaultd_proto::{Call, Client, Init, Secret, frame};
 
 fn socket() -> &'static PathBuf {
     static SOCKET: OnceLock<PathBuf> = OnceLock::new();
@@ -53,21 +53,10 @@ fn socket() -> &'static PathBuf {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let mut sock = UnixStream::connect(socket()).unwrap();
+    // Complete Hello and Confirm before submitting generated requests.
+    let mut sock = Client::connect(socket(), "fuzz").unwrap().0.into_socket();
     sock.set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
-    let hello = frame::encode(&Request {
-        id: 1,
-        call: Call::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            channel: Channel::Direct,
-            client: "fuzz".into(),
-        }),
-    })
-    .unwrap();
-    if frame::send(sock.as_fd(), &hello, None).is_err() {
-        return;
-    }
     let mut rest = data;
     while let [a, b, tail @ ..] = rest {
         let len = usize::from(u16::from_le_bytes([*a, *b])).min(tail.len());

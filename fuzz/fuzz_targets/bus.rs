@@ -1,6 +1,7 @@
 //! What a program on the message bus hands the Secret Service front end
 //! and the front end takes apart itself: object paths, and a secret
 //! encrypted for a session. The key exchange is the `exchange` target.
+
 #![no_main]
 
 use std::sync::OnceLock;

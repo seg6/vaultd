@@ -33,8 +33,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git gcc g++ libc6-dev libfido2-dev libpam0g-dev \
-            libxkbcommon-dev pkgconf zstd \
-            dbus-daemon libsecret-tools python3-keyring \
+            libudev-dev libxkbcommon-dev pkgconf zstd \
+            dbus-daemon libsecret-tools python3-keyring chromium chromium-sandbox gh rpm \
             openssh-client openssh-server \
             sway wtype wl-clipboard \
             libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1
@@ -60,28 +60,32 @@ jobs:
             /home/ci/.cargo/registry
             /home/ci/.cargo/git
             target
-          key: check-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: check-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
           restore-keys: |
             check-${{ steps.rust.outputs.version }}-
       - name: Give the cache to the user
         run: |
           mkdir -p target
           chown -R ci: /home/ci target
-      - name: Format
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo fmt --all --check'
-      - name: Lint
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo clippy --workspace --all-targets --locked -- -D warnings'
+      - name: Check release inputs and interrupted store switches
+        run: |
+          runuser -u ci -- sh dist/check-release.sh
+          runuser -u ci -- sh tests/store-copy.sh
+      - name: Format and lint both Rust workspaces
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && sh dist/check-rust.sh'
       # The prompt is shown in a sway of the tests' own, without a screen
       # and drawn by the processor. Without sway those tests would pass
       # unrun, so here they are told not to, and the same for git. The
       # tests against OpenSSH run where its server starts as the user.
       - name: Test
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 cargo test --workspace --locked'
-      # The fuzz targets are a workspace of their own, which nothing else
-      # builds: they are checked here so that they go on building. Running
-      # them takes a fuzzer's compiler and is done by hand.
-      - name: The fuzz targets still build
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && cd fuzz && RUSTFLAGS="--cfg fuzzing" cargo check --locked'
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 VAULTD_REQUIRE_INTEGRATIONS=1 cargo test --workspace --locked'
+      - name: Verify the desktop token flow with GitHub CLI
+        run: |
+          runuser -u ci -- sh -c '. ~/.cargo/env && cargo build --release --locked && python3 tests/try-desktop.py --check'
+      - name: Check both directions of an interrupted switch
+        run: runuser -u ci -- env VAULTD_TEST_BIN="$PWD/target/release" sh tests/switch-recovery.sh
+      - name: Check latency during a release inventory scan
+        run: runuser -u ci -- sh -c '. ~/.cargo/env && cargo test --release --locked -p vaultd --test load paged_inventory -- --nocapture'
 
   # System mode takes root, a service manager and users to keep apart,
   # none of which the container above has. The runner's message bus is
@@ -94,7 +98,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfido2-dev libpam0g-dev libxkbcommon-dev pkgconf libcap2-bin
+            libfido2-dev libpam0g-dev libudev-dev libxkbcommon-dev pkgconf libcap2-bin
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust
         run: |
@@ -115,7 +119,7 @@ jobs:
       - name: Build
         run: |
           dist/cargo.sh build --release --locked
-          for built in vaultd vaultctl vault-session vault-prompt vault-token vault-polkit-agent git-credential-vaultd docker-credential-vaultd libpam_vaultd.so; do
+          for built in vaultd vaultctl vault-session vault-prompt vault-desktop vault-token vault-polkit-agent git-credential-vaultd docker-credential-vaultd libpam_vaultd.so; do
             test -f "target/release/$built"
             if grep -a -q -e "$HOME" -e "$PWD" "target/release/$built"; then
               echo "target/release/$built has a path of this machine in it" >&2
@@ -144,6 +148,13 @@ jobs:
 
   dependencies:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, fuzz/Cargo.toml]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          arguments: --all-features --locked --config deny.toml

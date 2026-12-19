@@ -22,6 +22,11 @@ allow = [
     "OFL-1.1",
     "Ubuntu-font-1.0",
 ]
+# The renderer uses arrayref. Only the test harness links libFuzzer.
+exceptions = [
+    { name = "arrayref", allow = ["BSD-2-Clause"] },
+    { name = "libfuzzer-sys", allow = ["NCSA"] },
+]
 
 [bans]
 multiple-versions = "warn"

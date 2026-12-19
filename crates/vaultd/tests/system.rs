@@ -42,8 +42,6 @@ const PASSWORD: &str = "correct horse";
 const SECRET: &str = "hunter2";
 const PATIENCE: Duration = Duration::from_secs(30);
 
-// --- outside: the test as cargo runs it ----------------------------------------
-
 /// How this machine lets the test be root, if it does.
 fn root() -> Option<Vec<&'static str>> {
     if std::env::var_os("VAULTD_SYSTEM_TESTS").is_some_and(|how| how == "sudo") {
@@ -156,8 +154,6 @@ fn every_package_marks_the_core_the_way_that_was_tried() {
         assert!(text.contains(MARKS), "{file} does not set {MARKS}");
     }
 }
-
-// --- inside: the same program, as root and as each user ------------------------
 
 const STAGE_ARGS: [&str; 5] = [
     "--exact",
@@ -596,8 +592,6 @@ fn root_sandboxed(dir: &Path) {
     passed("the sandboxed program", &output, &core);
 }
 
-// --- the users -----------------------------------------------------------------
-
 /// Inside the sandbox of [`root_sandboxed`]: the core names it by its app.
 fn sandboxed(_dir: &Path) {
     let me = whoami(&mut connect());
@@ -789,6 +783,7 @@ fn owner_contrast(dir: &Path) {
 fn owner_works(dir: &Path) {
     let (mut client, hello) = Client::connect(&socket(), "stage").unwrap();
     assert_eq!(hello.mode, Mode::System);
+    assert!(!hello.admin);
     init(&mut client);
     match client.call(Call::Status).unwrap() {
         Reply::Status(status) => assert_eq!(status.mode, Mode::System),
@@ -1015,6 +1010,7 @@ fn root_admin(dir: &Path, core: &Core) {
     let admin = vaultd_proto::admin_socket_beside(&core.socket);
     let (mut client, hello) = Client::connect(&admin, "root").unwrap();
     assert_eq!(hello.mode, Mode::System);
+    assert!(hello.admin);
     let item: Id = fs::read_to_string(dir.join("private/item"))
         .unwrap()
         .parse()

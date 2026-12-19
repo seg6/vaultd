@@ -552,7 +552,7 @@ A connection starts with two requests.
 | 1 | `Hello { version, channel, client }` | `Hello { version, mode, state, token }` |
 | 2 | `Confirm { token }` | `Done` |
 
-- The protocol version is 2, and the core refuses a `Hello` with any
+- The protocol version is 8, and the core refuses a `Hello` with any
   other version.
 - `token` is a random value that `Confirm` has to carry back. The core
   handles no other request before it (4.1).
@@ -578,6 +578,9 @@ A connection starts with two requests.
 | `Search` | Find items by attributes. | |
 | `ListItems`, `GetItem` | Item references and metadata. | |
 | `CreateItem` | Store a secret. The creator receives a grant. | |
+| `CreatePersonal`, `EditPersonal` | Create or edit a personal credential. Direct channel only. | fresh proof, and root in system mode to keep grants on replacement |
+| `RevealPersonal`, `DeletePersonal` | Read or delete a reviewed personal item through the normal authorization and audit paths. Direct channel only. | fresh proof and current revision |
+| `Lookup` | Observe unmatched searches and manage connections (section 10). Direct channel only. | fresh proof, and root in system mode to issue grants |
 | `UpdateItem`, `DeleteItem` | | grant with the operation |
 | `RequestAccess` | Turn a consent into a grant. | per policy |
 | `GetSecret` | Release a secret. Never a key the core signs with (section 13). | grant or per policy |
@@ -604,6 +607,30 @@ A connection starts with two requests.
 "Fresh password" in the table means a successful `Authenticate` or
 `Unlock` on the same connection within the last 60 seconds. A lock ends
 it on every connection.
+
+**Desktop sessions**
+
+A non-admin direct connection can exchange its credential proof for a
+limited desktop session. The daemon consumes the general proof. While
+the session is active, the connection can inspect metadata, maintain
+personal item names and attributes, create personal items and observe
+lookups. The allowlist excludes generic reads, backup operations, key
+management and changes to access policy. Normal policy denials, revisions,
+ownership checks and system-mode administrator checks still apply.
+
+The default inactivity deadline is five minutes. Focused input is coalesced
+and reported with its age. The daemon checks expiry before processing the
+report and caps the session at eight hours. Input reports are client
+assertions. A client with a session can keep its own limited access alive
+until the cap. A report never supplies proof for sensitive work.
+
+By default, a reveal, a change to an existing value, a connection or grant,
+revocation, deletion or a settings change requires a new credential. The
+result authorizes one matching purpose on the same connection. For reveals
+and sharing separately, the user can choose to reuse proof for 60 seconds.
+Settings are sealed in the vault and changes are committed with an audit
+record. A change retires other desktop sessions. A vault lock invalidates
+all sessions through the lock epoch.
 
 **Password throttle**
 
@@ -639,11 +666,13 @@ calling subject.
 |---|---|---|
 | `granted` | A grant or allow rule covers it. | unlocked |
 | `ask` | A decision is needed. | locked. `Unlock` returns a prompt |
-| `denied` | A deny rule matches. | locked. The prompt completes as dismissed |
+| `denied` | A deny rule matches or a private key belongs to a different application. | locked. The prompt completes as dismissed |
 | `locked` | The collection key is not loaded. | locked. `Unlock` returns a prompt |
 
-The core never hides an item, because a client that sees no match
-assumes the secret does not exist and may overwrite it.
+The core keeps ordinary matches discoverable. Clients may assume that
+a missing item needs to be created. Private keys have separate owners,
+so a different app can safely create a key with identical attributes.
+The core rechecks the owner when creating or replacing a key (section 10).
 
 ### 5.5 Consent
 
@@ -1151,6 +1180,7 @@ mode or creates a table.
 |---|---|
 | 1 | The first. |
 | 2 | Each item notes the program that last wrote its secret, and grants are numbered in the order they were given (section 6, rule 8). No row changes when a store is brought up from format 1: an item without the note is one that every earlier grant still counts for. |
+| 3 | Records application owner and creator separately from the last writer. Existing entries have no assigned owner. The new version prevents an older daemon from ignoring that boundary. |
 
 Backup files and their contents have
 separate version numbers, which are checked the same way.
@@ -1354,6 +1384,53 @@ The front end holds no keys and makes no decisions. It passes each call
 to the core on the relayed channel together with the caller's process,
 and the core decides for that process.
 
+### Personal credentials and connected searches
+
+Protocol 5 supports `CreatePersonal`, `EditPersonal`, `RevealPersonal`,
+`DeletePersonal` and `Lookup` for direct clients with fresh proof. A personal item has a recorded writer. The
+manager receives no creator grant. A replacement invalidates item grants
+and reissues only the selected, still valid read grants in one transaction.
+
+A freshly verified manager receives the row revision with each readable
+item. An edit, reveal, deletion, new lookup or new lookup grant must name
+the ID and revision the user reviewed. The core compares them under the
+same state lock as the operation. This check also covers two edits in the
+same second. It changes neither the store format nor the backup format.
+
+The desktop subscribes before reading the inventory. Events invalidate its
+cache and a periodic full read reconciles missed changes. A poll can be
+superseded by a foreground action. Its reply cannot finish that action.
+Lock retires the old worker connection immediately and sends the request on
+another connection. A failed lock leaves the window closed to inspection
+and reports that the daemon's lock state is unconfirmed. The desktop uses
+the remaining verification time in `Status` to expire its own workspace
+even when the daemon has stopped answering.
+
+New audit subject summaries include the sandbox engine. Records without an
+engine remain in the audit history but cannot identify one specific sandbox.
+
+The core resolves the selected executable using the same identity rules as
+an advance grant. It listens for 60 seconds and keeps up to 16 distinct
+unmatched relayed searches for review until five minutes from the start.
+The observation IDs belong to one manager connection. Stop, disconnect
+or lock discards them. Empty searches, private key schemas and portal
+callers are excluded. Search attributes can include account names. The
+management audit records refer to IDs and omit the search attributes.
+
+Connect checks the observed search again for conflicts. The encrypted
+`lookup-connections-v1` record holds up to 256 connections. Each maps
+one subject, optional collection and complete attribute map to an item
+ID. The core leaves the item's attributes unchanged. It refuses to route
+an ambiguous search if a stored item now matches. Only an unlocked vault
+resolves these connections. Deleting the target removes its connections.
+
+The resulting item still passes through ordinary authorization on read.
+An optional advance grant covers the item across all access paths for
+that subject. System mode reserves advance grants for root. To show a
+release, the core correlates a successful read with the most recent match
+for that process and item within 60 seconds. These counters are advisory
+and reset on lock or replacement. The audit log records the actual read.
+
 ### Caller identity
 
 For every sender, the front end calls the bus's
@@ -1382,8 +1459,16 @@ because the same object has to answer differently to different callers.
 | Collection by alias | `aliases/<alias>` |
 | Default collection | also `collection/login`, which some clients hard-code |
 
-Ids are lower-case hex, and the paths the front end hands out are always
-the ones made from ids.
+Collection and item IDs use lower-case hex. The front end returns paths
+built from these IDs even when the caller used an alias.
+
+A session at `/org/freedesktop/secrets/session/<name>` belongs to the bus
+connection that opened it. A prompt at
+`/org/freedesktop/secrets/prompt/<name>` belongs to the connection that
+received it. Only that connection can list or introspect the object.
+Introspection by another connection returns `NoSuchObject`, as it does
+after the session closes or the prompt completes. Deferred calls that
+never returned a prompt path do not appear in the prompt folder.
 
 ### Lock state per caller
 
@@ -1475,13 +1560,38 @@ These requirements come from reading and running real clients.
    after a few seconds.
 2. The `locked` array contains true matches only, because libsecret
    unlocks the first entry and reads it.
-3. Never hide an item.
+3. Keep ordinary credentials discoverable. Restrict application-private
+   keys to their owner's searches, including the locked array.
 4. `Completed` is the first signal a client receives after it starts a
    prompt. go-keyring takes whatever signal arrives first as the
    prompt's result, so the front end sends the notice that an item's
    lock state changed after `Completed`.
 5. Keep attributes byte-identical on import, because Chromium finds its
    storage key by schema and attributes.
+
+### Application ownership
+
+Sealed item metadata records the original creator, the application owner,
+and the latest secret writer with its grant cutoff. A durable subject
+matcher identifies the owner. Items created by a generic tool have no
+durable application owner. Older stores without ownership records remain
+unassigned. A grant authorizes operations, and a writer change can make
+an earlier grant stale without changing the owner.
+
+The core recognizes the Chromium libsecret v1 and v2 schemas and the
+Secret portal schema. It scopes discovery and replacement by owner.
+While locked, a blind index tag locates the owner's keys. Once unlocked
+the sealed metadata decides. The same check applies by ID, before a broad
+allow rule, grant or prompt can open another application's key. Fresh
+direct maintenance may read or delete by ID subject to policy. Private
+key attributes cannot be changed in place. Ordinary items still support
+cross-application access.
+
+A new digest at an existing executable path requires review. A direct
+`ApproveUpdate` compares the recorded owner and the new executable digest,
+keeps the key and provenance, replaces item grants with read access for the
+new build and audits the change in one transaction. See the
+[interface report](application-experience.md) for limitations.
 
 ### 10.1 The portal for sandboxed programs
 
@@ -1495,7 +1605,7 @@ asks a backend for that key, and `vault-session` is such a backend.
 | Object path | `/org/freedesktop/portal/desktop` |
 | Method | `org.freedesktop.impl.portal.Secret.RetrieveSecret` |
 
-The key is an ordinary item in the default collection: 64 random bytes
+The key is an application-private item in the default collection, 64 random bytes
 with the attributes GNOME's keyring uses for the same purpose
 (`xdg:schema=org.freedesktop.portal.Secret`, `app_id=<id>`).
 
@@ -1504,8 +1614,8 @@ The front end does not trust any caller to be the portal:
 - The key is created for the caller and so belongs to the caller. In
   normal use that is the portal.
 - A program that calls the backend itself gets a key made for it under
-  its own identity. It can read the portal's key only through a prompt,
-  like any other item.
+  its own stable identity. The portal's key stays private to the portal.
+  A temporarily unidentifiable caller is refused.
 - Among the items that match, the backend uses only one the caller can
   already read, so an item planted under the same attributes is never
   handed to an app as its key.
@@ -1565,7 +1675,7 @@ not wait to be let in.
 | Item | Recognised by | What happens without a grant |
 |---|---|---|
 | The key a Chromium-family browser encrypts its profile with | schema and `application` attribute | The browser is refused, carries on without the key and destroys what it cannot decrypt ([compat.md](compat.md)). |
-| The keys of sandboxed programs | schema `org.freedesktop.portal.Secret` | The portal backend hands out only a key its caller can already read (10.1). The portal gets a new key, which does not open the keyring file the program encrypted under the old one. |
+| The keys of sandboxed programs | schema `org.freedesktop.portal.Secret` | The portal backend hands out only a key its caller can already read (10.1). The backend refuses an unavailable or unassigned key and preserves it. |
 
 For these items the importer offers an `AddGrant` for the installed
 executable of the browser or of the desktop portal.
@@ -1721,8 +1831,10 @@ store with the same password.
 
 **Screen lock and idle**
 
-Locking when the screen locks, or after idle time, is not built in. If
-you want it, have the desktop's idle tool run this command:
+Vault Desktop closes its own connection on inactivity and, by default,
+on logind lock, LockedHint, sleep, screensaver activation or an explicit
+lock signal from a custom locker. The notification can only end a session.
+For a vault-wide lock, have the desktop's idle tool run this command:
 
 ```
 vaultctl lock
@@ -1782,7 +1894,8 @@ unlocked. Then:
   asks for the touch, and a key does both at once.
 - Grants made by a touch have level `touch`.
 
-Removing the last key turns the setting off. Changing keys or the
+Removing the last key turns the setting off. An active policy requiring
+touch prevents removal of the last key. Changing keys or the
 setting takes what a change to the policy takes (12.3).
 
 Collections that take a touch for every read (`gesture`, 8.1) are
@@ -1948,21 +2061,23 @@ A program cannot stand in for the core, for these reasons:
 ### 12.3 What takes root
 
 The store password is what a look-alike of the prompt collects. In
-system mode four requests therefore take root as well as the password,
+system mode the following changes require root and fresh authentication,
 and the core refuses them unless they come from root, on a socket made
 for that.
 
 | Request | Command | What it leaves behind |
 |---|---|---|
 | `AddGrant` | `vaultctl grant add` | a standing grant for a program named by path |
+| `ApproveUpdate` | `vaultctl apps approve-update` | a private key assigned to a reviewed build |
+| `KeyAdd`, `KeyRemove`, `SetKeyConsent` | `vaultctl key add`, `rm`, `consent` | security keys and consent mode |
 | `SetPolicy` | `vaultctl policy set` | a changed policy |
 | `Export` | `vaultctl export`, encrypted or with `--plain` | a copy of the store, SSH keys included |
 | `Import` | `vaultctl import`, from a backup or from another keyring | items, and grants from a backup |
 
 The socket is `/run/vaultd/<uid>.admin.sock`. The socket unit lists it,
 and a core started without the unit makes it itself. The core checks who
-connects and answers only uid 0 there, and root still has to give the
-store password. Both are needed:
+connects and answers only uid 0 there. Root still has to authenticate
+to the store.
 
 ```sh
 sudo vaultctl --owner alice export /root/alice.vaultd

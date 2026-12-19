@@ -402,6 +402,50 @@ fn a_rule_can_ask_for_a_key_in_a_store_that_takes_the_password() {
     policy.rules.insert(0, rule);
     admin.call(Call::SetPolicy(SetPolicy { policy })).unwrap();
 
+    let Reply::Keys(keys) = admin.call(Call::KeyList).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        error(admin.call(Call::KeyRemove(ById {
+            id: keys.keys[0].id
+        })))
+        .code,
+        ErrorCode::Invalid
+    );
+    let mut requester = daemon.connect();
+    let Reply::Consent(ticket) = requester
+        .call(Call::StartConsent(StartConsent {
+            what: ConsentWhat::Access(RequestAccess {
+                items: vec![item],
+                ops: Ops::READ,
+                lifetime: Lifetime::Once,
+            }),
+            display: BTreeMap::new(),
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let Reply::Consents(pending) = admin.call(Call::ListConsents).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pending[0].required, Some(Level::Touch));
+    let answer = |password, key| {
+        Call::AnswerConsent(AnswerConsent {
+            id: ticket.id,
+            password,
+            key,
+            lifetime: None,
+        })
+    };
+    assert_eq!(
+        error(admin.call(answer(Some(Secret::from("pw")), None))).level,
+        Some(Level::Touch)
+    );
+    requester
+        .call(Call::CancelConsent(ById { id: ticket.id }))
+        .unwrap();
+
     // The password on the connection no longer reads the item; a touch does.
     let mut client = daemon.connect();
     client

@@ -3,12 +3,13 @@
 %global debug_package %{nil}
 
 Name:           vaultd
-Version:        0.3.0
+Version:        0.4.0~dev.1
+%global upstream_version 0.4.0-dev.1
 Release:        1%{?dist}
 Summary:        A secret store for the desktop that knows which program is asking
 License:        MIT
 URL:            https://github.com/seg6/vaultd
-Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
+Source0:        %{url}/releases/download/v%{upstream_version}/%{name}-%{upstream_version}.tar.gz
 
 # Built with cargo as it is and the crates named in Cargo.lock, which
 # takes a build with network access or a vendored copy of them.
@@ -17,6 +18,7 @@ BuildRequires:  rust
 BuildRequires:  gcc
 BuildRequires:  pam-devel
 BuildRequires:  libfido2-devel
+BuildRequires:  pkgconfig(libudev)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  systemd-rpm-macros
 Requires:       dbus
@@ -38,7 +40,7 @@ A touch of a FIDO2 security key can answer in place of the password, and
 vault-polkit-agent asks for polkit with the same prompt.
 
 %prep
-%autosetup
+%autosetup -n %{name}-%{upstream_version}
 
 # dist/cargo.sh keeps the directories of the machine this is built on out
 # of the binaries.
@@ -84,7 +86,7 @@ fi
 
 %files
 %license LICENSE
-%doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md docs/design.md docs/stability.md
+%doc README.md CHANGELOG.md docs/guide.md docs/switching.md docs/security.md docs/backup.md docs/compat.md docs/design.md docs/stability.md docs/application-experience.md
 # The capability is what makes the kernel start the core closed to other
 # programs of the same user. Its second half gives no user anything: it
 # lets the system's unit hand the core the two capabilities it starts
@@ -96,6 +98,9 @@ fi
 %{_bindir}/vaultctl
 %{_bindir}/vault-session
 %{_bindir}/vault-prompt
+%{_bindir}/vault-desktop
+%{_datadir}/applications/vault-desktop.desktop
+%{_datadir}/icons/hicolor/scalable/apps/vault-desktop.svg
 %{_bindir}/vault-token
 %{_bindir}/vault-polkit-agent
 %{_udevrulesdir}/70-vaultd-keys.rules
@@ -113,6 +118,7 @@ fi
 %{_mandir}/man1/vaultctl.1*
 %{_mandir}/man1/vault-session.1*
 %{_mandir}/man1/vault-prompt.1*
+%{_mandir}/man1/vault-desktop.1*
 %{_mandir}/man1/vault-token.1*
 %{_mandir}/man1/vault-polkit-agent.1*
 %{_mandir}/man1/git-credential-vaultd.1*
@@ -124,6 +130,9 @@ fi
 %{_datadir}/fish/vendor_completions.d/vaultctl.fish
 
 %changelog
+* Sat Dec 19 2026 seg6 <hi@seg6.space> - 0.4.0~dev.1-1
+- Development snapshot with store format 3 and protocol 6.
+
 * Fri Dec 11 2026 seg6 <hi@seg6.space> - 0.3.0-1
 - Store format 2: an item is its last writer's. Polkit prompt, audit
   and setup fixes, vaultctl recovery rotate.

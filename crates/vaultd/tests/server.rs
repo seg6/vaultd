@@ -917,7 +917,10 @@ fn a_portal_app_id_names_the_program_in_the_log_and_decides_nothing() {
         .unwrap();
     let subject = release.record.subject.as_ref().unwrap();
     assert_eq!(subject.exe, sleep_file());
-    assert_eq!(subject.app_id.as_deref(), Some(APP));
+    assert_eq!(subject.app_id, None);
+    let attributed = release.record.portal.as_ref().unwrap();
+    assert_eq!(attributed.app_id, APP);
+    assert!(!attributed.service_owner);
     assert!(
         release
             .record
@@ -926,7 +929,11 @@ fn a_portal_app_id_names_the_program_in_the_log_and_decides_nothing() {
             .unwrap()
             .starts_with("via portal; relayed by ")
     );
-    assert_eq!(shown::program(Some(subject)), APP);
+    assert_eq!(shown::program(Some(subject)), "sleep");
+    assert_eq!(
+        vaultd_proto::application::actor_name(&release.record),
+        "sleep"
+    );
 }
 
 #[test]
@@ -1245,4 +1252,103 @@ fn a_program_reading_many_secrets_at_once_raises_one_alarm() {
 
     let log = audit(&mut client);
     assert_eq!(log.iter().filter(|e| e.record.event == "Sweep").count(), 1);
+}
+
+#[test]
+fn preview_does_not_inherit_the_inspectors_proof_or_consume_access() {
+    let (daemon, mut admin, _) = Daemon::initialised("preview");
+    let id = add(
+        &mut admin,
+        "Mail",
+        &[("service", "mail")],
+        "never displayed",
+    );
+    let before = grants(&mut admin);
+    let g = before
+        .iter()
+        .find(|g| g.object == ObjectMatch::Item(id))
+        .unwrap();
+    let preview = |s: &SubjectMatch| {
+        Call::Preview(Preview::Application {
+            application: application::Application::direct(s),
+            item: id,
+            op: Op::Read,
+            channel: Channel::Relayed,
+        })
+    };
+    let mut unverified = daemon.connect();
+    assert_eq!(
+        code(unverified.call(preview(&g.subject))),
+        ErrorCode::NeedsConsent
+    );
+    for _ in 0..2 {
+        let Reply::Preview(p) = admin.call(preview(&g.subject)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.decision, DecisionKind::Allow);
+        assert_eq!(p.grant, Some(g.id));
+    }
+    let unknown = SubjectMatch::Instance(1);
+    let Reply::Preview(p) = admin.call(preview(&unknown)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(p.decision, DecisionKind::Unknown);
+    let unrelated = SubjectMatch::Package {
+        name: "other".into(),
+        exe: "/usr/bin/other".into(),
+    };
+    let Reply::Preview(p) = admin.call(preview(&unrelated)).unwrap() else {
+        panic!()
+    };
+    assert_ne!(p.decision, DecisionKind::Allow);
+    let after = grants(&mut admin);
+    assert_eq!(after.iter().find(|e| e.id == g.id).unwrap().uses, g.uses);
+    assert!(
+        !audit(&mut admin)
+            .iter()
+            .any(|e| e.record.event == "GetSecret")
+    );
+}
+
+#[test]
+fn a_reviewed_grant_rechecks_the_identity_revision_and_operation() {
+    let (_daemon, mut admin, _) = Daemon::initialised("reviewed");
+    let id = add(&mut admin, "Mail", &[("service", "mail")], "secret");
+    let Reply::Item(item) = admin.call(Call::GetItem(ById { id })).unwrap() else {
+        panic!()
+    };
+    let revision = item.revision.unwrap();
+    let exe = sleep_file().to_owned();
+    let Reply::GrantSubject(subject) = admin.call(Call::ReviewGrant { exe: exe.clone() }).unwrap()
+    else {
+        panic!()
+    };
+    let commit = |subject, revision, assign| Call::GrantIfCurrent {
+        grant: AddGrant {
+            exe: exe.clone(),
+            ops: Ops::READ,
+            object: ObjectMatch::Item(id),
+        },
+        revision,
+        subject,
+        assign,
+    };
+    let before = grants(&mut admin).len();
+    assert_eq!(
+        code(admin.call(commit(SubjectMatch::Instance(7), revision, false))),
+        ErrorCode::Denied
+    );
+    assert_eq!(
+        code(admin.call(commit(subject.clone(), revision, true))),
+        ErrorCode::Denied
+    );
+    assert_eq!(
+        code(admin.call(commit(subject.clone(), revision + 1, false))),
+        ErrorCode::Invalid
+    );
+    assert_eq!(grants(&mut admin).len(), before);
+    assert!(matches!(
+        admin.call(commit(subject, revision, false)),
+        Ok(Reply::Grant(_))
+    ));
 }

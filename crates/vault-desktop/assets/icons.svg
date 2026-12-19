@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1728" height="72" viewBox="0 0 576 24">
+<g stroke="white" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path id="apps" transform="translate(0)" d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/>
+  <path id="personal" transform="translate(24)" d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2Z"/>
+  <path id="items" transform="translate(48)" d="M4 3h16v5H4zM4 10h16v5H4zM4 17h16v4H4z"/>
+  <path id="req" transform="translate(72)" d="M20 17H4l2-4V9a6 6 0 0 1 12 0v4zM10 20q2 3 4 0M12 2v1"/>
+  <path id="log" transform="translate(96)" d="M3 12a9 9 0 1 0 2-6.1L3 8M3 3v5h5M12 7v5l3 2"/>
+  <path id="folder" transform="translate(120)" d="M2.5 6a2 2 0 0 1 2-2H9l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-16a2 2 0 0 1-2-2z"/>
+  <path id="shield" transform="translate(144)" d="M12 2 3.8 5v6c0 5 4 9 8.2 11 4.2-2 8.2-6 8.2-11V5zM8.8 11.6l2 2.2 4.6-4.9"/>
+  <path id="settings" transform="translate(168)" d="M4 6h7m5 0h4M4 18h4m5 0h7M4 12h2m5 0h9M16 6a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M11 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M13 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0"/>
+  <path id="lock" transform="translate(192)" d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/>
+  <path id="search" transform="translate(216)" d="M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0M16 16l5 5"/>
+  <path id="filter" transform="translate(240)" d="M3 5h18M6 12h12M9 19h6"/>
+  <path id="plus" transform="translate(264)" d="M4 12h16M12 4v16"/>
+  <path id="key" transform="translate(288)" d="M20.5 9.5a6 6 0 1 0-11.2 3L3 18.8V22h4v-3h3v-2.2l2-2a6 6 0 0 0 8.5-5.3M16 8h.1"/>
+  <path id="note" transform="translate(312)" d="M5 3h14v14l-4 4H5zM15 21v-5h4M9 8h6M9 12h4"/>
+  <path id="token" transform="translate(336)" d="M4 6h16v12H4zM8 12h.01M12 12h.01M16 12h.01"/>
+  <path id="edit" transform="translate(360)" d="M15 5l4 4M4 20l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L5 15z"/>
+  <path id="share" transform="translate(384)" d="M21 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0M21 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0M9 11l6-4M9 13l6 4"/>
+  <path id="close" transform="translate(408)" d="M6 6l12 12M6 18 18 6"/>
+  <path id="ok" transform="translate(432)" d="M5 12l4 4L19 6"/>
+  <path id="no" transform="translate(456)" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M5.6 5.6l12.8 12.8"/>
+  <path id="info" transform="translate(480)" d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-9h.01"/>
+  <path id="ssh" transform="translate(504)" d="M4 4h16v16H4zM7 9l3 3-3 3m6 0h4"/>
+  <path id="device" transform="translate(528)" d="M3 4h18v13H3zM8 21h8M12 17v4"/>
+  <path id="mail" transform="translate(552)" d="M3 5h18v14H3zM3 6l9 7 9-7"/>
+</g>
+</svg>

@@ -3,6 +3,7 @@
 //! A frame is a 4-byte little-endian length followed by one CBOR map. A frame
 //! may carry at most one file descriptor, attached to its first byte.
 
+pub mod application;
 mod backup;
 pub mod client;
 pub mod frame;
@@ -20,11 +21,55 @@ pub use id::{Id, hex};
 pub use secret::Secret;
 pub use wire::*;
 
+/// Shared by the core, keyring import and inspection. Labels and the
+/// application attribute alone never identify a Safe Storage item.
+pub const BROWSER_KEY_SCHEMAS: &[&str] = &[
+    "chrome_libsecret_os_crypt_password_v2",
+    "chrome_libsecret_os_crypt_password_v1",
+];
+
+/// QtKeychain also reads older entries without an explicit schema.
+pub fn is_wallet_entry(attrs: &Attrs) -> bool {
+    attrs.contains_key("server")
+        && attrs.contains_key("user")
+        && attrs
+            .get("xdg:schema")
+            .is_none_or(|schema| schema == "org.qt.keychain")
+}
+
+/// These exact folder/key pairs are reserved, independently of any label or schema.
+/// Ownership always comes from the authenticated caller.
+pub const WALLET_KEYS: &[(&str, &str)] = &[
+    ("Chromium Keys", "Chromium Safe Storage"),
+    ("Chrome Keys", "Chrome Safe Storage"),
+    ("Brave Keys", "Brave Safe Storage"),
+];
+
+pub fn is_browser_key(attrs: &Attrs) -> bool {
+    WALLET_KEYS.iter().any(|&(folder, key)| {
+        attrs.get("server").is_some_and(|s| s == folder)
+            && attrs.get("user").is_some_and(|s| s == key)
+    }) || attrs
+        .get("xdg:schema")
+        .is_some_and(|s| BROWSER_KEY_SCHEMAS.contains(&s.as_str()))
+}
+
+pub const PORTAL_KEY_SCHEMA: &str = "org.freedesktop.portal.Secret";
+
+pub fn is_private_key(attrs: &Attrs) -> bool {
+    is_browser_key(attrs)
+        || attrs
+            .get("xdg:schema")
+            .is_some_and(|s| s == PORTAL_KEY_SCHEMA)
+}
+
 /// Version of the protocol spoken by this crate.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Largest frame either side will send or accept.
 pub const MAX_FRAME: usize = 1 << 20;
+/// Maximum complete backup file, including its envelope.
+pub const MAX_BACKUP_BYTES: usize = 256 << 20;
 /// The largest answer the core sends and a client takes. A request is one
 /// frame of at most [`MAX_FRAME`]; an answer can be a list of everything
 /// in the store, and how long that is depends on what programs have put
@@ -164,6 +209,10 @@ pub fn default_agent_socket_path() -> std::path::PathBuf {
 }
 
 /// Fills `buf` from the kernel's random pool.
+#[allow(
+    clippy::panic,
+    reason = "never return partially initialized random material"
+)]
 pub fn random_bytes(buf: &mut [u8]) {
     let mut filled = 0;
     while filled < buf.len() {
@@ -177,6 +226,9 @@ pub fn random_bytes(buf: &mut [u8]) {
             }
             // Without randomness nothing this crate does is safe to continue.
             panic!("getrandom failed: {err}");
+        }
+        if n == 0 {
+            panic!("getrandom returned no bytes");
         }
         filled += n as usize;
     }

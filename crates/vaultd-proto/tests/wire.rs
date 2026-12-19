@@ -133,6 +133,7 @@ fn grants_and_audit_records_round_trip() {
     assert_eq!(back, instance);
 
     let record = AuditRecord {
+        portal: None,
         event: "GetSecret".into(),
         outcome: "released".into(),
         subject: None,
@@ -176,6 +177,7 @@ fn a_plain_request_reads_as_an_envelope_without_an_app() {
 #[test]
 fn a_portal_request_carries_the_app_id() {
     let bytes = encode(&Envelope {
+        portal_owner: false,
         id: 4,
         portal_app: Some("org.example.App".into()),
         call: Call::Search(Search {

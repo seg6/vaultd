@@ -170,9 +170,12 @@ pub fn system_theme() -> Option<egui::Theme> {
         Ok("dark") => Some(egui::Theme::Dark),
         _ => {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(portal_theme());
-            });
+            std::thread::Builder::new()
+                .name("portal-theme".into())
+                .spawn(move || {
+                    let _ = tx.send(portal_theme());
+                })
+                .ok()?;
             rx.recv_timeout(THEME_WAIT).ok().flatten()
         }
     }

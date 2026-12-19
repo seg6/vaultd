@@ -100,10 +100,7 @@ fn provided(bus: &Connection, name: &str) -> String {
 /// Describes the current owner of a name by the file name of its
 /// executable, for an error message.
 fn owner(bus: &Connection, name: &str) -> Option<String> {
-    let reply = bus
-        .call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
-        .ok()?;
-    let unique: String = reply.body().deserialize().ok()?;
+    let unique = unique_owner(bus, name)?;
     let reply = bus
         .call_method(
             Some(BUS),
@@ -259,4 +256,12 @@ fn from_the_bus(msg: &Message) -> Option<Input> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn unique_owner(bus: &Connection, name: &str) -> Option<String> {
+    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()
 }

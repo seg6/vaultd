@@ -140,7 +140,7 @@ fn run() -> Result<(), String> {
         Scope::Session(id) => eprintln!("vault-polkit-agent: answering for session {id}"),
         Scope::Process(pid) => eprintln!("vault-polkit-agent: answering for process {pid}"),
     }
-    serve(&system, calls, prompter, &scope)
+    serve(&system, calls, &prompter, &scope)
 }
 
 /// The program called `name` next to this one.
@@ -288,10 +288,18 @@ impl Requests {
         self.by_cookie.lock().expect("requests lock")
     }
 
-    /// Notes a request the moment it arrives, so that taking it back
-    /// finds it whether or not its prompt has started.
-    fn asked(&self, cookie: &str) {
-        self.all().insert(cookie.to_owned(), Asking::Waiting);
+    /// Reserve the cookie before reading the next bus message. Dropping
+    /// the reservation also handles a failed spawn or identity selection.
+    fn register(self: &Arc<Self>, cookie: String) -> Option<Registration> {
+        let mut requests = self.all();
+        if requests.contains_key(&cookie) {
+            return None;
+        }
+        requests.insert(cookie.clone(), Asking::Waiting);
+        Some(Registration {
+            running: Arc::clone(self),
+            cookie,
+        })
     }
 
     /// Notes the prompt that is up for a request. False where the request
@@ -321,11 +329,16 @@ impl Requests {
     fn cancel_all(&self) {
         self.all().values_mut().for_each(end);
     }
+}
 
-    /// Forgets a request. A prompt that was up for it is no longer
-    /// signalled after this, so it may be waited for.
-    fn done(&self, cookie: &str) {
-        self.all().remove(cookie);
+struct Registration {
+    running: Running,
+    cookie: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.running.all().remove(&self.cookie);
     }
 }
 
@@ -347,7 +360,7 @@ fn end(asking: &mut Asking) {
 fn serve(
     system: &Connection,
     calls: MessageIterator,
-    prompter: PathBuf,
+    prompter: &Path,
     scope: &Scope,
 ) -> Result<(), String> {
     let running: Running = Arc::default();
@@ -378,6 +391,7 @@ fn serve(
                     let _ = system.reply_error(&header, FAILED, &("only polkit may ask",));
                     continue;
                 }
+
                 type Begin = (
                     String,
                     String,
@@ -393,34 +407,37 @@ fn serve(
                     let _ = system.reply_error(&header, FAILED, &("malformed request",));
                     continue;
                 };
-                let call = call.clone();
-                let system = system.clone();
-                let running = Arc::clone(&running);
-                let prompter = prompter.clone();
-                // Before the next message is read, which may take this
-                // request back.
-                running.asked(&cookie);
-                thread::spawn(move || {
-                    let outcome = begin(
-                        &prompter,
-                        &running,
-                        Begun {
-                            action,
-                            message,
-                            details,
-                            cookie,
-                            identities,
-                        },
-                    );
-                    let header = call.header();
-                    let _ = match outcome {
-                        Outcome::Authenticated => system.reply(&header, &()),
-                        Outcome::Dismissed => {
-                            system.reply_error(&header, CANCELLED, &("dismissed by the user",))
-                        }
-                        Outcome::Failed(why) => system.reply_error(&header, FAILED, &(why,)),
-                    };
-                });
+                let Some(registration) = running.register(cookie) else {
+                    let _ = system.reply_error(&header, FAILED, &("duplicate request",));
+                    continue;
+                };
+                let request = Begun {
+                    action,
+                    message,
+                    details,
+                    identities,
+                };
+                let reply = call.clone();
+                let bus = system.clone();
+                let prompter = prompter.to_owned();
+                let worker =
+                    thread::Builder::new()
+                        .name("polkit-request".into())
+                        .spawn(move || {
+                            let outcome = begin(&prompter, registration, request);
+                            let header = reply.header();
+                            let _ = match outcome {
+                                Outcome::Authenticated => bus.reply(&header, &()),
+                                Outcome::Dismissed => {
+                                    bus.reply_error(&header, CANCELLED, &("dismissed by the user",))
+                                }
+                                Outcome::Failed(why) => bus.reply_error(&header, FAILED, &(why,)),
+                            };
+                        });
+                if let Err(err) = worker {
+                    let why = format!("cannot start authentication worker: {err}");
+                    let _ = system.reply_error(&header, FAILED, &(why,));
+                }
             }
             (Some(AGENT) | None, Some("CancelAuthentication")) => {
                 if from_polkit(system, &header)
@@ -481,7 +498,6 @@ struct Begun {
     action: String,
     message: String,
     details: HashMap<String, String>,
-    cookie: String,
     identities: Vec<(String, HashMap<String, OwnedValue>)>,
 }
 
@@ -491,7 +507,7 @@ enum Outcome {
     Failed(String),
 }
 
-fn begin(prompter: &Path, running: &Running, begun: Begun) -> Outcome {
+fn begin(prompter: &Path, registration: Registration, begun: Begun) -> Outcome {
     // SAFETY: getuid cannot fail.
     let me = unsafe { libc::getuid() };
     let Some((uid, user)) = choose_identity(&begun.identities, me) else {
@@ -530,9 +546,9 @@ fn begin(prompter: &Path, running: &Running, begun: Begun) -> Outcome {
         program,
         command,
         run_as,
-        cookie: Secret::from(begun.cookie.as_str()),
+        cookie: Secret::from(registration.cookie.as_str()),
     };
-    match ask(prompter, running, &begun.cookie, &request) {
+    match prompt(prompter, registration, &request) {
         Ok(code) if code == i32::from(EXIT_AUTHENTICATED) => Outcome::Authenticated,
         Ok(code) if code == i32::from(EXIT_DISMISSED) => Outcome::Dismissed,
         Ok(code) => Outcome::Failed(format!("vault-prompt ended with status {code}")),
@@ -618,24 +634,13 @@ fn quoted(arg: &str) -> String {
 /// Starts the prompt once no other is up, hands it the request and waits
 /// for it. Its exit status, a signal counting as a dismissal, as does a
 /// request polkit took back.
-fn ask(
-    prompter: &Path,
-    running: &Running,
-    cookie: &str,
-    request: &PolkitRequest,
-) -> io::Result<i32> {
-    let asked = prompt(prompter, running, cookie, request);
-    running.done(cookie);
-    asked
-}
-
-fn prompt(
-    prompter: &Path,
-    running: &Running,
-    cookie: &str,
-    request: &PolkitRequest,
-) -> io::Result<i32> {
-    let _turn = running.turn.lock().expect("turn lock");
+fn prompt(prompter: &Path, registration: Registration, request: &PolkitRequest) -> io::Result<i32> {
+    let running = Arc::clone(&registration.running);
+    let cookie = &registration.cookie;
+    let _turn = running
+        .turn
+        .lock()
+        .map_err(|_| io::Error::other("authentication queue unavailable"))?;
     if running.cancelled(cookie) {
         return Ok(i32::from(EXIT_DISMISSED));
     }
@@ -675,7 +680,8 @@ fn prompt(
             && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
         {}
     }
-    running.done(cookie);
+    // Stop cancellation before wait() allows the process ID to be reused.
+    drop(registration);
     let status = child.wait();
     sent?;
     let status = status?;
@@ -830,9 +836,27 @@ mod tests {
     }
 
     #[test]
+    fn early_failure_releases_only_its_own_cookie() {
+        let requests: Running = Arc::default();
+        let registration = requests.register("a".into()).unwrap();
+        assert!(requests.register("a".into()).is_none());
+        let request = Begun {
+            action: String::new(),
+            message: String::new(),
+            details: HashMap::new(),
+            identities: Vec::new(),
+        };
+        assert!(matches!(
+            begin(Path::new("/unused"), registration, request),
+            Outcome::Failed(_)
+        ));
+        assert!(requests.all().is_empty());
+    }
+
+    #[test]
     fn a_request_taken_back_before_its_prompt_is_up_gets_none() {
-        let requests = Requests::default();
-        requests.asked("a");
+        let requests: Running = Arc::default();
+        let registration = requests.register("a".into()).unwrap();
         assert!(!requests.cancelled("a"));
         requests.cancel("a");
         assert!(requests.cancelled("a"));
@@ -840,7 +864,7 @@ mod tests {
         // One polkit never made, or that was answered, is nothing.
         requests.cancel("b");
         assert!(!requests.up("b", 1));
-        requests.done("a");
+        drop(registration);
         assert!(requests.all().is_empty());
     }
 
@@ -850,14 +874,14 @@ mod tests {
         let prompter = Path::new("/bin/sleep");
         let ask = |cookie: &'static str| {
             let requests = Arc::clone(&requests);
-            requests.asked(cookie);
+            let registration = requests.register(cookie.into()).unwrap();
             thread::spawn(move || {
                 // Stands in for a prompt: started with arguments it does
                 // not know, sleep would leave at once.
                 let mut child = Command::new(prompter).arg("30").spawn().unwrap();
                 assert!(requests.up(cookie, child.id()));
                 let status = child.wait().unwrap();
-                requests.done(cookie);
+                drop(registration);
                 status
             })
         };

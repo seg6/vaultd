@@ -6,11 +6,12 @@
 //! connects again, which also starts a socket-activated core.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -39,6 +40,13 @@ struct Live {
     client: Client,
     /// Tells the watcher of an earlier connection that it is out of date.
     generation: u64,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Closing one descriptor is insufficient while the watcher owns another.
+        let _ = self.client.shutdown();
+    }
 }
 
 /// What was last said about the core, so each change is said once.
@@ -163,23 +171,24 @@ impl Link {
         call: Call,
         pidfd: BorrowedFd<'_>,
         app: &str,
+        owner: bool,
     ) -> Result<Reply, LinkError> {
-        self.send(call, Some(pidfd), Some(app))
+        self.send(call, Some(pidfd), Some((app, owner)))
     }
 
     fn send(
         &self,
         call: Call,
         pidfd: Option<BorrowedFd<'_>>,
-        app: Option<&str>,
+        app: Option<(&str, bool)>,
     ) -> Result<Reply, LinkError> {
         let mut live = self.live();
-        if live.is_none() {
-            *live = Some(self.connect()?);
-        }
-        let current = live.as_mut().expect("connected above");
+        let current = match &mut *live {
+            Some(current) => current,
+            None => live.insert(self.connect()?),
+        };
         let result = match app {
-            Some(app) => current.client.call_for_portal_app(call, pidfd, app),
+            Some((app, owner)) => current.client.portal_call(call, pidfd, app, owner),
             None => current.client.call_with_fd(call, pidfd),
         };
         // Events that arrived ahead of the response sit in the client now,
@@ -218,43 +227,42 @@ impl Link {
 
     fn try_connect(&self) -> Result<Live, LinkError> {
         let failed = |err: &dyn std::fmt::Display| LinkError::Down(Some(err.to_string()));
-        let (mut client, _) = Client::connect_on(&self.0.path, CLIENT_NAME, Channel::Relayed)
-            .map_err(|err| down(&err))?;
-        within(client.as_fd(), CORE_ANSWERS_WITHIN).map_err(|err| failed(&err))?;
+        let socket = UnixStream::connect(&self.0.path).map_err(|err| down(&err.into()))?;
+        let mut client = relay(socket, CORE_ANSWERS_WITHIN).map_err(|err| down(&err))?;
         client.call(Call::Subscribe).map_err(|err| down(&err))?;
         let generation = self.0.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let socket = client
             .as_fd()
             .try_clone_to_owned()
             .map_err(|err| failed(&err))?;
-        let link = self.clone();
+        let link = Arc::downgrade(&self.0);
         thread::Builder::new()
             .name("core-events".into())
-            .spawn(move || link.watch(socket, generation))
+            .spawn(move || Self::watch(&link, socket.as_fd(), generation))
             .map_err(|err| failed(&err))?;
         Ok(Live { client, generation })
     }
 
-    /// How long this service waits for the core to answer one request.
-    #[cfg(test)]
-    pub(crate) const ANSWERS_WITHIN: Duration = CORE_ANSWERS_WITHIN;
-
     /// Runs on its own thread for as long as one connection lives.
-    fn watch(&self, socket: OwnedFd, generation: u64) {
+    fn watch(shared: &Weak<Shared>, socket: BorrowedFd<'_>, generation: u64) {
         loop {
-            if readable(socket.as_fd()).is_err() {
+            if readable(socket).is_err() {
                 return;
             }
+            // Never keep the last client alive while waiting in poll.
+            let Some(link) = shared.upgrade().map(Link) else {
+                return;
+            };
             // A request in flight holds the lock until its response has
             // been read, so whatever is readable after this is an event or
             // the end of the connection.
-            let mut live = self.live();
+            let mut live = link.live();
             let Some(current) = live.as_mut().filter(|live| live.generation == generation) else {
                 return;
             };
-            if self.drain(&mut current.client).is_err() {
+            if link.drain(&mut current.client).is_err() {
                 *live = None;
-                self.lost();
+                link.lost();
                 return;
             }
         }
@@ -285,50 +293,74 @@ fn readable(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// keyring over. Nothing the core is asked here waits for the user.
 const CORE_ANSWERS_WITHIN: Duration = Duration::from_secs(120);
 
-/// Bounds every send and receive on `socket`. This service answers the
-/// whole session bus from one thread, and a core that stopped answering
-/// would stop it with it: every program that keeps a password would hang
-/// in its call. After the wait the request fails, the connection is
-/// dropped, and the next request makes a new one.
-fn within(socket: BorrowedFd<'_>, wait: Duration) -> io::Result<()> {
-    let wait = libc::timeval {
-        tv_sec: wait.as_secs() as libc::time_t,
-        tv_usec: 0,
-    };
-    for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
-        // SAFETY: the option takes a timeval, which `wait` is for the
-        // length given.
-        let rc = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&raw const wait).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+// Set the timeouts before Hello. The session bus is served by one thread.
+fn relay(socket: UnixStream, timeout: Duration) -> Result<Client, ClientError> {
+    socket.set_read_timeout(Some(timeout))?;
+    socket.set_write_timeout(Some(timeout))?;
+    Client::over(socket, CLIENT_NAME, Channel::Relayed).map(|(client, _)| client)
 }
 
 #[cfg(test)]
 mod deadline {
-    use std::os::unix::net::UnixStream;
+    use super::*;
     use std::time::Instant;
 
-    use super::*;
+    #[test]
+    fn dropping_the_last_link_releases_the_idle_watcher() {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        use vaultd_proto::{
+            HelloReply, Id, Mode, Outcome, PROTOCOL_VERSION, Response, StoreState, frame,
+        };
+
+        let path = std::env::temp_dir().join(format!("vault-link-{}", Id::random()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            for (id, reply) in [
+                (
+                    1,
+                    Reply::Hello(HelloReply {
+                        admin: false,
+                        version: PROTOCOL_VERSION,
+                        mode: Mode::User,
+                        state: StoreState::Locked,
+                        token: "test".into(),
+                    }),
+                ),
+                (2, Reply::Done),
+                (3, Reply::Done),
+            ] {
+                frame::recv(socket.as_fd()).unwrap().unwrap();
+                let payload = frame::encode(&Response {
+                    id,
+                    outcome: Outcome::Ok(reply),
+                })
+                .unwrap();
+                frame::send(socket.as_fd(), &payload, None).unwrap();
+            }
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let (tx, _) = std::sync::mpsc::channel();
+        let link = Link::new(&path, tx);
+        link.reach();
+        std::fs::remove_file(path).unwrap();
+        assert!(link.live().is_some());
+        drop(link);
+        server.join().unwrap();
+    }
 
     #[test]
-    fn a_peer_that_says_nothing_is_not_waited_for_forever() {
+    fn a_silent_peer_times_out_during_hello() {
         let (ours, _silent) = UnixStream::pair().unwrap();
-        within(ours.as_fd(), Duration::from_secs(1)).unwrap();
         let asked = Instant::now();
-        assert!(vaultd_proto::frame::recv_reply(ours.as_fd()).is_err());
-        assert!(asked.elapsed() >= Duration::from_millis(900));
+        let result = relay(ours, Duration::from_millis(100));
+        assert!(matches!(result, Err(ClientError::Io(err))
+            if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+        assert!(asked.elapsed() >= Duration::from_millis(50));
         assert!(asked.elapsed() < Duration::from_secs(10));
-        assert!(Link::ANSWERS_WITHIN >= Duration::from_secs(30));
     }
 }

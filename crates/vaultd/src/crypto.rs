@@ -30,7 +30,7 @@ pub fn seal(key: &Key, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE_LEN];
     vaultd_proto::random_bytes(&mut nonce);
 
-    let cipher = XChaCha20Poly1305::new_from_slice(key.expose()).expect("key length");
+    let cipher = XChaCha20Poly1305::new(key.expose().into());
     let ciphertext = cipher
         .encrypt(
             &XNonce::from(nonce),
@@ -52,13 +52,12 @@ pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
     if sealed.len() < NONCE_LEN + TAG_LEN {
         return Err(OpenError);
     }
-    let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
-    let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split length");
+    let (nonce, ciphertext) = sealed.split_first_chunk::<NONCE_LEN>().ok_or(OpenError)?;
 
-    let cipher = XChaCha20Poly1305::new_from_slice(key.expose()).expect("key length");
+    let cipher = XChaCha20Poly1305::new(key.expose().into());
     cipher
         .decrypt(
-            &XNonce::from(nonce),
+            nonce.into(),
             Payload {
                 msg: ciphertext,
                 aad,

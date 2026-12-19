@@ -1,13 +1,14 @@
 # Maintainer: seg6 <hi@seg6.space>
 
 pkgname=vaultd
-pkgver=0.3.0
+pkgver=0.4.0dev1
+_version=0.4.0-dev.1
 pkgrel=1
 pkgdesc="A secret store for the desktop that knows which program is asking"
 arch=('x86_64' 'aarch64')
 url="https://github.com/seg6/vaultd"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'libfido2' 'procps-ng' 'util-linux')
+depends=('gcc-libs' 'glibc' 'pam' 'libcap' 'dbus' 'libxkbcommon' 'libfido2' 'systemd-libs' 'procps-ng' 'util-linux')
 makedepends=('cargo' 'pkgconf')
 optdepends=(
     'wayland: the consent prompt on Wayland'
@@ -21,8 +22,9 @@ install=vaultd.install
 # SQLite is compiled in from C. With makepkg's link-time optimisation its
 # objects are not ones the Rust build can link.
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=("$url/releases/download/v$_version/$pkgname-$_version.tar.gz")
+# The release workflow pins the published recipe to its exact source artifact.
+sha256sums=("${VAULTD_SOURCE_SHA256:?Set VAULTD_SOURCE_SHA256 from the verified release checksums}")
 
 # The same for every step, so the tests reuse what the build made.
 # dist/cargo.sh keeps the directories of the machine this is built on out
@@ -33,19 +35,19 @@ _env() {
 }
 
 prepare() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$_version"
     _env
     cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$_version"
     _env
     dist/cargo.sh build --frozen --release
 }
 
 check() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$_version"
     _env
     # The tests of the core and the protocol. The others want a message
     # bus, a PAM stack and a display of their own.
@@ -53,7 +55,7 @@ check() {
 }
 
 package() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$_version"
     DESTDIR="$pkgdir" CARGO_TARGET_DIR=target dist/install.sh
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

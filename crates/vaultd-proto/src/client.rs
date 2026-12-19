@@ -39,6 +39,44 @@ impl AsFd for Client {
 }
 
 impl Client {
+    /// Returns None if another writer invalidated a page. No partial result escapes.
+    pub fn inventory(&mut self) -> Result<Option<Vec<crate::ItemRef>>, ClientError> {
+        let mut query = crate::InventoryQuery::default();
+        let mut items = Vec::new();
+        loop {
+            let page = match self.call(Call::Inventory(query))? {
+                Reply::Inventory(page) => page,
+                Reply::InventoryChanged => return Ok(None),
+                other => return Err(unexpected(&other)),
+            };
+            let last = page.items.last().map(|item| item.id);
+            items.extend(page.items);
+            if !page.more {
+                return Ok(Some(items));
+            }
+            if last.is_none() {
+                return Err(ClientError::Protocol("Empty continuation page".into()));
+            }
+            query = crate::InventoryQuery {
+                after: last,
+                revision: Some(page.revision),
+            };
+        }
+    }
+
+    pub fn delete_if_current(&mut self, item: &crate::ItemRef) -> Result<(), ClientError> {
+        let revision = item
+            .revision
+            .ok_or_else(|| ClientError::Protocol("Missing item revision".into()))?;
+        match self.call(Call::DeleteIfCurrent(crate::ItemRevision {
+            id: item.id,
+            revision,
+        }))? {
+            Reply::Done => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Connects and introduces the client on the direct channel.
     pub fn connect(path: &Path, name: &str) -> Result<(Self, HelloReply), ClientError> {
         Client::connect_on(path, name, Channel::Direct)
@@ -60,6 +98,21 @@ impl Client {
         name: &str,
         channel: Channel,
     ) -> Result<(Self, HelloReply), ClientError> {
+        Self::introduce(sock, name, channel, Duration::from_secs(30))
+    }
+
+    fn introduce(
+        sock: UnixStream,
+        name: &str,
+        channel: Channel,
+        timeout: Duration,
+    ) -> Result<(Self, HelloReply), ClientError> {
+        // Bound both handshake messages, even for clients that then wait
+        // indefinitely for events. Preserve tighter caller-supplied limits.
+        let read = sock.read_timeout()?;
+        let write = sock.write_timeout()?;
+        sock.set_read_timeout(Some(read.unwrap_or(timeout).min(timeout)))?;
+        sock.set_write_timeout(Some(write.unwrap_or(timeout).min(timeout)))?;
         let mut client = Client {
             sock,
             next_id: 1,
@@ -79,9 +132,18 @@ impl Client {
         match client.call(Call::Confirm(Confirm {
             token: hello.token.clone(),
         }))? {
-            Reply::Done => Ok((client, hello)),
+            Reply::Done => {
+                client.sock.set_read_timeout(read)?;
+                client.sock.set_write_timeout(write)?;
+                Ok((client, hello))
+            }
             other => Err(unexpected(&other)),
         }
+    }
+
+    /// Wake readers of duplicated descriptors before retiring this connection.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.sock.shutdown(std::net::Shutdown::Both)
     }
 
     /// The connection itself, for a client whose requests are done with
@@ -116,9 +178,20 @@ impl Client {
         fd: Option<BorrowedFd<'_>>,
         app: &str,
     ) -> Result<Reply, ClientError> {
+        self.portal_call(call, fd, app, false)
+    }
+
+    pub fn portal_call(
+        &mut self,
+        call: Call,
+        fd: Option<BorrowedFd<'_>>,
+        app: &str,
+        portal_owner: bool,
+    ) -> Result<Reply, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = frame::encode(&Envelope {
+            portal_owner,
             id,
             portal_app: Some(app.to_owned()),
             call,
@@ -271,6 +344,74 @@ pub fn unexpected(reply: &Reply) -> ClientError {
 mod tests {
     use super::*;
     use crate::{ErrorCode, Outcome, Response};
+
+    #[test]
+    fn unexpected_replies_never_include_recovery_codes() {
+        let reply = Reply::RecoveryCode("example-do-not-log".into());
+        assert_eq!(format!("{reply:?}"), "RecoveryCode");
+        assert!(
+            !unexpected(&reply)
+                .to_string()
+                .contains("example-do-not-log")
+        );
+    }
+
+    fn handshake_reply(socket: &UnixStream, id: u64, reply: Reply) {
+        let response = Response {
+            id,
+            outcome: Outcome::Ok(reply),
+        };
+        let payload = frame::encode(&response).unwrap();
+        frame::send(socket.as_fd(), &payload, None).unwrap();
+    }
+
+    fn hello() -> Reply {
+        Reply::Hello(HelloReply {
+            admin: false,
+            version: PROTOCOL_VERSION,
+            mode: crate::Mode::User,
+            state: crate::StoreState::Locked,
+            token: "test".into(),
+        })
+    }
+
+    #[test]
+    fn both_handshake_messages_have_a_timeout() {
+        for answer_hello in [false, true] {
+            let (ours, peer) = UnixStream::pair().unwrap();
+            if answer_hello {
+                handshake_reply(&peer, 1, hello());
+            }
+            // Bound the test itself if the handshake timeout regresses.
+            let (done, wait) = std::sync::mpsc::channel();
+            let watchdog = std::thread::spawn(move || {
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+                drop(peer);
+            });
+            let result =
+                Client::introduce(ours, "test", Channel::Direct, Duration::from_millis(100));
+            let _ = done.send(());
+            watchdog.join().unwrap();
+            assert!(matches!(result, Err(ClientError::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+        }
+    }
+
+    #[test]
+    fn handshake_restores_the_original_read_and_write_timeouts() {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        ours.set_write_timeout(Some(Duration::from_secs(90)))
+            .unwrap();
+        handshake_reply(&peer, 1, hello());
+        handshake_reply(&peer, 2, Reply::Done);
+        let (client, _) = Client::over(ours, "test", Channel::Direct).unwrap();
+        let stream = client.into_socket();
+        assert_eq!(stream.read_timeout().unwrap(), None);
+        assert_eq!(
+            stream.write_timeout().unwrap(),
+            Some(Duration::from_secs(90))
+        );
+    }
 
     /// What a core that turns a connection away writes before hanging up.
     fn turn_away(sock: &UnixStream) {

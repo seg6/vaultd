@@ -129,8 +129,6 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
         }
     };
 
-    // --- everything a secret goes through ----------------------------------
-
     let Reply::Init(init) = call(
         &mut client,
         Call::Init(Init {
@@ -274,8 +272,6 @@ fn a_canary_secret_is_nowhere_but_in_the_answers_meant_to_carry_it() {
     call(&mut client, Call::Lock);
     unlock(&mut client, password(NEW_PASSWORD)).unwrap();
     assert_eq!(read(&mut client), NEW_SECRET);
-
-    // --- where none of it may be -------------------------------------------
 
     let canaries = [
         PASSWORD,

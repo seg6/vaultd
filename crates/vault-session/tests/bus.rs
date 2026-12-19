@@ -51,8 +51,6 @@ const SOON: Duration = Duration::from_secs(10);
 
 type Wire = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
-// --- a prompter that follows a script ---------------------------------------
-
 #[derive(Clone, Copy)]
 enum Answer {
     Allow(Lifetime),
@@ -131,8 +129,6 @@ impl Launch for Stub {
         }))))
     }
 }
-
-// --- the bus, the core and the service --------------------------------------
 
 /// Starts a program that may have been copied into place a moment ago.
 /// While the copy was being written, a test on another thread may have
@@ -447,8 +443,6 @@ impl Drop for Rig {
     }
 }
 
-// --- the test binary as a client --------------------------------------------
-
 struct App {
     bus: Connection,
     session: OwnedObjectPath,
@@ -692,8 +686,6 @@ fn unlocked_paths(result: OwnedValue) -> Vec<String> {
     strings(Vec::<OwnedObjectPath>::try_from(result).unwrap())
 }
 
-// --- tests -------------------------------------------------------------------
-
 #[test]
 fn what_a_program_stores_reads_back_without_asking() {
     let rig = Rig::start("own");
@@ -800,6 +792,46 @@ fn what_a_program_stores_reads_back_without_asking() {
     assert_eq!(prompt.as_str(), "/");
     assert_eq!(app.secret(&item), Err(NO_SUCH_OBJECT.into()));
     assert!(rig.stub.seen().is_empty(), "nothing here should have asked");
+}
+
+#[test]
+fn only_the_owner_can_inspect_a_session_or_prompt() {
+    let mut rig = Rig::start("object-owner");
+    let app = rig.app();
+    let other = rig.app();
+    rig.admin.call(Call::Lock).unwrap();
+    let (_, prompt) = app.unlock(&[DEFAULT]);
+    assert_ne!(prompt, "/");
+    let inspect = |who: &App, path: &str| {
+        who.call(
+            path,
+            "org.freedesktop.DBus.Introspectable",
+            "Introspect",
+            &(),
+        )
+    };
+    for path in [app.session.as_str(), prompt.as_str()] {
+        let (folder, name) = path.rsplit_once('/').unwrap();
+        let children =
+            |who: &App| -> String { inspect(who, folder).unwrap().body().deserialize().unwrap() };
+        let node = format!(r#"<node name="{name}"/>"#);
+        assert!(children(&app).contains(&node));
+        assert!(!children(&other).contains(&node));
+        inspect(&app, path).unwrap();
+        assert_eq!(inspect(&other, path).unwrap_err(), NO_SUCH_OBJECT);
+    }
+    app.call(&prompt, "org.freedesktop.Secret.Prompt", "Dismiss", &())
+        .unwrap();
+    app.call(
+        app.session.as_str(),
+        "org.freedesktop.Secret.Session",
+        "Close",
+        &(),
+    )
+    .unwrap();
+    for path in [app.session.as_str(), prompt.as_str()] {
+        assert_eq!(inspect(&app, path).unwrap_err(), NO_SUCH_OBJECT);
+    }
 }
 
 #[test]
@@ -1734,7 +1766,7 @@ fn a_sandboxed_programs_key_is_kept_for_the_portal() {
     assert_ne!(got.trim(), hex);
     assert!(rig.stub.seen().is_empty());
     // Neither does an item planted under the same marks become the key.
-    assert_eq!(app.search(&marks).1.len(), 1);
+    assert!(app.search(&marks).1.is_empty());
     assert_eq!(
         retrieve(&app.bus, "org.example.Mail", &request(4)).unwrap(),
         (0, key)
@@ -1772,7 +1804,12 @@ fn a_sandboxed_programs_key_is_kept_for_the_portal() {
     assert!(!keys.is_empty());
     let apps: HashSet<Option<&str>> = keys
         .iter()
-        .map(|record| record.subject.as_ref().unwrap().app_id.as_deref())
+        .map(|record| {
+            assert!(record.subject.as_ref().unwrap().app_id.is_none());
+            let portal = record.portal.as_ref().unwrap();
+            assert!(!portal.service_owner);
+            Some(portal.app_id.as_str())
+        })
         .collect();
     assert_eq!(
         apps,
@@ -1855,8 +1892,6 @@ fn the_portal_waits_while_the_store_is_locked() {
         (0, mail)
     );
 }
-
-// --- locking without being asked ---------------------------------------------
 
 /// Stands in for logind on the rig's bus: hands out delay locks, announces
 /// sleep and says whether this user is logged in.
@@ -2208,8 +2243,6 @@ fn a_core_that_is_not_running_is_said_plainly() {
     child.wait().unwrap();
 }
 
-// --- programs people actually have -------------------------------------------
-
 fn installed(program: &str) -> bool {
     Command::new(program)
         .arg("--version")
@@ -2385,4 +2418,517 @@ fn git_credential_libsecret_stores_and_reads() {
     let got = run("get", request);
     assert!(got.stdout.is_empty(), "{got:?}");
     assert!(rig.stub.seen().is_empty(), "git's helper should never ask");
+}
+
+fn personal(rig: &mut Rig) -> Id {
+    rig.open();
+    let Reply::Item(item) = rig
+        .admin
+        .call(Call::CreatePersonal(CreateItem {
+            collection: CollectionRef::Alias("default".into()),
+            label: "My token".into(),
+            attrs: BTreeMap::from([("vaultd:kind".into(), "token".into())]),
+            secret: Secret::from("demo-token"),
+            content_type: "text/plain".into(),
+            replace: false,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(item.meta.unwrap().owner.is_none());
+    item.id
+}
+
+fn personal_target(rig: &mut Rig, id: Id) -> vaultd_proto::PersonalTarget {
+    let Reply::Item(item) = rig.admin.call(Call::GetItem(ById { id })).unwrap() else {
+        panic!()
+    };
+    vaultd_proto::PersonalTarget {
+        id,
+        revision: item.revision.unwrap(),
+    }
+}
+
+fn lookups(rig: &mut Rig) -> vaultd_proto::LookupStatus {
+    let Reply::Lookups(status) = rig
+        .admin
+        .call(Call::Lookup(vaultd_proto::LookupCall::Status))
+        .unwrap()
+    else {
+        panic!()
+    };
+    status
+}
+
+#[test]
+fn detect_connect_retry_and_disconnect() {
+    use vaultd_proto::LookupCall::*;
+    let mut rig = Rig::start("detect-connect");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let alpha = rig.program("alpha");
+    let beta = rig.program("beta");
+    let run = |rig: &Rig, exe: &Path, who: &str| {
+        rig.run(
+            Command::new(exe).args(["lookup", "service=example-private-lookup", who]),
+            "",
+        )
+    };
+    rig.admin
+        .call(Call::Lookup(Listen {
+            exe: alpha.display().to_string(),
+        }))
+        .unwrap();
+    assert_eq!(run(&rig, &beta, "user=").status.code(), Some(3));
+    let Reply::Lookups(s) = rig.admin.call(Call::Lookup(Status)).unwrap() else {
+        panic!()
+    };
+    assert!(s.observed.is_empty());
+    assert_eq!(run(&rig, &alpha, "user=").status.code(), Some(3));
+    let Reply::Lookups(s) = rig.admin.call(Call::Lookup(Status)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(s.observed.len(), 1);
+    let q = &s.observed[0];
+    assert_eq!(q.attrs.get("user").unwrap(), "");
+    let (mut second, _) = vaultd_proto::Client::connect(&rig.socket, "second").unwrap();
+    assert!(second.call(Call::Lookup(Status)).is_err());
+    second
+        .call(Call::Authenticate(vaultd_proto::Authenticate {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+    let connect = || {
+        Call::Lookup(Connect {
+            observation: q.id,
+            target,
+            read: Some(Lifetime::Once),
+        })
+    };
+    assert!(second.call(connect()).is_err());
+    rig.admin.call(connect()).unwrap();
+    assert!(rig.admin.call(connect()).is_err());
+    assert_eq!(run(&rig, &alpha, "user=different").status.code(), Some(3));
+    assert_eq!(run(&rig, &beta, "user=").status.code(), Some(3));
+    assert_eq!(run(&rig, &alpha, "user=").stdout, b"demo-token");
+    let Reply::Lookups(s) = rig.admin.call(Call::Lookup(Status)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(s.connections[0].releases, 1);
+    let Reply::Grants(g) = rig.admin.call(Call::ListGrants).unwrap() else {
+        panic!()
+    };
+    assert!(g.is_empty());
+    rig.admin
+        .call(Call::Lookup(Grant {
+            connection: q.id,
+            target,
+            read: Lifetime::Session,
+        }))
+        .unwrap();
+    assert_eq!(run(&rig, &alpha, "user=").stdout, b"demo-token");
+    rig.admin.call(Call::Lock).unwrap();
+    rig.open();
+    assert_eq!(lookups(&mut rig).connections[0].lookup, *q);
+    let Reply::Grants(g) = rig.admin.call(Call::ListGrants).unwrap() else {
+        panic!()
+    };
+    assert!(g.is_empty());
+    let Reply::Grant(_) = rig
+        .admin
+        .call(Call::AddGrant(vaultd_proto::AddGrant {
+            exe: alpha.display().to_string(),
+            object: vaultd_proto::ObjectMatch::Item(item),
+            ops: vaultd_proto::Ops::READ,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    rig.admin
+        .call(Call::Lookup(Disconnect {
+            connection: q.id,
+            revoke: None,
+        }))
+        .unwrap();
+    assert!(lookups(&mut rig).connections.is_empty());
+    let Reply::Grants(g) = rig.admin.call(Call::ListGrants).unwrap() else {
+        panic!()
+    };
+    assert_eq!(g.len(), 1);
+    assert!(!format!("{:?}", rig.audit()).contains("example-private-lookup"));
+}
+
+#[test]
+fn connected_lookup_never_shadows_a_real_credential() {
+    use vaultd_proto::LookupCall::*;
+    let mut rig = Rig::start("lookup-conflict");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let app = rig.program("lookup-app");
+    let request = |rig: &Rig| rig.run(Command::new(&app).args(["lookup", "service=late"]), "");
+    rig.admin
+        .call(Call::Lookup(Listen {
+            exe: app.display().to_string(),
+        }))
+        .unwrap();
+    assert_eq!(request(&rig).status.code(), Some(3));
+    let observation = lookups(&mut rig).observed[0].id;
+    let connect = || {
+        Call::Lookup(Connect {
+            observation,
+            target,
+            read: Some(Lifetime::Once),
+        })
+    };
+    let add = |rig: &mut Rig| {
+        let Reply::Item(it) = rig
+            .admin
+            .call(Call::CreateItem(CreateItem {
+                collection: CollectionRef::Alias("default".into()),
+                label: "Existing login".into(),
+                attrs: BTreeMap::from([("service".into(), "late".into())]),
+                secret: Secret::from("other-token"),
+                content_type: "text/plain".into(),
+                replace: false,
+            }))
+            .unwrap()
+        else {
+            panic!()
+        };
+        it.id
+    };
+    let id = add(&mut rig);
+    assert!(rig.admin.call(connect()).is_err());
+    assert!(lookups(&mut rig).connections.is_empty());
+    rig.admin.call(Call::DeleteItem(ById { id })).unwrap();
+    rig.admin.call(connect()).unwrap();
+    let id = add(&mut rig);
+    let conflict = request(&rig);
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+    let status = lookups(&mut rig);
+    assert!(status.connections[0].conflict);
+    assert_eq!(status.connections[0].releases, 0);
+    rig.admin.call(Call::DeleteItem(ById { id })).unwrap();
+    assert_eq!(request(&rig).stdout, b"demo-token");
+    assert!(!lookups(&mut rig).connections[0].conflict);
+}
+
+#[test]
+fn github_cli_discovers_personal_token() {
+    use vaultd_proto::LookupCall::*;
+    let gh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("gh"))
+        .find(|p| p.is_file());
+    let Some(gh) = gh else {
+        assert!(
+            std::env::var_os("VAULTD_REQUIRE_INTEGRATIONS").is_none(),
+            "CI requires gh"
+        );
+        return;
+    };
+    let mut rig = Rig::start("lookup-gh");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    rig.admin
+        .call(Call::Lookup(Listen {
+            exe: gh.display().to_string(),
+        }))
+        .unwrap();
+    let run = |rig: &Rig| {
+        rig.run(
+            Command::new(&gh)
+                .env_clear()
+                .env("HOME", &rig.dir)
+                .env("GH_CONFIG_DIR", &rig.dir)
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .args(["auth", "token", "--hostname", "github.com"]),
+            "",
+        )
+    };
+    let miss = run(&rig);
+    assert!(!miss.status.success());
+    let Reply::Lookups(s) = rig.admin.call(Call::Lookup(Status)).unwrap() else {
+        panic!()
+    };
+    let q = s
+        .observed
+        .first()
+        .unwrap_or_else(|| panic!("no search: {}", String::from_utf8_lossy(&miss.stderr)));
+    rig.admin
+        .call(Call::Lookup(Connect {
+            observation: q.id,
+            target,
+            read: Some(Lifetime::Once),
+        }))
+        .unwrap();
+    let retry = run(&rig);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(retry.stdout, b"demo-token\n");
+    assert_eq!(lookups(&mut rig).connections[0].releases, 1);
+}
+
+#[test]
+fn lookup_limits_rotation_and_cleanup() {
+    use vaultd_proto::{EditPersonal, LookupCall::*};
+    let mut rig = Rig::start("lookup-rotation");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let alpha = rig.program("alpha");
+    let run = |rig: &Rig| {
+        rig.run(
+            Command::new(&alpha).args(["lookup", "service=test-rotate", "account="]),
+            "",
+        )
+    };
+    let listen = || {
+        Call::Lookup(Listen {
+            exe: alpha.display().to_string(),
+        })
+    };
+    rig.admin.call(listen()).unwrap();
+    let _ = rig.run(
+        Command::new(&alpha).args(["lookup", "xdg:schema=chrome_libsecret_os_crypt_password_v2"]),
+        "",
+    );
+    assert!(lookups(&mut rig).observed.is_empty());
+    assert_eq!(run(&rig).status.code(), Some(3));
+    let observation = lookups(&mut rig).observed[0].id;
+    let connect = |observation| {
+        Call::Lookup(Connect {
+            observation,
+            target,
+            read: Some(Lifetime::Persistent),
+        })
+    };
+    rig.admin.call(Call::Lookup(Stop)).unwrap();
+    assert!(rig.admin.call(connect(observation)).is_err());
+    rig.admin.call(listen()).unwrap();
+    assert_eq!(run(&rig).status.code(), Some(3));
+    let observation = lookups(&mut rig).observed[0].id;
+    rig.admin.call(connect(observation)).unwrap();
+    rig.admin.call(Call::Lock).unwrap();
+    rig.open();
+    assert_eq!(run(&rig).stdout, b"demo-token");
+    let Reply::Grants(g) = rig.admin.call(Call::ListGrants).unwrap() else {
+        panic!()
+    };
+    assert_eq!(g.len(), 1);
+    let edit = |target, value: Option<&str>, keep| {
+        Call::EditPersonal(EditPersonal {
+            target,
+            detail: None,
+            label: "renamed".into(),
+            value: value.map(Secret::from),
+            keep,
+        })
+    };
+    rig.admin.call(edit(target, None, vec![])).unwrap();
+    assert_eq!(run(&rig).stdout, b"demo-token");
+    assert!(rig.admin.call(edit(target, Some("stale"), vec![])).is_err());
+    let target = personal_target(&mut rig, item);
+    rig.admin
+        .call(edit(target, Some("updated"), vec![g[0].id]))
+        .unwrap();
+    assert_eq!(run(&rig).stdout, b"updated");
+    let target = personal_target(&mut rig, item);
+    assert!(
+        rig.admin
+            .call(edit(target, Some("stale"), vec![g[0].id]))
+            .is_err()
+    );
+    assert_eq!(run(&rig).stdout, b"updated");
+    rig.admin
+        .call(edit(target, Some("replaced"), vec![]))
+        .unwrap();
+    let Reply::Grants(g) = rig.admin.call(Call::ListGrants).unwrap() else {
+        panic!()
+    };
+    assert!(g.is_empty());
+    rig.stub.will(&[Answer::Deny]);
+    assert!(run(&rig).stdout.is_empty());
+    assert_eq!(lookups(&mut rig).connections[0].releases, 0);
+    rig.admin.call(Call::DeleteItem(ById { id: item })).unwrap();
+    rig.admin.call(Call::Lock).unwrap();
+    rig.open();
+    assert!(lookups(&mut rig).connections.is_empty());
+    assert_eq!(run(&rig).status.code(), Some(3));
+}
+
+#[test]
+fn failed_route_edits_leave_no_live_or_persisted_changes() {
+    use vaultd_proto::LookupCall::*;
+    let mut rig = Rig::start("review-rollback");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let app = rig.program("lookup-app");
+    rig.admin
+        .call(Call::Lookup(Listen {
+            exe: app.display().to_string(),
+        }))
+        .unwrap();
+    let result = rig.run(Command::new(&app).args(["lookup", "service=late"]), "");
+    assert_eq!(result.status.code(), Some(3));
+    let observation = lookups(&mut rig).observed[0].id;
+    let db = rusqlite::Connection::open(rig.dir.join("data/store.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_lookup BEFORE INSERT ON sealed WHEN new.name='lookup-connections-v1' BEGIN SELECT RAISE(ABORT, 'injected lookup write failure'); END;").unwrap();
+    let op = rig.admin.call(Call::Lookup(Connect {
+        observation,
+        target,
+        read: None,
+    }));
+    assert!(op.is_err());
+    assert!(lookups(&mut rig).connections.is_empty());
+    db.execute_batch("DROP TRIGGER fail_lookup").unwrap();
+    rig.admin
+        .call(Call::Lookup(Connect {
+            observation,
+            target,
+            read: None,
+        }))
+        .unwrap();
+    let connection = lookups(&mut rig).connections[0].lookup.id;
+    db.execute_batch("CREATE TRIGGER fail_lookup BEFORE INSERT ON sealed WHEN new.name='lookup-connections-v1' BEGIN SELECT RAISE(ABORT, 'injected lookup write failure'); END;").unwrap();
+    assert!(
+        rig.admin
+            .call(Call::Lookup(Disconnect {
+                connection,
+                revoke: None
+            }))
+            .is_err()
+    );
+    assert!(rig.admin.call(Call::DeletePersonal(target)).is_err());
+    assert_eq!(lookups(&mut rig).connections.len(), 1);
+    db.execute_batch("DROP TRIGGER fail_lookup").unwrap();
+    rig.admin.call(Call::Lock).unwrap();
+    rig.open();
+    assert_eq!(lookups(&mut rig).connections[0].lookup.id, connection);
+    rig.admin
+        .call(Call::Lookup(Disconnect {
+            connection,
+            revoke: None,
+        }))
+        .unwrap();
+    assert!(lookups(&mut rig).connections.is_empty());
+}
+
+#[test]
+fn check_and_unlock_both_reject_damaged_routes() {
+    use vaultd_proto::LookupCall::*;
+    let mut rig = Rig::start("review-check-aliases");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let app = rig.program("alias-app");
+    rig.admin
+        .call(Call::Lookup(Listen {
+            exe: app.display().to_string(),
+        }))
+        .unwrap();
+    let result = rig.run(Command::new(&app).args(["lookup", "service=demo"]), "");
+    assert_eq!(result.status.code(), Some(3));
+    let observation = lookups(&mut rig).observed[0].id;
+    rig.admin
+        .call(Call::Lookup(Connect {
+            observation,
+            target,
+            read: None,
+        }))
+        .unwrap();
+    let db = rusqlite::Connection::open(rig.dir.join("data/store.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sealed SET ct=x'00' WHERE name='lookup-connections-v1'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    let Reply::Check(report) = rig.admin.call(Call::Check).unwrap() else {
+        panic!("no check result")
+    };
+    rig.admin.call(Call::Lock).unwrap();
+    let reopened = rig.admin.call(Call::Unlock(Unlock {
+        credential: Credential::Password(Secret::from("pw")),
+    }));
+    assert!(reopened.is_err());
+    assert!(!report.ok);
+}
+
+#[test]
+fn route_changes_roll_back_with_the_audit_record_and_commit() {
+    use vaultd_proto::LookupCall::*;
+    let mut rig = Rig::start("route-faults");
+    let item = personal(&mut rig);
+    let target = personal_target(&mut rig, item);
+    let app = rig.program("route-app");
+    let db = rusqlite::Connection::open(rig.dir.join("data/store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .unwrap();
+    let observe = |rig: &mut Rig| {
+        rig.admin
+            .call(Call::Lookup(Listen {
+                exe: app.display().to_string(),
+            }))
+            .unwrap();
+        assert_eq!(
+            rig.run(Command::new(&app).args(["lookup", "service=late"]), "")
+                .status
+                .code(),
+            Some(3)
+        );
+        lookups(rig).observed[0].id
+    };
+    let connect = |observation| {
+        Call::Lookup(Connect {
+            observation,
+            target,
+            read: None,
+        })
+    };
+    for fault in [
+        "SELECT RAISE(ABORT,'audit failure')",
+        "INSERT INTO child VALUES(1)",
+    ] {
+        let inject = || {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER fail_log BEFORE INSERT ON audit BEGIN {fault}; END;"
+            ))
+            .unwrap()
+        };
+        let recover = |rig: &mut Rig| {
+            db.execute_batch("DROP TRIGGER fail_log").unwrap();
+            assert_eq!(rig.state(), StoreState::Locked);
+            rig.open();
+        };
+        let observation = observe(&mut rig);
+        inject();
+        assert!(rig.admin.call(connect(observation)).is_err());
+        recover(&mut rig);
+        assert!(lookups(&mut rig).connections.is_empty());
+        let observation = observe(&mut rig);
+        rig.admin.call(connect(observation)).unwrap();
+        let connection = lookups(&mut rig).connections[0].lookup.id;
+        let disconnect = || {
+            Call::Lookup(Disconnect {
+                connection,
+                revoke: None,
+            })
+        };
+        for op in [disconnect(), Call::DeletePersonal(target)] {
+            inject();
+            assert!(rig.admin.call(op).is_err());
+            recover(&mut rig);
+            assert_eq!(lookups(&mut rig).connections[0].lookup.id, connection);
+        }
+        rig.admin.call(disconnect()).unwrap();
+    }
 }

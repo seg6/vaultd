@@ -25,9 +25,24 @@ vaultctl setup             # lists the changes again and asks first
 vaultctl setup --undo      # puts back what it changed
 ```
 
-It does the steps in the order this page gives them, and writes each
-change to `~/.local/state/vaultd/setup.json` as it makes it, which is
-what `--undo` goes by. It leaves three things to you, and says so:
+Setup checks its plan again after you confirm. If the provider or the
+plan has changed, run setup again to review the new plan.
+Setup reads from the unique bus owner you reviewed. If discovery fails
+or that owner changes during import, setup stops. It checks files again
+before writing. Changes to other portal preferences survive an import.
+A change to the Secret portal itself requires a new review. Only one
+setup or undo can apply changes at a time.
+
+Before each reversible change, setup records it in
+`~/.local/state/vaultd/setup.json`. It keeps replaced files beside their
+replacements with `.before-vaultd` added to the name. If you edit a file
+after setup, undo asks you to move it aside and keeps that step for a
+retry. If a generated file is still in place and the original backup
+is missing or has changed, undo keeps the recovery record and identifies
+the affected path. Restore the original backup and run undo again.
+The store and imported items stay in place.
+
+Setup leaves three things to you, and says so:
 
 - KWallet's setting and KeePassXC's, which belong to those programs,
 - the PAM lines, which need root,
@@ -94,7 +109,7 @@ vaultctl import --from-secret-service
 
 The first command starts vaultd's core and nothing else, so the old
 keyring keeps the name for now. `vaultctl init` creates the store, asks
-for a new password and prints the recovery code, which it shows only
+for a new password and displays the recovery code on the controlling terminal, which it shows only
 this once. Run it only if you have no store yet.
 
 `import` asks for the store password and then reads every collection
@@ -152,34 +167,37 @@ not wait for an answer:
   it can no longer decrypt.
 - The keys of sandboxed (Flatpak) programs that keep their own keyring
   file. The desktop portal fetches these keys. If the portal may not
-  read a program's old key, the portal is handed a new key, and the new
-  key does not open the program's file.
+  read an existing key assigned to it, vaultd refuses the request and
+  keeps the original key. An unassigned portal key also needs review.
 
 `import` recognises both kinds and offers them a permission, in one of
 three ways:
 
 | How you run `import` | What it does |
 |---|---|
-| On a terminal | It asks, once for each program, whether to grant the browser or the portal access to its keys, so that it can read them without being asked. Say yes unless you have a reason not to. |
+| On a terminal | It asks, once for each program, whether to grant the browser or the portal access to its keys, so that it can read them without being asked. Check the proposed owner before accepting. Multiple applications can use the same Chromium attributes. |
 | With `--allow-known` | It answers yes without asking. |
 | In a script, without `--allow-known` | It prints the commands and gives no permission. |
 
 The printed commands look like this:
 
 ```sh
-vaultctl grant add --exe /usr/lib/chromium/chromium --item 788a159621ce
+vaultctl item assign 788a159621ce --exe /usr/lib/chromium/chromium
 ```
 
-You can use the same command to let any other program in beforehand.
+Review the executable and item before accepting the assignment.
+A different app cannot acquire that key with a second grant. Only use
+`--allow-known` when you trust the suggested assignments. For ordinary
+credentials you can grant access to more than one program.
 `--exe` takes the path of the program's executable; a launcher script
-does not work. Give it `--item` or `--collection` as well.
+does not work.
 
 ```sh
 vaultctl grant list
 vaultctl grant revoke 3f9a…
 ```
 
-`grant list` shows the permissions in force. `grant revoke` takes one
+`grant list` shows permissions issued. See `vaultctl apps item ITEM` for ownership and grant limits. `grant revoke` takes one
 back.
 
 ## How a keyring gets started

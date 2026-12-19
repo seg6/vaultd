@@ -1,7 +1,7 @@
 //! `import --from-secret-service`: bringing over what another keyring
 //! holds, and `grant add`, which lets a program read without being asked.
 
-use std::io::{self, IsTerminal, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,21 +30,12 @@ struct Known {
     programs: &'static [&'static str],
 }
 
-/// The schemas of the key a Chromium-family browser encrypts its cookies
-/// and passwords under.
-const BROWSER_KEY: &[&str] = &[
-    "chrome_libsecret_os_crypt_password_v2",
-    "chrome_libsecret_os_crypt_password_v1",
-];
-
 /// The programs whose items are keys to something they encrypted
-/// themselves. One that is refused its key does not wait for it: a browser
-/// carries on without and destroys what it cannot decrypt, and a sandboxed
-/// program is handed a new key that does not open its old keyring. So
-/// these are worth settling before the programs are next started.
+/// themselves. These paths are suggestions for the operator. A Chromium
+/// attribute can describe several different applications.
 const KNOWN: [Known; 4] = [
     Known {
-        schemas: BROWSER_KEY,
+        schemas: vaultd_proto::BROWSER_KEY_SCHEMAS,
         application: Some("chromium"),
         programs: &[
             "/usr/lib/chromium/chromium",
@@ -53,12 +44,12 @@ const KNOWN: [Known; 4] = [
         ],
     },
     Known {
-        schemas: BROWSER_KEY,
+        schemas: vaultd_proto::BROWSER_KEY_SCHEMAS,
         application: Some("chrome"),
         programs: &["/opt/google/chrome/chrome"],
     },
     Known {
-        schemas: BROWSER_KEY,
+        schemas: vaultd_proto::BROWSER_KEY_SCHEMAS,
         application: Some("brave"),
         programs: &["/opt/brave.com/brave/brave", "/opt/brave-bin/brave"],
     },
@@ -135,10 +126,11 @@ fn drop_superseded(session: &mut Session, backup: &mut Backup) -> Result<usize> 
                 };
                 found.iter().any(|other| {
                     other.id != item.id
-                        && other
-                            .meta
-                            .as_ref()
-                            .is_some_and(|meta| meta.attrs == item.attrs)
+                        && other.meta.as_ref().is_some_and(|meta| {
+                            meta.attrs == item.attrs
+                                && (!vaultd_proto::is_private_key(&item.attrs)
+                                    || meta.owner == item.owner)
+                        })
                 })
             };
             if superseded {
@@ -181,11 +173,17 @@ pub fn grant(session: &mut Session, exe: &Path, object: ObjectMatch, ops: Ops) -
     Ok(())
 }
 
-fn yes(question: &str) -> bool {
-    print!("{question} [y/N] ");
-    let _ = io::stdout().flush();
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
+fn suggestion(program: &Path, owned: &Owned) -> String {
+    let name = program
+        .file_name()
+        .unwrap_or(program.as_os_str())
+        .to_string_lossy();
+    let id = short(owned.item);
+    let label = output::plain(&owned.label);
+    format!(
+        "{name}: possible owner of {label} ({id}). To assign and grant access:\n    vaultctl item assign {id} --exe {}",
+        program.display()
+    )
 }
 
 /// Settles which of the programs that own what came over may read it
@@ -221,7 +219,7 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
                 && matches!(&grant.subject, SubjectMatch::Package { exe, .. } if Path::new(exe) == program)
         })
     };
-    let asking = !allow && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let asking = !allow && crate::interaction::terminal().is_ok();
     for (program, mut items) in programs {
         items.retain(|owned| !let_in(program, owned.item));
         if items.is_empty() {
@@ -235,26 +233,20 @@ fn settle(session: &mut Session, owned: &[Owned], allow: bool) -> Result<()> {
         let labels: Vec<String> = items.iter().map(|owned| named(owned)).collect();
         let agreed = allow || {
             asking
-                && yes(&format!(
-                    "{name} ({}) decrypts its own data with {}.\n\
-                     Without a grant it is asked each time, and it may not wait for the \
-                     answer.\n\
-                     Grant it access?",
-                    program.display(),
+                && output::confirm(&format!(
+                    "Possible owner for {} is {name} ({}).\n\
+                     Several applications can use the same attributes. Only the assigned \
+                     application will find these keys.\n\
+                     Assign them and grant access?",
                     output::plain(&labels.join(", ")),
-                ))
+                    program.display(),
+                ))?
         };
         for owned in items {
             if agreed {
                 add_grant(session, program, ObjectMatch::Item(owned.item), Ops::ALL)?;
             } else if !asking {
-                println!(
-                    "{name}: asked before each read of {}. To grant:\n    \
-                     vaultctl grant add --exe {} --item {}",
-                    output::plain(&named(owned)),
-                    program.display(),
-                    short(owned.item)
-                );
+                println!("{}", suggestion(program, owned));
             }
         }
     }
@@ -296,8 +288,13 @@ fn report(done: &Imported, superseded: usize) {
     output::fields_at(&pairs, output::REPORT_WIDTH);
 }
 
+pub enum From<'a> {
+    Address(Option<&'a str>),
+    Reviewed(&'a import::Binding<'a>),
+}
+
 /// `import --from-secret-service`.
-pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Result<()> {
+pub fn import(session: &mut Session, bus: From<'_>, allow_known: bool) -> Result<()> {
     // The password first: nothing is asked of the other keyring for a
     // store that then turns out not to open.
     session.elevate()?;
@@ -310,7 +307,7 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
         other => return Err(unexpected(&other).into()),
     };
 
-    let source = import::read_bus(bus, &mut |progress| match progress {
+    let mut report_progress = |progress: Progress<'_>| match progress {
         Progress::Unlocking(label) => eprintln!(
             "{label} is locked. The other keyring is asking for its password in its own window."
         ),
@@ -318,8 +315,12 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
             "{} in {label} are locked separately. The other keyring is asking in its own window.",
             count(items, "item"),
         ),
-    })
-    .map_err(Failure)?;
+    };
+    let source = match bus {
+        From::Address(address) => import::read_bus(address, &mut report_progress),
+        From::Reviewed(binding) => binding.read(&mut report_progress),
+    }
+    .map_err(Failure::message)?;
     output::fields_at(
         &[(
             "read",
@@ -354,7 +355,8 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
     // To the core in one piece, through memory: it takes all of it or
     // none, and nothing of it is ever in a file.
     let mut file = memory_file()?;
-    let mut contents = frame::encode(&backup).map_err(|err| Failure(err.to_string()))?;
+    let mut contents = frame::encode_bounded(&backup, vaultd_proto::MAX_BACKUP_BYTES)
+        .map_err(|err| Failure::message(err.to_string()))?;
     drop(backup);
     let written = file.write_all(&contents);
     // The secrets were in there in the clear.
@@ -383,7 +385,7 @@ pub fn import(session: &mut Session, bus: Option<&str>, allow_known: bool) -> Re
     for unread in &left {
         eprintln!("  {}: {}: {}", unread.collection, unread.what, unread.why);
     }
-    Err(Failure(format!(
+    Err(Failure::message(format!(
         "{} could not be imported. Everything else is in the store.",
         match left.len() {
             1 => "1 entry".to_owned(),
@@ -419,6 +421,19 @@ mod tests {
         assert_eq!(
             owner(&key("chromium"), &root),
             Some(vec![PathBuf::from("/usr/lib/chromium/chromium")])
+        );
+        let programs = owner(&key("chromium"), &root).unwrap();
+        let owned = Owned {
+            item: Id::random(),
+            label: "Chromium Safe Storage".into(),
+            programs,
+        };
+        let id = short(owned.item);
+        assert_eq!(
+            suggestion(&owned.programs[0], &owned),
+            format!(
+                "chromium: possible owner of Chromium Safe Storage ({id}). To assign and grant access:\n    vaultctl item assign {id} --exe /usr/lib/chromium/chromium"
+            )
         );
         // Not installed, not known, or not a browser's key at all.
         assert_eq!(owner(&key("chrome"), &root), None);

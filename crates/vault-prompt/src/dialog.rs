@@ -1,7 +1,9 @@
 //! The prompt and its conversation with the core, whatever it is shown in.
 
 use std::io;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -44,7 +46,7 @@ pub trait Prompt {
 
 /// The prompter's end of the socket pair.
 struct Link {
-    sock: Arc<OwnedFd>,
+    sock: Arc<UnixStream>,
     /// `None` once the core has gone away.
     verdicts: Receiver<Option<PromptVerdict>>,
 }
@@ -52,32 +54,41 @@ struct Link {
 impl Link {
     /// `wake` is called, from another thread, when the core has said
     /// something and [`Dialog::poll`] should run.
-    fn start(sock: OwnedFd, wake: impl Fn() + Send + 'static) -> Link {
-        let sock = Arc::new(sock);
+    fn start(sock: OwnedFd, wake: impl Fn() + Send + 'static) -> io::Result<Link> {
+        let sock = Arc::new(UnixStream::from(sock));
         let reader = Arc::clone(&sock);
         let (tx, verdicts) = mpsc::channel();
-        thread::spawn(move || {
-            loop {
-                let verdict = match frame::recv(reader.as_fd()) {
-                    Ok(Some(frame)) => frame::decode::<PromptVerdict>(&frame.payload).ok(),
-                    _ => None,
-                };
-                let last = verdict.is_none();
-                if tx.send(verdict).is_err() {
-                    break;
+        thread::Builder::new()
+            .name("prompt-verdict".into())
+            .spawn(move || {
+                loop {
+                    let verdict = match frame::recv(reader.as_fd()) {
+                        Ok(Some(frame)) => frame::decode::<PromptVerdict>(&frame.payload).ok(),
+                        _ => None,
+                    };
+                    let last = verdict.is_none();
+                    if tx.send(verdict).is_err() {
+                        break;
+                    }
+                    wake();
+                    if last {
+                        break;
+                    }
                 }
-                wake();
-                if last {
-                    break;
-                }
-            }
-        });
-        Link { sock, verdicts }
+            })?;
+        Ok(Link { sock, verdicts })
     }
 
     fn send(&self, answer: &PromptAnswer) -> io::Result<()> {
         let payload = frame::encode(answer)?;
         frame::send(self.sock.as_fd(), &payload, None)
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // The verdict reader has its own reference and can be blocked in recv.
+        let _ = self.sock.shutdown(Shutdown::Read);
     }
 }
 
@@ -100,10 +111,10 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    pub fn new(view: View, sock: OwnedFd, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn new(view: View, sock: OwnedFd, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let mut dialog = Dialog {
             view,
-            link: Link::start(sock, wake),
+            link: Link::start(sock, wake)?,
             ending: Ending::None,
             outstanding: 0,
             asked: Instant::now(),
@@ -114,7 +125,7 @@ impl Dialog {
         if dialog.view.key {
             dialog.submit();
         }
-        dialog
+        Ok(dialog)
     }
 
     /// How the prompt ended, once it has. Whatever shows it closes then.
@@ -295,18 +306,23 @@ impl Prompt for Dialog {
     fn ending(&self) -> Ending {
         Dialog::ending(self)
     }
+
     fn ended(&self) -> bool {
         Dialog::ended(self)
     }
+
     fn round(&self) -> bool {
         Dialog::round(self)
     }
+
     fn cancel(&mut self) {
         Dialog::cancel(self)
     }
+
     fn poll(&mut self) {
         Dialog::poll(self)
     }
+
     fn show(&mut self, ui: &mut Ui) {
         Dialog::show(self, ui)
     }
@@ -314,7 +330,7 @@ impl Prompt for Dialog {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
+    use std::io::Read;
 
     use vaultd_proto::prompt::{PromptKey, PromptRequest, PromptSubject, PromptWhat};
     use vaultd_proto::{Class, Lifetime};
@@ -322,6 +338,15 @@ mod tests {
     use super::*;
     use crate::theme::{Strong, WIDTH};
     use crate::widgets::Face;
+
+    #[test]
+    fn closing_a_dialog_releases_a_reader_waiting_for_a_verdict() {
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let link = Link::start(ours.into(), || {}).unwrap();
+        drop(link);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 
     /// A dialog that takes a key, and the core's end of its socket.
     fn dialog(key: PromptKey) -> (Dialog, UnixStream) {
@@ -350,7 +375,7 @@ mod tests {
             false,
             WIDTH,
         );
-        (Dialog::new(view, ours.into(), || {}), core)
+        (Dialog::new(view, ours.into(), || {}).unwrap(), core)
     }
 
     fn answer(core: &UnixStream) -> PromptAnswer {

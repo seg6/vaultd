@@ -28,6 +28,10 @@ Items, collections, grants, keys and requests have ids. A command accepts
 a full id or the first digits of one, at least four, when no other id
 starts with them. A collection can also be named by an alias, such as
 .BR default .
+With no command, display status. The app, item, collection, access,
+request, key and ssh commands default to list. The default item list
+covers the default collection. Use item list \-\-all for every collection.
+The legacy names apps, grant and consent remain available.
 .SH OPTIONS
 These options work with every command, before or after the command name.
 .TP
@@ -47,7 +51,11 @@ which a system mode core answers root,
 In system mode
 .BR export ,
 .BR import ,
-.B grant add
+.BR "grant add" ,
+.BR "apps approve\-update" ,
+.BR "key add" ,
+.BR "key rm" ,
+.BR "key consent"
 and
 .B policy set
 work only this way (see
@@ -64,11 +72,27 @@ Show help for vaultctl or for the command given.
 .TP
 .BR \-V ", " \-\-version
 Show the version.
+.TP
+.BI \-\-recovery\-fd " FD"
+During init, setup or recovery rotate, write the code and a newline to a
+separate open writable descriptor numbered 3 or higher. Protect this
+destination. Otherwise confirm display on the controlling terminal and
+press Enter after saving. Neither standard output nor diagnostics receive
+the code. If delivery fails after the change, rotate again with a working
+credential. A lost acknowledgement leaves the outcome uncertain.
+.TP
+.B \-\-no\-input
+Disable terminal questions and security key gestures. Explicit input
+descriptors remain available.
+.TP
+.B \-\-json
+Return a single JSON document for a structured query. Errors are on
+standard error. Raw streams and mutations do not accept this option.
 .SH COMMANDS
 .SS The store
 .TP
 .B init
-Create the store and print its recovery code. vaultctl asks for a new
+Create the store and deliver its recovery code once. vaultctl asks for a new
 password. The recovery code unlocks the store without the password, with
 .BR "unlock \-\-recovery" .
 It is not shown again.
@@ -81,12 +105,12 @@ many collections and items the store holds.
 Show how the core sees this process.
 .TP
 .BR unlock " [" \-\-recovery " | " \-\-key "] [" \-\-if\-locked ]
-Unlock the store with the password.
+Unlock with the password. On an open vault, plain unlock does nothing.
+A supplied credential or explicit method is still verified.
 .RS
 .TP
 .B \-\-recovery
-Use the recovery code instead of the password. vaultctl then reminds on
-standard error to set a new password with
+Use the recovery code instead of the password. To change the password afterward use
 .BR "passwd \-\-recovery" .
 .TP
 .B \-\-key
@@ -101,7 +125,7 @@ Do nothing, and read no password, unless the store is locked.
 Drop every key from the core's memory.
 .TP
 .B recovery rotate
-Replace the recovery code with a new one and print it, once. The code
+Replace the recovery code with a new one and deliver it once. The code
 from before stops unlocking the store. vaultctl asks for the password
 first. Use it when the code may have been seen, or was lost while the
 password is still known.
@@ -114,6 +138,10 @@ Change the store password. vaultctl asks for the old password first.
 Prove ownership with the recovery code instead of the old password.
 .RE
 .SS Security keys
+Use key approval to inspect the unlocked vault's approval requirement.
+Use key approval touch or key approval password to change it.
+Use key show KEY to inspect a key. The preferred forms for enrollment
+and removal are key add [NAME] and key delete KEY.
 FIDO2 keys with hmac\-secret, such as a YubiKey 5 or Bio. A key that was
 added unlocks the store on its own, with its fingerprint or PIN.
 .TP
@@ -123,7 +151,7 @@ List the keys with their ids, models and when they were last used.
 .BR "key add" " [" \-\-label
 .IR LABEL ]
 Add a key. It takes two touches: one makes a credential on the key, the
-other proves it. Takes the password.
+other proves it. Requires fresh authentication.
 .TP
 .B key test
 Touch a key to check that it is one of the store's.
@@ -138,7 +166,16 @@ consent takes a touch of one of the keys: at the prompt, for
 .BR "consent allow" ,
 and for everything that takes the password a moment before. The password
 then only unlocks the store. The recovery code still counts as a key, for
-when one is lost. Removing the last key turns this off.
+when one is lost. Removing the last key turns this off. A policy rule
+that requires touch prevents removal of the last key.
+.PP
+.BR "key add" ,
+.B "key rm"
+and
+.B "key consent"
+accept
+.B \-\-recovery
+to authenticate with the recovery code when a key is lost.
 .SS Collections
 .TP
 .B collection list
@@ -168,6 +205,27 @@ at a collection.
 Remove the alias
 .IR NAME .
 .SS Items
+.TP
+.BR "item create" " LABEL [\-\-kind password|token|note] [\-\-detail TEXT] [\-\-print\-id]"
+Create a personal credential. Detail names a username or service.
+The value comes from standard input or a private terminal prompt.
+.TP
+.BR "item replace" " ITEM [\-\-keep GRANT ...]"
+Replace a personal value. Review the read grants to retain.
+.TP
+.BR "item connect" " ITEM \-\-exe PATH [\-\-read LIFETIME]"
+Observe an unmatched search for up to 60 seconds. Confirm its exact
+attributes and collection. Without an explicit read grant the existing
+policy and permissions apply. The program may need to retry.
+.TP
+.BR "item disconnect" " LOOKUP [\-\-revoke GRANT]"
+Remove the route. Permissions survive unless explicitly revoked.
+.TP
+.BR "item assign" " ITEM \-\-exe PATH"
+Review the identity and bind an unassigned private key with read access.
+.TP
+.BI "item reveal " ITEM
+Show escaped text or a binary size on the controlling terminal.
 .TP
 .BI "item add \-\-label " LABEL " \fR[\fIoptions\fR]"
 Store a secret and print the id of the new item. vaultctl reads the
@@ -209,15 +267,16 @@ List the items of a collection. The default collection is
 .BR default .
 .TP
 .BI "item show " ITEM
-Show the label, attributes, content type and dates of an item.
+Show metadata and recorded permissions. Use \-\-verbose for attributes,
+provenance, content type and dates.
 .TP
 .BI "item get " ITEM
 .TQ
 .BR "item get \-a" " \fIKEY\fR=\fIVALUE\fR ..."
 Print the secret of an item. Name the item by id, or select it with
 .BR \-a ", " \-\-attr .
-The attributes must match exactly one item. vaultctl adds a newline only
-when standard output is a terminal.
+The attributes must match exactly one item. Pipe or redirect the exact
+bytes. Terminal output requires item reveal.
 .TP
 .BI "item rename " "ITEM LABEL"
 Change the label of an item. The attributes and the secret stay as they
@@ -323,7 +382,54 @@ Do not use
 for a job that runs unattended. Give that job's program a grant instead,
 with
 .BR "grant add" .
+.SS Application ownership
+The core scopes Chromium libsecret Safe Storage and Secret portal keys to
+one application. An item grant with read access assigns an unowned private
+key. Collection grants cannot open another application's private keys.
+The following commands require fresh authentication.
+.TP
+.B app
+List application, source and item and grant counts.
+Use app list \-\-brokers to group by key holder. A portal attribution
+records the observed bus owner and reported ID. A reported attribution
+lacks that evidence. Application names confer no authority.
+.TP
+.BI "app show " APPLICATION
+Show owned items and issued grants for an application. Give a program
+name, executable path, sandbox app ID or full identity.
+.TP
+.BI "app item " ITEM
+Show the owner, creator, latest secret writer and relevant grants.
+Grants can be limited by policy, ownership and later writes.
+.TP
+.BR "app activity" " [\-\-item \fIITEM\fR] [\-\-after \fISEQ\fR]"
+Summarize releases, creations, denials and build approvals by caller over
+the retained audit history. The sequence bound is exclusive.
+.TP
+.BI "apps approve\-update " ITEM " \-\-sha256 " DIGEST
+Move a private key to an independently reviewed build at the same path.
+Give the full SHA-256 digest of the installed executable. This keeps
+the secret and replaces existing item grants with read access for the
+new build. Collection permissions and policy still apply.
 .SS Consent, grants and policy
+.TP
+.BI "access show " GRANT
+Inspect the holder, scope, operations, origin, lifetime and recorded uses.
+.TP
+.BR "access check" " APP OP ITEM [\-\-direct]"
+Preview read, write or delete through the desktop or a direct channel.
+Use access check \-\-request ID for a live single-operation request.
+The result can be allow, ask, deny or unknown. A preview grants nothing,
+reads no value and consumes no permission.
+.TP
+.BI "access grant " "PATH OP ITEM"
+Give a specific executable one explicit item operation. Use item assign
+for an unassigned private key. The older grant add interface still has
+a broad default.
+.TP
+.B policy
+Show the configured rules and the vault approval minimum.
+Policy show remains machine-readable TOML.
 .TP
 .B consent list
 List the requests that wait for an answer.
@@ -432,6 +538,11 @@ any grant.
 .RE
 .SS The audit log
 .TP
+.BR audit " [\-\-app NAME] [\-\-item ID] [\-\-failed] [\-\-after SEQ] [\-\-limit N]"
+Show recent activity. Filters scan retained history through a fixed sequence
+and return the newest matches. The default limit is 20. Use audit show SEQ
+to inspect a single event and audit verify to check the chain.
+.TP
 .BR "audit tail" " [" \-n " \fICOUNT\fR] [" \-v ]
 Show the newest records of the audit log, one per line: the sequence
 number, the time, the event
@@ -526,7 +637,8 @@ Ask for the passphrase of the backup without trying the store password
 first.
 .TP
 .B \-\-no\-permissions
-Leave out the grants in the backup, so every program asks again.
+Leave out grants and preserve recorded ownership. Restore the portal's
+permission before using an existing portal key.
 .RE
 .TP
 .BR "import \-\-from\-secret\-service" " [" \-\-bus " \fIADDRESS\fR] [" \-\-allow\-known ]
@@ -540,8 +652,9 @@ on the session bus, such as GNOME Keyring, KWallet or KeePassXC.
 The message bus the keyring is on, when it is not the session bus.
 .TP
 .B \-\-allow\-known
-Let the browsers whose keys come over read them without asking. Without
-this option vaultctl asks about each browser on the terminal.
+Accept the importer's suggested browser and portal assignments.
+Several programs can use the same Chromium attributes. Without this
+option vaultctl offers the assignments for review on a terminal.
 .RE
 .TP
 .B check
@@ -561,10 +674,10 @@ desktop from starting GNOME Keyring, starts the front end and points the
 Flatpak portal at vaultd. It lists what it will change and asks before
 it changes anything. Whatever needs root, such as the PAM lines, or a
 keyring's own settings, such as KWallet's, it explains and leaves
-alone. Each change goes into
+alone. Setup rechecks the plan after confirmation. It records each
+reversible change in
 .I ~/.local/state/vaultd/setup.json
-as soon as it is made, and a file that setup replaces is kept beside it
-with
+before applying it. A file that setup replaces is kept beside it with
 .I .before\-vaultd
 added to its name. Running it again carries on where it stopped and
 changes nothing that is already in place.
@@ -591,7 +704,8 @@ Reverse what earlier runs of
 changed, newest first: unmask the units it masked, disable the ones it
 enabled, and remove the files it wrote or put back the ones they
 replaced. The store and what was imported into it stay, and so does
-anything setup did not change itself.
+anything setup did not change itself. Undo preserves changed files and
+reports a conflict if it cannot verify what setup wrote.
 .TP
 .BR doctor " [" \-v "] [" \-\-bus " \fIADDRESS\fR]"
 Check the installation and report problems.
@@ -634,10 +748,14 @@ Show help for vaultctl or for a command.
 .SH SYSTEM MODE
 When the system keeps the store (see
 .BR vaultd\-system (8)),
-the core refuses four commands unless root runs them:
+the core reserves these operations for root:
 .BR export ,
 .BR import ,
-.B grant add
+.BR "grant add" ,
+.BR "apps approve\-update" ,
+.BR "key add" ,
+.BR "key rm" ,
+.BR "key consent"
 and
 .BR "policy set" .
 Root runs them with
@@ -648,8 +766,7 @@ sudo vaultctl \-\-owner alice export /root/alice.vaultd
 sudo vaultctl \-\-owner alice policy set policy.toml
 .EE
 .PP
-vaultctl still asks for the store password. Root and the password are
-both needed. Every other command works as in user mode, without root.
+Root must still authenticate to the store using the required credential. Every other command works as in user mode, without root.
 .SH FILES
 .TP
 .I /run/user/UID/vaultd/core.sock
@@ -685,7 +802,7 @@ Create the store, then store and read a secret:
 .EX
 vaultctl init
 vaultctl item add \-\-label "GitHub token" \-a service=github
-vaultctl item get \-a service=github
+vaultctl item reveal ITEM
 .EE
 .PP
 Start a command with a secret in its environment:

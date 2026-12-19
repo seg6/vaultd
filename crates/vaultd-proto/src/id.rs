@@ -49,7 +49,11 @@ impl FromStr for Id {
 
 impl Serialize for Id {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(&self.0)
+        if s.is_human_readable() {
+            s.collect_str(self)
+        } else {
+            s.serialize_bytes(&self.0)
+        }
     }
 }
 
@@ -62,6 +66,10 @@ impl<'de> Deserialize<'de> for Id {
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a 16-byte identifier")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Id, E> {
+                value.parse().map_err(E::custom)
             }
 
             fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Id, E> {

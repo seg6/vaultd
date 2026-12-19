@@ -596,8 +596,6 @@ fn a_client_that_stops_waiting_takes_its_request_with_it() {
     }
 }
 
-// --- OpenSSH ----------------------------------------------------------------
-
 fn on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)

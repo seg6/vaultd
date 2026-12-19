@@ -69,6 +69,7 @@ impl Write for Writer {
             Writer::Program(stdin) => stdin.write(buf),
         }
     }
+
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Writer::Socket(sock) => sock.flush(),
@@ -93,7 +94,8 @@ impl Session {
         cookie: &Secret,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Session> {
-        let (mut writer, reader, child): (Writer, Box<dyn io::Read + Send>, _) = match reach {
+        let cookie = line(cookie.expose())?;
+        let (writer, reader, child): (Writer, Box<dyn io::Read + Send>, _) = match reach {
             Reach::Socket(path) => {
                 let sock = UnixStream::connect(path)?;
                 let reader = sock.try_clone()?;
@@ -108,38 +110,45 @@ impl Session {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()?;
-                let stdin = child.stdin.take().expect("piped");
-                let stdout = child.stdout.take().expect("piped");
+                let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::other("missing helper pipes"));
+                };
                 (Writer::Program(stdin), Box::new(stdout), Some(child))
             }
         };
-        writer.write_all(line(cookie.expose())?.as_slice())?;
-        writer.flush()?;
-
         let (tx, said) = mpsc::channel();
-        thread::spawn(move || {
-            let mut lines = BufReader::new(reader);
-            loop {
-                let mut raw = Zeroizing::new(Vec::new());
-                let heard = match lines.read_until(b'\n', &mut raw) {
-                    Ok(0) | Err(_) => Said::Gone,
-                    Ok(_) => parse(&raw),
-                };
-                let last = matches!(heard, Said::Success | Said::Failure | Said::Gone);
-                if tx.send(heard).is_err() {
-                    break;
-                }
-                wake();
-                if last {
-                    break;
-                }
-            }
-        });
-        Ok(Session {
+        // Own the child before fallible I/O so every error reaps it.
+        let mut session = Session {
             writer,
             child,
             said,
-        })
+        };
+        session.writer.write_all(&cookie)?;
+        session.writer.flush()?;
+
+        thread::Builder::new()
+            .name("polkit-helper".into())
+            .spawn(move || {
+                let mut lines = BufReader::new(reader);
+                loop {
+                    let mut raw = Zeroizing::new(Vec::new());
+                    let heard = match lines.read_until(b'\n', &mut raw) {
+                        Ok(0) | Err(_) => Said::Gone,
+                        Ok(_) => parse(&raw),
+                    };
+                    let last = matches!(heard, Said::Success | Said::Failure | Said::Gone);
+                    if tx.send(heard).is_err() {
+                        break;
+                    }
+                    wake();
+                    if last {
+                        break;
+                    }
+                }
+            })?;
+        Ok(session)
     }
 
     /// Answers what PAM asked.
@@ -260,6 +269,13 @@ pub mod tests {
         );
         assert_eq!(parse(b"SUCCESS\n"), Said::Success);
         assert_eq!(parse(b"FAILURE\n"), Said::Failure);
+    }
+
+    #[test]
+    fn invalid_cookie_is_rejected_before_launching_the_helper() {
+        let missing = Reach::Program("/not-a-helper".into());
+        let result = Session::start(&missing, "test", &Secret::from("invalid\nline"), || {});
+        assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::InvalidInput));
     }
 
     #[test]

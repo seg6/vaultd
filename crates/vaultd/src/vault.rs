@@ -13,8 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use vaultd_proto::frame::{decode, encode};
 use vaultd_proto::{
-    Attrs, BackupCollection, BackupItem, CollectionInfo, CollectionRef, Credential, Id, ItemMeta,
-    MAX_COLLECTIONS, MetadataMode, Protection, Secret, StoreState, Written,
+    Attrs, BROWSER_KEY_SCHEMAS, BackupCollection, BackupItem, CollectionInfo, CollectionRef,
+    Credential, Id, ItemMeta, MAX_COLLECTIONS, MetadataMode, Protection, Secret, StoreState,
+    SubjectMatch, Written, is_private_key,
 };
 use zeroize::Zeroizing;
 
@@ -293,6 +294,7 @@ impl Vault {
             }
             vault.store_id = Some(id.try_into().map_err(|_| Error::Corrupt("store id"))?);
 
+            vault.reindex = vault.db.meta_get("wallet_index")?.as_deref() != Some(&[1]);
             let service = match vault.read_service_key()? {
                 Some(key) => key,
                 None => {
@@ -379,8 +381,6 @@ impl Vault {
         self.open.as_ref().ok_or(Error::Locked)
     }
 
-    // --- keyslots ----------------------------------------------------------
-
     fn password_slot(
         store_id: &[u8; 16],
         password: &[u8],
@@ -458,6 +458,7 @@ impl Vault {
         let created = self.atomic(|vault| {
             vault.db.meta_set("format", &[db::FORMAT_VERSION])?;
             vault.db.meta_set("store_id", &store_id)?;
+            vault.db.meta_set("wallet_index", &[1])?;
             vault.db.keyslot_insert(&password_slot)?;
             vault.db.keyslot_insert(&recovery_slot)?;
             vault.install_master(master)?;
@@ -476,10 +477,7 @@ impl Vault {
 
     /// Runs `work` as one change to the file: all of it or none of it.
     fn atomic<T>(&mut self, work: impl FnOnce(&mut Vault) -> Result<T>) -> Result<T> {
-        self.db.begin()?;
-        let result = work(self);
-        self.db.end(result.is_ok())?;
-        result
+        db::transaction_on(self, |vault| &vault.db, |vault| work(vault), |_, _| {})
     }
 
     pub fn unlock_material(&self) -> Result<UnlockMaterial> {
@@ -529,11 +527,19 @@ impl Vault {
             collections,
         });
 
-        self.rebuild_alias_cache()?;
-        if self.reindex {
-            self.rebuild_index()?;
-            self.reindex = false;
+        // The caches need the keys. Never publish a partial unlock on error.
+        if let Err(err) = self.db.transaction(|_| {
+            self.rebuild_alias_cache()?;
+            if self.reindex {
+                self.rebuild_index()?;
+                self.db.meta_set("wallet_index", &[1])?;
+            }
+            Ok(())
+        }) {
+            self.lock();
+            return Err(err);
         }
+        self.reindex = false;
         Ok(())
     }
 
@@ -564,8 +570,6 @@ impl Vault {
         })?;
         Ok(code)
     }
-
-    // --- security keys -----------------------------------------------------
 
     /// The store's id, which names the relying party of its keys.
     pub fn id(&self) -> Result<[u8; 16]> {
@@ -644,8 +648,6 @@ impl Vault {
             vault.put_key_records(&records)
         })
     }
-
-    // --- collections -------------------------------------------------------
 
     fn collection_aad(&self, row: &CollectionRow) -> Result<Vec<u8>> {
         // Protection and metadata mode are stored in the clear; binding them
@@ -763,7 +765,7 @@ impl Vault {
         })?;
         self.open
             .as_mut()
-            .expect("checked by keys()")
+            .ok_or(Error::Locked)?
             .collections
             .insert(id, key);
         self.collection_info(&id)
@@ -923,8 +925,6 @@ impl Vault {
         Ok((self.db.collection_count()?, self.db.item_count(None)?))
     }
 
-    // --- items -------------------------------------------------------------
-
     fn item_row_id(id: &Id, collection: &Id) -> Vec<u8> {
         let mut row = id.as_bytes().to_vec();
         row.extend_from_slice(collection.as_bytes());
@@ -971,6 +971,10 @@ impl Vault {
         decode(&plain).map_err(|_| Error::Corrupt("item"))
     }
 
+    fn index_tag(mac: [u8; 32]) -> [u8; 16] {
+        std::array::from_fn(|i| mac[i])
+    }
+
     /// Blind index tags: one per attribute, keyed so they reveal nothing
     /// without the service key.
     fn tags(&self, attrs: &Attrs) -> Result<Vec<[u8; 16]>> {
@@ -986,8 +990,74 @@ impl Vault {
                         value.as_bytes(),
                     ],
                 );
-                mac[..16].try_into().expect("16 of 32 bytes")
+                Self::index_tag(mac)
             })
+            .collect())
+    }
+
+    /// The extra tag only routes locked searches. Authorization always
+    /// uses the owner in the sealed metadata after unlock.
+    fn owner_tag(&self, owner: &SubjectMatch) -> Result<[u8; 16]> {
+        let mac = crypto::mac(
+            &self.service()?.index,
+            &[b"vaultd-private-owner", &encode(owner)?],
+        );
+        Ok(Self::index_tag(mac))
+    }
+
+    fn wallet_tag(&self) -> Result<[u8; 16]> {
+        let mac = crypto::mac(&self.service()?.index, &[b"vaultd-wallet-entry"]);
+        Ok(Self::index_tag(mac))
+    }
+
+    pub(crate) fn wallet_members(&self, collection: Option<&Id>) -> Result<HashSet<Id>> {
+        Ok(self
+            .db
+            .items_with_tag(&self.wallet_tag()?, collection)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    fn item_tags(&self, meta: &ItemMeta) -> Result<Vec<[u8; 16]>> {
+        let mut tags = self.tags(&meta.attrs)?;
+        if vaultd_proto::is_wallet_entry(&meta.attrs) {
+            tags.push(self.wallet_tag()?);
+        }
+        if is_private_key(&meta.attrs)
+            && let Some(owner) = &meta.owner
+        {
+            tags.push(self.owner_tag(owner)?);
+        }
+        Ok(tags)
+    }
+
+    pub(crate) fn private_ids(&self) -> Result<HashSet<Id>> {
+        let mut ids = HashSet::new();
+        for schema in BROWSER_KEY_SCHEMAS
+            .iter()
+            .copied()
+            .chain([vaultd_proto::PORTAL_KEY_SCHEMA])
+        {
+            let attrs = Attrs::from([("xdg:schema".into(), schema.into())]);
+            ids.extend(self.find(&attrs, None)?.into_iter().map(|(id, _)| id));
+        }
+        for &(folder, key) in vaultd_proto::WALLET_KEYS {
+            let attrs = Attrs::from([
+                ("server".into(), folder.into()),
+                ("user".into(), key.into()),
+            ]);
+            ids.extend(self.find(&attrs, None)?.into_iter().map(|(id, _)| id));
+        }
+        Ok(ids)
+    }
+
+    pub(crate) fn locked_private_ids(&self, owner: &SubjectMatch) -> Result<HashSet<Id>> {
+        Ok(self
+            .db
+            .items_with_tag(&self.owner_tag(owner)?, None)?
+            .into_iter()
+            .map(|(id, _)| id)
             .collect())
     }
 
@@ -996,7 +1066,7 @@ impl Vault {
             for (id, _) in db.all_items(None)? {
                 let row = db.item(&id)?.ok_or(Error::NotFound("item"))?;
                 let meta = self.open_meta(&row)?;
-                db.tags_replace(&id, &self.tags(&meta.attrs)?)?;
+                db.tags_replace(&id, &self.item_tags(&meta)?)?;
             }
             Ok(())
         })
@@ -1026,25 +1096,60 @@ impl Vault {
         let id = Id::random();
         let ts = now();
         let meta = ItemMeta {
+            portal: None,
             label: label.to_owned(),
             attrs: attrs.clone(),
             content_type: content_type.to_owned(),
             created: ts,
             modified: ts,
+            owner: None,
+            creator: None,
             written: None,
         };
         self.create_item_as(collection, id, &meta, secret)?;
         Ok(id)
     }
 
-    /// Notes whose the secret of an item is from here on.
+    pub fn mark_created(
+        &mut self,
+        id: &Id,
+        written: Written,
+        portal: Option<String>,
+    ) -> Result<()> {
+        self.edit_provenance(id, |meta| {
+            if !matches!(written.by, SubjectMatch::Instance(_)) {
+                meta.owner = Some(written.by.clone());
+            }
+            meta.portal = portal;
+            meta.creator = Some(written.by.clone());
+            meta.written = Some(written);
+        })
+    }
+
     pub fn mark_written(&mut self, id: &Id, written: Written) -> Result<()> {
+        self.edit_provenance(id, |meta| meta.written = Some(written))
+    }
+
+    pub fn set_owner(&mut self, id: &Id, owner: SubjectMatch) -> Result<()> {
+        self.edit_provenance(id, |meta| {
+            meta.portal = None;
+            meta.owner = Some(owner)
+        })
+    }
+
+    fn edit_provenance(&mut self, id: &Id, edit: impl FnOnce(&mut ItemMeta)) -> Result<()> {
         let mut row = self.db.item(id)?.ok_or(Error::NotFound("item"))?;
         let mut meta = self.open_meta(&row)?;
-        meta.written = Some(written);
+        edit(&mut meta);
         row.version += 1;
         row.meta_ct = self.seal_meta(&row, &meta)?;
-        self.db.item_put(&row)
+        self.db.transaction(|db| {
+            db.item_put(&row)?;
+            if is_private_key(&meta.attrs) {
+                db.tags_replace(id, &self.item_tags(&meta)?)?;
+            }
+            Ok(())
+        })
     }
 
     /// The number of the last grant the store gave, as the file has it.
@@ -1081,7 +1186,7 @@ impl Vault {
             secret_ct: self.seal_secret(&id, collection, secret.expose())?,
         };
         row.meta_ct = self.seal_meta(&row, meta)?;
-        let tags = self.tags(&meta.attrs)?;
+        let tags = self.item_tags(meta)?;
 
         self.db.transaction(|db| {
             db.item_put(&row)?;
@@ -1115,7 +1220,12 @@ impl Vault {
     /// The item in `collection` whose attributes are exactly `attrs`.
     pub fn find_exact(&self, collection: &Id, attrs: &Attrs) -> Result<Option<Id>> {
         for (item, _) in self.find(attrs, Some(collection))? {
-            if self.db.item_tag_count(&item)? == attrs.len() as u64 {
+            let exact = if is_private_key(attrs) || vaultd_proto::is_wallet_entry(attrs) {
+                self.item_meta(&item)?.attrs == *attrs
+            } else {
+                self.db.item_tag_count(&item)? == attrs.len() as u64
+            };
+            if exact {
                 return Ok(Some(item));
             }
         }
@@ -1133,8 +1243,12 @@ impl Vault {
     }
 
     pub fn item_meta(&self, id: &Id) -> Result<ItemMeta> {
-        let row = self.db.item(id)?.ok_or(Error::NotFound("item"))?;
-        self.open_meta(&row)
+        self.versioned_meta(id).map(|(meta, _)| meta)
+    }
+
+    pub(crate) fn versioned_meta(&self, id: &Id) -> Result<(ItemMeta, u64)> {
+        let row = self.db.descriptor(id)?.ok_or(Error::NotFound("item"))?;
+        Ok((self.open_meta(&row)?, row.version))
     }
 
     fn open_secret(&self, row: &ItemRow) -> Result<Secret> {
@@ -1175,6 +1289,9 @@ impl Vault {
             meta.label = label.to_owned();
         }
         if let Some(attrs) = attrs {
+            if meta.attrs != *attrs {
+                meta.portal = None;
+            }
             meta.attrs = attrs.clone();
         }
         if let Some(content_type) = content_type {
@@ -1188,7 +1305,7 @@ impl Vault {
         }
         row.version += 1;
         row.meta_ct = self.seal_meta(&row, &meta)?;
-        let tags = attrs.map(|_| self.tags(&meta.attrs)).transpose()?;
+        let tags = attrs.map(|_| self.item_tags(&meta)).transpose()?;
 
         self.db.transaction(|db| {
             db.item_put(&row)?;
@@ -1208,236 +1325,10 @@ impl Vault {
         }
     }
 
-    // --- backup and check --------------------------------------------------
-
-    /// Everything the store holds, decrypted.
-    pub fn export(&self) -> Result<Vec<BackupCollection>> {
-        self.keys()?;
-        let mut collections = Vec::new();
-        for row in self.db.collections()? {
-            let meta = self.collection_meta(&row)?;
-            let mut items = Vec::new();
-            for id in self.db.item_ids(&row.id)? {
-                let item = self.db.item(&id)?.ok_or(Error::NotFound("item"))?;
-                let about = self.open_meta(&item)?;
-                items.push(BackupItem {
-                    id,
-                    secret: self.open_secret(&item)?,
-                    label: about.label,
-                    attrs: about.attrs,
-                    content_type: about.content_type,
-                    created: about.created,
-                    modified: about.modified,
-                    written: about.written,
-                });
-            }
-            collections.push(BackupCollection {
-                id: row.id,
-                label: meta.label,
-                aliases: meta.aliases,
-                protection: protection_from(row.protection)?,
-                metadata: metadata_from(row.metadata)?,
-                created: meta.created,
-                modified: meta.modified,
-                items,
-            });
-        }
-        Ok(collections)
-    }
-
-    /// Says why the store would not take what a backup holds, if it would
-    /// not. Asked before a restore begins: a refusal for such a reason is
-    /// an answer and changes nothing, where a restore that fails halfway
-    /// has to be undone.
-    pub fn restorable(collections: &[BackupCollection]) -> Result<()> {
-        for collection in collections {
-            if collection.protection != Protection::Login {
-                return Err(Error::Unsupported(
-                    "the backup contains a collection that requires a hardware key".into(),
-                ));
-            }
-            if collection.label.len() > 1024 {
-                return Err(Error::invalid("a collection label is too long"));
-            }
-            if collection
-                .aliases
-                .iter()
-                .any(|alias| alias.is_empty() || alias.len() > 64)
-            {
-                return Err(Error::invalid("an alias must be 1 to 64 characters long"));
-            }
-            for item in &collection.items {
-                // Which one, or the whole file is suspect.
-                Self::check_item_input(
-                    &item.label,
-                    &item.attrs,
-                    &item.content_type,
-                    Some(&item.secret),
-                )
-                .map_err(|err| match err {
-                    Error::Invalid(why) => {
-                        let label: String = item.label.chars().take(80).collect();
-                        Error::invalid(format!("the item {label:?} cannot be stored: {why}"))
-                    }
-                    other => other,
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Adds the collections and items the store does not have, by id, and
-    /// changes none it has. Aliases move to the collections given; one that
-    /// is left empty and nameless by that is removed. All of it or none.
-    pub fn restore(&mut self, collections: &[BackupCollection]) -> Result<Restored> {
-        self.keys()?;
-        self.atomic(|vault| {
-            let mut done = Restored::default();
-            for collection in collections {
-                if collection.protection != Protection::Login {
-                    return Err(Error::Unsupported(
-                        "the backup contains a collection that requires a hardware key".into(),
-                    ));
-                }
-                if vault.db.collection(&collection.id)?.is_none() {
-                    vault.create_collection_as(
-                        collection.id,
-                        &collection.label,
-                        collection.metadata,
-                        (collection.created, collection.modified),
-                        None,
-                    )?;
-                    done.collections_added.push(collection.id);
-                } else {
-                    done.collections_kept += 1;
-                }
-                for item in &collection.items {
-                    // Wherever it is now: an item that was moved is not
-                    // brought back a second time.
-                    if vault.db.item(&item.id)?.is_some() {
-                        done.items_kept += 1;
-                        continue;
-                    }
-                    let about = ItemMeta {
-                        label: item.label.clone(),
-                        attrs: item.attrs.clone(),
-                        content_type: item.content_type.clone(),
-                        created: item.created,
-                        modified: item.modified,
-                        // With the grants of the same backup, which keep
-                        // their numbers, this says what it said there.
-                        written: item.written.clone(),
-                    };
-                    vault.create_item_as(&collection.id, item.id, &about, &item.secret)?;
-                    done.items_added.push((item.id, collection.id));
-                }
-            }
-
-            let mut lost = Vec::new();
-            for collection in collections {
-                for alias in &collection.aliases {
-                    let had = vault.alias(alias)?;
-                    if had != Some(collection.id) {
-                        vault.set_alias(alias, Some(collection.id))?;
-                        lost.extend(had);
-                    }
-                }
-            }
-            // Getting its aliases back is not a change to a collection that
-            // was just restored: it keeps the times it had.
-            for collection in collections {
-                if !done.collections_added.contains(&collection.id) {
-                    continue;
-                }
-                let mut row = vault
-                    .db
-                    .collection(&collection.id)?
-                    .ok_or(Error::NotFound("collection"))?;
-                let mut meta = vault.collection_meta(&row)?;
-                if meta.modified != collection.modified {
-                    meta.modified = collection.modified;
-                    vault.write_collection(&mut row, &meta)?;
-                }
-            }
-            for id in lost {
-                if vault.db.item_count(Some(&id))? == 0 && vault.aliases_of(&id)?.is_empty() {
-                    vault.delete_collection(&id)?;
-                    done.collections_removed.push(id);
-                }
-            }
-            Ok(done)
-        })
-    }
-
-    /// Reads every row the way a request would and says what does not hold
-    /// up. Changes nothing.
-    pub fn check(&self) -> Result<Checked> {
-        let keys = self.keys()?;
-        let mut problems = self.db.self_check()?;
-
-        let slots = self.db.keyslots(db::TARGET_STORE)?;
-        if !slots.iter().any(|slot| slot.kind == db::SLOT_PASSWORD) {
-            problems.push("the store has no password keyslot".into());
-        }
-
-        let rows = self.db.collections()?;
-        let mut aliases = Vec::new();
-        for row in &rows {
-            match self.collection_meta(row) {
-                Ok(meta) => aliases.extend(meta.aliases.into_iter().map(|alias| (alias, row.id))),
-                Err(_) => problems.push(format!(
-                    "collection {}: its metadata cannot be decrypted",
-                    row.id
-                )),
-            }
-            if !keys.collections.contains_key(&row.id) {
-                problems.push(format!("collection {}: its key is missing", row.id));
-            }
-        }
-        aliases.sort();
-        if aliases != self.db.aliases()? {
-            problems.push("the alias table does not match the collections".into());
-        }
-
-        let items = self.db.all_items(None)?;
-        for (id, _) in &items {
-            let Some(row) = self.db.item(id)? else {
-                continue;
-            };
-            match self.open_meta(&row) {
-                Ok(about) => {
-                    let mut tags: Vec<Vec<u8>> = self
-                        .tags(&about.attrs)?
-                        .iter()
-                        .map(|tag| tag.to_vec())
-                        .collect();
-                    tags.sort();
-                    tags.dedup();
-                    if tags != self.db.item_tags(id)? {
-                        problems.push(format!(
-                            "item {id}: the search index does not match its attributes"
-                        ));
-                    }
-                }
-                Err(_) => problems.push(format!("item {id}: its metadata cannot be decrypted")),
-            }
-            if keys.collections.contains_key(&row.collection) && self.open_secret(&row).is_err() {
-                problems.push(format!("item {id}: its secret cannot be decrypted"));
-            }
-        }
-        Ok(Checked {
-            collections: rows.len() as u64,
-            items: items.len() as u64,
-            problems,
-        })
-    }
-
     /// How many rows the grants table has, whether or not they decrypt.
     pub fn grant_rows(&self) -> Result<u64> {
         Ok(self.db.grants()?.len() as u64)
     }
-
-    // --- encrypted side tables ---------------------------------------------
 
     pub fn grant_put(&self, id: &Id, plain: &[u8]) -> Result<()> {
         let aad = crypto::row_aad(self.store_id()?, "grants", id.as_bytes(), 0);
@@ -1500,337 +1391,6 @@ impl Vault {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use rusqlite::Connection;
+pub(crate) mod tests;
 
-    use super::*;
-
-    pub(crate) struct TempDir(pub PathBuf);
-
-    impl TempDir {
-        pub(crate) fn new(name: &str) -> TempDir {
-            let dir = std::env::temp_dir().join(format!(
-                "vaultd-test-{name}-{}-{}",
-                std::process::id(),
-                Id::random()
-            ));
-            TempDir(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub(crate) fn attrs(pairs: &[(&str, &str)]) -> Attrs {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    /// A fresh unlocked store with password "pw".
-    pub(crate) fn new_vault(name: &str) -> (TempDir, Vault, String, Id) {
-        let dir = TempDir::new(name);
-        let mut vault = Vault::open(&dir.0).unwrap();
-        assert_eq!(vault.state(), StoreState::Uninitialised);
-        let (code, default) = vault.init(b"pw", KdfParams::TESTING).unwrap();
-        (dir, vault, code, default)
-    }
-
-    fn unlock(vault: &mut Vault, credential: Credential) -> bool {
-        match vault.unlock_material().unwrap().try_credential(&credential) {
-            Some(master) => {
-                vault.install_master(master).unwrap();
-                true
-            }
-            None => false,
-        }
-    }
-
-    #[test]
-    fn items_survive_lock_and_reopen() {
-        let (dir, mut vault, code, default) = new_vault("reopen");
-        let a = attrs(&[("service", "mail"), ("user", "ada")]);
-        let id = vault
-            .create_item(&default, "Mail", &a, &Secret::from("hunter2"), "text/plain")
-            .unwrap();
-
-        vault.lock();
-        assert_eq!(vault.state(), StoreState::Locked);
-        assert!(matches!(vault.read_secret(&id), Err(Error::Locked)));
-        assert!(matches!(vault.item_meta(&id), Err(Error::Locked)));
-        // Lookup by attributes still works, through the blind index.
-        assert_eq!(vault.find(&a, None).unwrap(), vec![(id, default)]);
-        assert_eq!(
-            vault
-                .resolve(&CollectionRef::Alias("default".into()))
-                .unwrap(),
-            default
-        );
-
-        drop(vault);
-        let mut vault = Vault::open(&dir.0).unwrap();
-        assert_eq!(vault.state(), StoreState::Locked);
-        assert!(!unlock(
-            &mut vault,
-            Credential::Password(Secret::from("wrong"))
-        ));
-        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
-
-        let (secret, content_type) = vault.read_secret(&id).unwrap();
-        assert_eq!(secret.expose(), b"hunter2");
-        assert_eq!(content_type, "text/plain");
-        assert_eq!(vault.item_meta(&id).unwrap().attrs, a);
-
-        vault.lock();
-        assert!(unlock(
-            &mut vault,
-            Credential::Recovery(Secret::from(code.to_lowercase().as_str()))
-        ));
-        assert_eq!(vault.read_secret(&id).unwrap().0.expose(), b"hunter2");
-    }
-
-    #[test]
-    fn search_matches_subsets_of_attributes() {
-        let (_dir, mut vault, _, default) = new_vault("search");
-        let secret = Secret::from("x");
-        let one = vault
-            .create_item(
-                &default,
-                "one",
-                &attrs(&[("a", "1"), ("b", "2")]),
-                &secret,
-                "",
-            )
-            .unwrap();
-        let two = vault
-            .create_item(&default, "two", &attrs(&[("a", "1")]), &secret, "")
-            .unwrap();
-
-        let ids =
-            |found: Vec<(Id, Id)>| -> HashSet<Id> { found.into_iter().map(|f| f.0).collect() };
-
-        assert_eq!(
-            ids(vault.find(&attrs(&[("a", "1")]), None).unwrap()),
-            HashSet::from([one, two])
-        );
-        assert_eq!(
-            ids(vault.find(&attrs(&[("a", "1"), ("b", "2")]), None).unwrap()),
-            HashSet::from([one])
-        );
-        assert!(vault.find(&attrs(&[("a", "2")]), None).unwrap().is_empty());
-        // Name and value are framed, so ("ab", "c") is not ("a", "bc").
-        assert!(vault.find(&attrs(&[("a1", "")]), None).unwrap().is_empty());
-        assert_eq!(
-            ids(vault.find(&Attrs::new(), None).unwrap()),
-            HashSet::from([one, two])
-        );
-
-        assert_eq!(
-            vault.find_exact(&default, &attrs(&[("a", "1")])).unwrap(),
-            Some(two)
-        );
-        assert_eq!(
-            vault.find_exact(&default, &attrs(&[("b", "2")])).unwrap(),
-            None
-        );
-
-        vault
-            .update_item(
-                &two,
-                Some("renamed"),
-                Some(&attrs(&[("c", "3")])),
-                None,
-                None,
-            )
-            .unwrap();
-        assert!(ids(vault.find(&attrs(&[("a", "1")]), None).unwrap()) == HashSet::from([one]));
-        assert_eq!(vault.item_meta(&two).unwrap().label, "renamed");
-        assert_eq!(vault.read_secret(&two).unwrap().0.expose(), b"x");
-
-        vault.delete_item(&one).unwrap();
-        assert!(matches!(vault.read_secret(&one), Err(Error::NotFound(_))));
-        assert!(vault.find(&attrs(&[("b", "2")]), None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn ciphertexts_cannot_be_moved_between_rows() {
-        let (dir, mut vault, _, default) = new_vault("swap");
-        let one = vault
-            .create_item(&default, "one", &Attrs::new(), &Secret::from("first"), "")
-            .unwrap();
-        let two = vault
-            .create_item(&default, "two", &Attrs::new(), &Secret::from("second"), "")
-            .unwrap();
-
-        let raw = Connection::open(dir.0.join("store.db")).unwrap();
-        let ct: Vec<u8> = raw
-            .query_row(
-                "SELECT secret_ct FROM items WHERE id = ?1",
-                [one.as_bytes()],
-                |r| r.get(0),
-            )
-            .unwrap();
-        raw.execute(
-            "UPDATE items SET secret_ct = ?1 WHERE id = ?2",
-            rusqlite::params![ct, two.as_bytes()],
-        )
-        .unwrap();
-
-        assert_eq!(vault.read_secret(&one).unwrap().0.expose(), b"first");
-        assert!(matches!(vault.read_secret(&two), Err(Error::Corrupt(_))));
-    }
-
-    #[test]
-    fn a_collection_flipped_to_open_stops_decrypting() {
-        let (dir, vault, _, default) = new_vault("flip");
-        assert_eq!(
-            vault.collection_mode(&default).unwrap(),
-            MetadataMode::Private
-        );
-
-        let raw = Connection::open(dir.0.join("store.db")).unwrap();
-        raw.execute("UPDATE collections SET metadata = 1", [])
-            .unwrap();
-
-        assert!(matches!(
-            vault.collection_mode(&default),
-            Err(Error::Corrupt(_))
-        ));
-    }
-
-    #[test]
-    fn aliases_move_and_collections_delete() {
-        let (_dir, mut vault, _, default) = new_vault("alias");
-        let other = vault
-            .create_collection("Work", MetadataMode::Open, Some("work"))
-            .unwrap();
-        assert_eq!(other.aliases, ["work"]);
-        assert_eq!(other.label.as_deref(), Some("Work"));
-
-        vault.set_alias("default", Some(other.id)).unwrap();
-        assert_eq!(
-            vault
-                .resolve(&CollectionRef::Alias("default".into()))
-                .unwrap(),
-            other.id
-        );
-        assert!(vault.collection_info(&default).unwrap().aliases.is_empty());
-
-        let item = vault
-            .create_item(&other.id, "x", &Attrs::new(), &Secret::from("s"), "")
-            .unwrap();
-        vault.delete_collection(&other.id).unwrap();
-        assert!(matches!(vault.read_secret(&item), Err(Error::NotFound(_))));
-        assert!(
-            vault
-                .resolve(&CollectionRef::Alias("default".into()))
-                .is_err()
-        );
-        assert_eq!(vault.counts().unwrap(), (1, 0));
-
-        vault.lock();
-        let info = vault.list_collections().unwrap();
-        assert_eq!(info.len(), 1);
-        assert!(info[0].label.is_none() && info[0].locked);
-    }
-
-    #[test]
-    fn changing_the_password_retires_the_old_one() {
-        let (_dir, mut vault, code, _) = new_vault("passwd");
-        vault.set_password(b"new", KdfParams::TESTING).unwrap();
-        vault.lock();
-        assert!(!unlock(
-            &mut vault,
-            Credential::Password(Secret::from("pw"))
-        ));
-        assert!(unlock(
-            &mut vault,
-            Credential::Password(Secret::from("new"))
-        ));
-        vault.lock();
-        assert!(unlock(
-            &mut vault,
-            Credential::Recovery(Secret::from(code.as_str()))
-        ));
-
-        let material = vault.unlock_material().unwrap();
-        let master = material
-            .try_credential(&Credential::Password(Secret::from("new")))
-            .unwrap();
-        assert!(vault.is_master(&master));
-        assert!(!vault.is_master(&Key::random()));
-    }
-
-    #[test]
-    fn a_lost_service_key_is_replaced_and_the_index_rebuilt() {
-        let (dir, mut vault, _, default) = new_vault("reindex");
-        let a = attrs(&[("k", "v")]);
-        let id = vault
-            .create_item(&default, "x", &a, &Secret::from("s"), "")
-            .unwrap();
-        drop(vault);
-
-        fs::remove_file(dir.0.join("service.key")).unwrap();
-        let mut vault = Vault::open(&dir.0).unwrap();
-        assert!(
-            vault.find(&a, None).unwrap().is_empty(),
-            "old tags are useless"
-        );
-        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
-        assert_eq!(vault.find(&a, None).unwrap(), vec![(id, default)]);
-    }
-
-    #[test]
-    fn side_tables_authenticate_their_rows() {
-        let (dir, vault, _, _) = new_vault("sealed");
-        vault.sealed_put("policy", b"one").unwrap();
-        vault.sealed_put("policy", b"two").unwrap();
-        assert_eq!(&vault.sealed_get("policy").unwrap().unwrap()[..], b"two");
-        assert!(vault.sealed_get("absent").unwrap().is_none());
-
-        let (a, b) = (Id::random(), Id::random());
-        vault.grant_put(&a, b"grant-a").unwrap();
-        vault.grant_put(&b, b"grant-b").unwrap();
-        assert_eq!(vault.grants_load().unwrap().len(), 2);
-
-        // Copying one grant's ciphertext onto another id must not load.
-        let raw = Connection::open(dir.0.join("store.db")).unwrap();
-        let ct: Vec<u8> = raw
-            .query_row("SELECT ct FROM grants WHERE id = ?1", [a.as_bytes()], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        raw.execute(
-            "UPDATE grants SET ct = ?1 WHERE id = ?2",
-            rusqlite::params![ct, b.as_bytes()],
-        )
-        .unwrap();
-        let loaded = vault.grants_load().unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].id, a);
-    }
-    #[test]
-    fn a_store_takes_as_many_collections_as_it_has_memory_for_keys_and_no_more() {
-        let (_dir, mut vault, _code, _default) = new_vault("full");
-        let add = |vault: &mut Vault| vault.create_collection("More", MetadataMode::Private, None);
-        // The default collection is the first.
-        for _ in 1..MAX_COLLECTIONS {
-            add(&mut vault).unwrap();
-        }
-        assert!(matches!(add(&mut vault), Err(Error::Invalid(_))));
-
-        // All of their keys fit when the store is opened again, twice over
-        // while the keys of before are still held.
-        vault.lock();
-        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
-        assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
-        let last = vault.list_collections().unwrap().pop().unwrap();
-        vault.delete_collection(&last.id).unwrap();
-        add(&mut vault).unwrap();
-        assert!(matches!(add(&mut vault), Err(Error::Invalid(_))));
-    }
-}
+mod snapshot;

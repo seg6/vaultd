@@ -2,6 +2,7 @@
 name = "vaultd-fuzz"
 version = "0.0.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [package.metadata]
@@ -25,6 +26,13 @@ debug = 1
 [[bin]]
 name = "wire"
 path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
 test = false
 doc = false
 bench = false

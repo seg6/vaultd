@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Attrs, GrantInfo, Id, MetadataMode, Policy, Protection, Secret};
 
-/// The version of [`Backup`] this code writes. A reader refuses any other.
-pub const BACKUP_FORMAT: u32 = 1;
+/// Version 2 preserves owner and creator. A version 1 reader must refuse
+/// these contents because it would restore private keys as shared items.
+pub const BACKUP_FORMAT: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Backup {
@@ -49,8 +50,11 @@ pub struct BackupItem {
     pub content_type: String,
     pub created: i64,
     pub modified: i64,
-    /// Whose the secret is, as the store noted it. Absent in what comes
-    /// from another keyring and in a backup of a store of format 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<crate::SubjectMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<crate::SubjectMatch>,
+    /// Last secret writer and grant cutoff, if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<crate::Written>,
 }

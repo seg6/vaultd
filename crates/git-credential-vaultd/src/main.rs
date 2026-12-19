@@ -324,7 +324,7 @@ fn erase(client: &mut Client, state: StoreState, asked: &Asked) -> Result<(), Cl
         {
             continue;
         }
-        client.call(Call::DeleteItem(ById { id: item.id }))?;
+        client.delete_if_current(&item)?;
     }
     Ok(())
 }

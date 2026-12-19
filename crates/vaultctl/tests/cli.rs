@@ -37,6 +37,10 @@ struct Ran {
 
 impl Daemon {
     fn start(name: &str) -> Daemon {
+        Self::with_settings(name, Settings::default())
+    }
+
+    fn with_settings(name: &str, consent: Settings) -> Daemon {
         let dir = std::env::temp_dir().join(format!("vaultctl-it-{name}-{}", Id::random()));
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("s");
@@ -47,7 +51,7 @@ impl Daemon {
                 journal: None,
                 relayers: vec![std::env::current_exe().unwrap()],
                 audit_keep: None,
-                consent: Settings::default(),
+                consent,
             },
         )
         .unwrap();
@@ -108,12 +112,39 @@ impl Daemon {
     }
 
     fn init_as(&self, password: &str) -> String {
-        let out = self.with_password(&["init"], &format!("{password}\n"));
-        let code = out
-            .lines()
-            .find_map(|line| line.strip_prefix("recovery code: "))
-            .expect("a recovery code");
-        code.to_owned()
+        self.recovery(&["init"], password)
+    }
+
+    fn recovery(&self, args: &[&str], password: &str) -> String {
+        let file = self.dir.join("recovery");
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                r#"exec 3>"$1"; shift; exec "$@" --recovery-fd 3"#,
+                "recovery",
+            ])
+            .arg(&file)
+            .arg(env!("CARGO_BIN_EXE_vaultctl"))
+            .arg("--socket")
+            .arg(&self.socket)
+            .args(["--password-fd", "0"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        let code = std::fs::read_to_string(file).unwrap();
+        assert!(!code.trim().is_empty());
+        code.trim_end().to_owned()
     }
 
     fn add(&self, label: &str, attrs: &[&str], secret: &str) -> String {
@@ -166,17 +197,23 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
 
     let found = daemon.with_password(&["item", "search", "-a", "service=mail"], "pw\n");
     assert!(
-        found.contains("Mail") && found.contains("user=ada"),
+        found.contains("Mail") && !found.contains("user=ada"),
         "{found}"
     );
     assert!(found.contains(&id[..12]));
-    let shown = daemon.with_password(&["item", "show", &id], "pw\n");
+    let shown = daemon.with_password(&["item", "show", &id, "--verbose"], "pw\n");
     assert!(
         shown.contains("service=mail") && shown.contains("text/plain"),
         "{shown}"
     );
-    assert!(shown.starts_with("label:      Mail\nitem:  "), "{shown}");
-    assert!(shown.contains("collection: Default ("), "{shown}");
+    assert!(
+        shown.starts_with("Name ") && shown.contains("Mail\nItem "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Collection ") && shown.contains("Default ("),
+        "{shown}"
+    );
     let gone = daemon.run(
         &[
             "--password-fd",
@@ -194,8 +231,14 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
     );
 
     let me = daemon.run(&["whoami"], "").stdout;
-    assert!(me.starts_with("program:    vaultctl\npath:  "), "{me}");
-    assert!(me.contains("interpreter"), "{me}");
+    assert!(
+        me.starts_with("Program ") && me.contains("vaultctl\nExecutable "),
+        "{me}"
+    );
+    assert!(
+        me.contains("process only") || me.contains("interpreter"),
+        "{me}"
+    );
 
     let log = daemon.run(&["audit", "tail"], "").stdout;
     assert!(log.starts_with("SEQ  TIME "), "{log}");
@@ -237,7 +280,7 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
     assert!(renamed.is_empty(), "{renamed}");
     let list = daemon.with_password(&["item", "list"], "pw\n");
     assert!(list.contains("Post") && !list.contains("Mail"), "{list}");
-    let shown = daemon.with_password(&["item", "show", &id], "pw\n");
+    let shown = daemon.with_password(&["item", "show", &id, "--verbose"], "pw\n");
     assert!(
         shown.contains("service=mail"),
         "the attributes stay: {shown}"
@@ -252,12 +295,38 @@ fn items_are_created_searched_and_read_and_each_read_is_logged() {
 }
 
 #[test]
+fn local_commands_do_not_need_a_control_socket() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+            .args(["--socket", "/dev/null/core.sock"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let path = run(&["ssh", "socket"]);
+    assert!(path.status.success());
+    assert_eq!(path.stdout, b"/dev/null/ssh-agent.sock\n");
+    assert!(path.stderr.is_empty());
+    let script = run(&["completions", "bash"]);
+    assert!(script.status.success());
+    assert!(!script.stdout.is_empty());
+    assert!(script.stderr.is_empty());
+    let status = run(&["status"]);
+    assert!(!status.status.success());
+    assert!(status.stdout.is_empty());
+    assert!(!status.stderr.is_empty());
+}
+
+#[test]
 fn a_locked_store_is_unlocked_on_demand_and_recovered_with_the_code() {
     let daemon = Daemon::start("lock");
     let code = daemon.init();
     let id = daemon.add("Mail", &["service=mail"], "hunter2");
 
-    assert!(daemon.run(&["lock"], "").ok);
+    let lock = daemon.run(&["lock"], "");
+    assert!(lock.ok);
+    assert!(lock.stdout.is_empty());
+    assert!(lock.stderr.is_empty());
     assert!(daemon.run(&["status"], "").stdout.contains("locked"));
     // Storing needs no password, except that a locked store has to be opened.
     let blocked = daemon.run(&["--password-fd", "0", "item", "add", "--label", "X"], "");
@@ -287,12 +356,7 @@ fn a_locked_store_is_unlocked_on_demand_and_recovered_with_the_code() {
     daemon.with_password(&["unlock"], "new\n");
     daemon.with_password(&["passwd"], "new\nnewer\n");
     // A code that may have been seen is replaced, and is then no use.
-    let rotated = daemon.with_password(&["recovery", "rotate"], "newer\n");
-    let newer = rotated
-        .lines()
-        .find_map(|line| line.strip_prefix("recovery code: "))
-        .expect("the new code is printed")
-        .to_owned();
+    let newer = daemon.recovery(&["recovery", "rotate"], "newer");
     assert_ne!(newer, code);
     assert!(daemon.run(&["lock"], "").ok);
     let stale = daemon.run(
@@ -344,7 +408,7 @@ fn policy_round_trips_as_toml_and_bad_files_change_nothing() {
         "{}",
         ran.stderr
     );
-    assert_eq!(ran.stderr.matches("vaultctl:").count(), 1, "{}", ran.stderr);
+    assert_eq!(ran.stderr.matches("error:").count(), 1, "{}", ran.stderr);
 
     // The shown policy is valid input; add a rule that refuses this tool.
     let deny = "\n[[rule]]\nsubject.exe = \"*/vaultctl\"\nop = [\"read\"]\naction = \"deny\"\n";
@@ -377,8 +441,11 @@ fn collections_and_grants_are_administered_with_the_password() {
 
     // An open collection shows its labels to anyone, but not its secrets.
     let listed = daemon.run(&["item", "list", "-c", "work"], "").stdout;
-    assert!(listed.contains("VPN") && listed.contains("ask"), "{listed}");
-    assert!(listed.starts_with("LABEL  ITEM "), "{listed}");
+    assert!(
+        listed.contains("VPN") && !listed.contains("s3cret"),
+        "{listed}"
+    );
+    assert!(listed.starts_with("ITEM "), "{listed}");
     let listing = daemon.run(&["collection", "list"], "").stdout;
     assert!(
         listing.contains("Work") && listing.contains("open"),
@@ -406,7 +473,7 @@ fn collections_and_grants_are_administered_with_the_password() {
     let grants = daemon.with_password(&["grant", "list"], "pw\n");
     assert_eq!(
         grants.lines().count(),
-        1,
+        0,
         "each run was its own process: {grants}"
     );
 
@@ -432,12 +499,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
         .add("Mail", &["host=mail"], "s3cret")
         .parse()
         .unwrap();
-    assert!(
-        daemon
-            .run(&["consent", "list"], "")
-            .stdout
-            .contains("no pending requests")
-    );
+    assert!(daemon.run(&["consent", "list"], "").stdout.is_empty());
     assert!(!daemon.run(&["consent", "deny"], "").ok);
 
     // This test is the program that asks: it never held the item.
@@ -477,16 +539,7 @@ fn a_waiting_request_is_listed_allowed_and_turned_down_from_a_terminal() {
     assert!(!unoffered.ok);
 
     let allowed = daemon.with_password(&["consent", "allow", &id[..8], "--for", "session"], "pw\n");
-    assert!(
-        allowed.contains("wants to:")
-            && (allowed.contains(&asked) || allowed.contains("read 1 item")),
-        "{allowed}"
-    );
-    assert!(
-        allowed.contains("program:") && allowed.contains("path:"),
-        "{allowed}"
-    );
-    assert!(!allowed.contains("Allowed"), "{allowed}");
+    assert!(allowed.is_empty(), "{allowed}");
     let done = outcome(&mut program, &ticket.id);
     assert_eq!(done.state, ConsentState::Granted);
     assert_eq!(done.lifetime, Some(Lifetime::Session));
@@ -529,7 +582,7 @@ fn a_store_is_checked_backed_up_and_restored() {
 
     let checked = source.with_password(&["check"], "pw\n");
     assert!(
-        checked.starts_with("format 2, 1 collection, 2 items, 0 grants, "),
+        checked.starts_with("format 3, 1 collection, 2 items, 0 grants, "),
         "{checked}"
     );
     assert_eq!(checked.lines().count(), 1, "{checked}");
@@ -578,6 +631,8 @@ fn a_store_is_checked_backed_up_and_restored() {
     let items = collection["items"].as_array().unwrap();
     let item = |id: &str| items.iter().find(|item| item["id"] == id).unwrap();
     assert_eq!(item(&mail)["secret"], "hunter2");
+    assert!(item(&mail)["creator"].is_object());
+    assert_eq!(item(&mail)["creator"], item(&mail)["last_writer"]);
     assert_eq!(item(&mail)["label"], "Mail");
     assert_eq!(item(&mail)["attributes"]["user"], "ada");
     assert_eq!(item(&key)["secret_base64"], "AJ+Slv8=");
@@ -682,7 +737,7 @@ fn a_store_is_checked_backed_up_and_restored() {
         checked.stdout
     );
     assert!(
-        checked.stderr.ends_with("vaultctl: 2 problems\n"),
+        checked.stderr.ends_with("error: 2 problems\n"),
         "{}",
         checked.stderr
     );
@@ -704,7 +759,7 @@ fn ssh_keys_are_made_listed_handed_over_and_removed() {
 
     let listed = daemon.with_password(&["ssh", "list"], "pw\n");
     assert!(
-        listed.contains("laptop") && listed.contains("SHA256:"),
+        listed.contains("laptop") && listed.contains("ssh-ed25519"),
         "{listed}"
     );
     let public = daemon.with_password(&["ssh", "list", "--public"], "pw\n");
@@ -947,7 +1002,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "Login is locked. The other keyring is asking for its password in its own window.\n\
          Not imported:\n  \
          Login: Refused: org.freedesktop.Secret.Error.IsLocked: this one is not given out\n\
-         vaultctl: 1 entry could not be imported. Everything else is in the store.\n"
+         error: 1 entry could not be imported. Everything else is in the store.\n"
     );
     assert!(
         !ran.ok,
@@ -976,7 +1031,7 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
         "{mail}"
     );
     let check = daemon.with_password(&["check"], "pw\n");
-    assert!(check.starts_with("format 2, "), "{check}");
+    assert!(check.starts_with("format 3, "), "{check}");
 
     // A browser's key is spotted where the browser is installed, and the
     // command that lets the browser in is printed for a run that has
@@ -984,8 +1039,8 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     let key = listed_id(&daemon, None, "Chromium Safe Storage");
     let chromium = "/usr/lib/chromium/chromium";
     let offer = format!(
-        "chromium: asked before each read of Chromium Safe Storage ({key}). To grant:\n    \
-         vaultctl grant add --exe {chromium} --item {key}\n"
+        "chromium: possible owner of Chromium Safe Storage ({key}). To assign and grant access:\n    \
+         vaultctl item assign {key} --exe {chromium}\n"
     );
     let installed = std::path::Path::new(chromium).is_file();
     assert_eq!(ran.stdout.contains(&offer), installed, "{}", ran.stdout);
@@ -1068,7 +1123,10 @@ fn another_keyring_is_brought_over_and_a_program_is_let_in() {
     assert_eq!(out, "");
     let grants = daemon.with_password(&["grant", "list"], "pw\n");
     assert!(!grants.contains(program), "{grants}");
-    assert!(grants.contains("collection Default ("), "{grants}");
+    assert!(
+        grants.contains("collection ") && grants.contains("read, write, delete"),
+        "{grants}"
+    );
     let grants = daemon.with_password(&["grant", "list", "-v"], "pw\n");
     assert_eq!(grants.matches(program).count(), 2, "{grants}");
     assert!(grants.contains(&format!("{program} sha256 ")), "{grants}");
@@ -1226,7 +1284,7 @@ fn without_a_terminal_the_password_is_asked_for_with_password_fd() {
     assert!(!output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "vaultctl: no terminal to ask for the password on. Pass it with --password-fd.\n"
+        "error: no terminal to ask for the vault password on. Pass it with --password-fd.\n"
     );
 }
 
@@ -1236,5 +1294,354 @@ fn a_collection_that_is_not_there_is_named_as_typed() {
     daemon.init();
     let ran = daemon.run(&["item", "list", "-c", "Work"], "");
     assert!(!ran.ok);
-    assert_eq!(ran.stderr, "vaultctl: no collection matches Work\n");
+    assert_eq!(ran.stderr, "error: no collection matches Work\n");
+}
+
+#[test]
+fn touch_backups_check_the_password_and_recovery_works_without_the_key() {
+    use vaultd::token::{Tokens, soft::SoftKey};
+    let key = Arc::new(SoftKey::new());
+    let daemon = Daemon::with_settings(
+        "touch-backup",
+        Settings {
+            tokens: Tokens::Custom(key.clone()),
+            ..Settings::default()
+        },
+    );
+    let recovery = daemon.init();
+    daemon.with_password(&["key", "add", "--label", "desk"], "pw\n");
+    daemon.with_password(&["key", "consent", "on"], "pw\n");
+    let path = daemon.dir.join("backup");
+    let file = path.to_str().unwrap();
+    daemon.with_password(&["export", file], "pw\n");
+    let good = std::fs::read(&path).unwrap();
+    assert!(
+        !daemon
+            .run(&["--password-fd", "0", "export", file], "typo\n")
+            .ok
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    daemon.with_password(&["import", file], "pw\n");
+    daemon.with_password(&["export", "--passphrase", file], "different\n");
+    daemon.with_password(&["import", "--passphrase", file], "different\n");
+    daemon.with_password(&["export", "--plain", file], "");
+    key.unplug(true);
+    assert!(
+        !daemon
+            .run(
+                &["--password-fd", "0", "key", "consent", "off", "--recovery"],
+                "bad\n"
+            )
+            .ok
+    );
+    daemon.with_password(
+        &["key", "rm", "desk", "--recovery"],
+        &format!("{recovery}\n"),
+    );
+    daemon.with_password(&["check"], "pw\n");
+}
+
+#[test]
+fn applications_show_bindings_and_grants_without_reading_secrets() {
+    let daemon = Daemon::start("app-inventory");
+    daemon.init();
+    let mut creator = Client::connect(&daemon.socket, "browser").unwrap().0;
+    let Reply::Item(item) = creator
+        .call(Call::CreateItem(vaultd_proto::CreateItem {
+            collection: vaultd_proto::CollectionRef::Alias("default".into()),
+            label: "Chromium Safe Storage".into(),
+            attrs: [
+                (
+                    "xdg:schema".into(),
+                    "chrome_libsecret_os_crypt_password_v2".into(),
+                ),
+                ("application".into(), "chromium".into()),
+            ]
+            .into(),
+            secret: vaultd_proto::Secret::from("NEVER_PRINT_THIS"),
+            content_type: "text/plain".into(),
+            replace: true,
+        }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    let exe = std::env::current_exe().unwrap();
+    let path = exe.to_str().unwrap();
+    assert!(!daemon.run(&["--password-fd", "0", "apps"], "wrong\n").ok);
+    let list = daemon.with_password(&["app", "list", "--verbose"], "pw\n");
+    assert!(list.contains(path), "{list}");
+    let info = daemon.with_password(&["apps", "inspect", path], "pw\n");
+    assert!(info.contains(&item.id.to_string()[..12]), "{info}");
+    assert!(!info.contains("NEVER_PRINT_THIS"));
+    let id = item.id.to_string();
+    let details = daemon.with_password(&["apps", "item", &id[..10]], "pw\n");
+    for field in ["Creator", "Last writer", "Owner", path, "browser key"] {
+        assert!(details.contains(field), "{details}");
+    }
+    let history = daemon.with_password(&["apps", "activity", "--item", &id[..10]], "pw\n");
+    assert!(
+        history.contains(path) && history.contains("CREATED"),
+        "{history}"
+    );
+    assert!(!history.contains("NEVER_PRINT_THIS"));
+    let changes = daemon.with_password(&["apps", "activity", "--after", "99999"], "pw\n");
+    assert!(changes.is_empty(), "{changes}");
+    let Reply::Audit(log) = creator
+        .call(Call::AuditTail(vaultd_proto::AuditTail { count: 100 }))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(!log.iter().any(|e| e.record.event == "GetSecret"));
+    assert_eq!(
+        daemon.with_password(&["item", "get", &id], "pw\n"),
+        "NEVER_PRINT_THIS"
+    );
+    daemon.with_password(&["item", "rm", &id[..10]], "pw\n");
+}
+
+#[test]
+fn aggregate_keyring_import_can_exceed_a_socket_frame() {
+    use keyring::{Entry, Keyring, Shelf};
+    let daemon = Daemon::start("review-import");
+    daemon.init();
+    let data = vec![b'x'; 400_000];
+    let entries = vec![
+        Entry::new("One", &[], &data),
+        Entry::new("Two", &[], &data),
+        Entry::new("Three", &[], &data),
+    ];
+    let login = Shelf::new("login", "Login", entries);
+    let keyring = Keyring::start("review-import", Some("login"), vec![login]);
+    let ran = daemon.run(
+        &[
+            "--password-fd",
+            "0",
+            "import",
+            "--from-secret-service",
+            "--bus",
+            &keyring.address,
+        ],
+        "pw\n",
+    );
+    assert!(ran.ok, "{} {}", ran.stdout, ran.stderr);
+    let (mut client, _) = Client::connect(&daemon.socket, "import-count").unwrap();
+    let Reply::Status(status) = client.call(Call::Status).unwrap() else {
+        panic!()
+    };
+    assert_eq!(status.items, 3);
+}
+
+#[test]
+fn personal_items_and_json_are_metadata_only() {
+    let d = Daemon::start("personal");
+    d.init();
+    let denied = d.run(&["--json", "--no-input", "app"], "");
+    assert!(!denied.ok && denied.stdout.is_empty());
+    let json: serde_json::Value = serde_json::from_str(&denied.stderr).unwrap();
+    assert_eq!(json["error"]["code"], "auth_required");
+    let id = d.with_password(
+        &[
+            "--no-input",
+            "item",
+            "create",
+            "My token",
+            "--kind",
+            "token",
+            "--print-id",
+        ],
+        "pw\nNEVER_SHOW\n",
+    );
+    let id = id.trim();
+    assert_eq!(id.len(), 32);
+    let shown = d.with_password(&["--json", "item", "show", id], "pw\n");
+    let json: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(json["item"]["id"], id);
+    assert!(json["item"]["meta"]["owner"].is_null());
+    assert!(!shown.contains("NEVER_SHOW"));
+    let granted = d.with_password(&["access", "grant", "/usr/bin/sleep", "read", id], "pw\n");
+    assert!(granted.is_empty());
+    let preview = d.with_password(&["--json", "access", "check", "sleep", "read", id], "pw\n");
+    let json: serde_json::Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(json["preview"]["decision"], "allow");
+    let log = d.run(&["audit", "--item", &id[..12]], "");
+    assert!(
+        log.ok && !log.stdout.contains("NEVER_SHOW"),
+        "{}",
+        log.stderr
+    );
+    assert_eq!(d.with_password(&["item", "get", id], "pw\n"), "NEVER_SHOW");
+}
+
+#[test]
+fn recovery_needs_a_separate_destination_before_commit() {
+    let d = Daemon::start("delivery");
+    for extra in [
+        vec![],
+        vec!["--recovery-fd", "0"],
+        vec!["--recovery-fd", "1"],
+        vec!["--recovery-fd", "2"],
+        vec!["--recovery-fd", "12345"],
+    ] {
+        let mut args = vec!["--no-input", "--password-fd", "0", "init"];
+        args.extend(extra);
+        let r = d.run(&args, "");
+        assert!(!r.ok && r.stdout.is_empty(), "{args:?}");
+        assert!(r.stderr.contains("recovery"), "{}", r.stderr);
+    }
+    let previous = d.init();
+    let out = Command::new("sh")
+        .args([
+            "-c",
+            r#"printf 'pw\n' | "$@" --password-fd 0 --recovery-fd 3 recovery rotate 3>/dev/full"#,
+            "delivery",
+        ])
+        .arg(env!("CARGO_BIN_EXE_vaultctl"))
+        .arg("--socket")
+        .arg(&d.socket)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        err.contains("delivery failed") && !err.contains(&previous),
+        "{err}"
+    );
+    assert!(d.run(&["unlock"], "").ok);
+    let wrong = d.run(&["--password-fd", "0", "unlock"], "wrong\n");
+    assert!(!wrong.ok);
+    for _ in 0..2 {
+        let locked = d.run(&["lock"], "");
+        assert!(locked.ok && locked.stdout.is_empty() && locked.stderr.is_empty());
+    }
+    let status = d.run(&[], "");
+    assert!(status.stdout.contains("locked") && !status.stdout.contains("Approval"));
+}
+
+#[test]
+fn syntax_and_help_never_require_a_daemon_or_print_argument_payloads() {
+    for name in [
+        "key",
+        "access",
+        "app",
+        "request",
+        "item",
+        "collection",
+        "audit",
+        "ssh",
+        "policy",
+        "recovery",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+            .args(["--socket", "/dev/null/vault", name, "--help"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty() && out.stdout.is_ascii(),
+            "{name}"
+        );
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+        .args(["--json", "key", "DO_NOT_ECHO"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(!text.contains("DO_NOT_ECHO"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["error"]["code"],
+        "usage"
+    );
+}
+
+#[test]
+fn system_session_refuses_admin_actions_before_reading_any_credentials() {
+    use std::io::{Seek, SeekFrom};
+    use vaultd_proto::{HelloReply, Mode, Outcome, PROTOCOL_VERSION, Response, StoreState};
+    let d = Daemon::start("preflight");
+    let socket = d.dir.join("restricted");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let actions: &[&[&str]] = &[
+        &["key", "add", "Desk", "--recovery"],
+        &["key", "delete", "Desk"],
+        &["access", "grant", "/usr/bin/sleep", "read", "aaaa"],
+        &["item", "assign", "aaaa", "--exe", "/usr/bin/sleep"],
+        &[
+            "item",
+            "connect",
+            "aaaa",
+            "--exe",
+            "/usr/bin/sleep",
+            "--read",
+            "session",
+        ],
+        &[
+            "app",
+            "approve-update",
+            "aaaa",
+            "--sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        &["export", "file"],
+        &["policy", "set", "file"],
+    ];
+    let path = d.dir.join("input");
+    std::fs::write(&path, "credential-canary\n").unwrap();
+    let mut input = std::fs::File::open(&path).unwrap();
+    for action in actions {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultctl"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--password-fd", "0"])
+            .args(*action)
+            .stdin(input.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let peer = loop {
+            if let Ok((peer, _)) = listener.accept() {
+                break peer;
+            }
+            assert!(
+                child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 5,
+                "{action:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let hello = HelloReply {
+            admin: false,
+            version: PROTOCOL_VERSION,
+            mode: Mode::System,
+            state: StoreState::Locked,
+            token: "test".into(),
+        };
+        for (id, reply) in [(1, Reply::Hello(hello)), (2, Reply::Done)] {
+            frame::recv(peer.as_fd()).unwrap().unwrap();
+            let bytes = frame::encode(&Response {
+                id,
+                outcome: Outcome::Ok(reply),
+            })
+            .unwrap();
+            frame::send(peer.as_fd(), &bytes, None).unwrap();
+        }
+        assert!(frame::recv(peer.as_fd()).unwrap().is_none(), "{action:?}");
+        let result = child.wait_with_output().unwrap();
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{action:?}: {err}");
+        assert!(
+            result.stdout.is_empty()
+                && err.contains("administrator approval")
+                && !err.contains("sudo"),
+            "{err}"
+        );
+        assert_eq!(input.stream_position().unwrap(), 0);
+        input.seek(SeekFrom::Start(0)).unwrap();
+    }
 }

@@ -12,3 +12,29 @@ This is what stays compatible from one release to the next.
 
 To go back to an older release after a format change, restore the
 `store.db.format-N` copy or import a backup.
+
+## Application ownership
+
+This tree uses store format 3, backup contents format 2 and core protocol
+version 8. Upgrade the daemon and clients together. The standard upgrade
+backs up an earlier database before changing its format number. It leaves
+existing rows intact. A last writer alone cannot prove ownership, so
+older private keys remain unassigned. Review them with `vaultctl apps`
+before launching applications that rely on them. To assign a known key,
+use `vaultctl item assign ITEM --exe PATH` with the
+appropriate system-mode privileges. No secrets are copied between apps.
+
+Protocol 7 adds the actual admin capability, observation of the portal bus
+owner, metadata-only permission previews, report revisions, reviewed item
+grants and bounded audit pages. Older entries lack verified portal evidence.
+Existing store and backup formats remain readable. Replace scripts that
+parse the old human interface with `--json` on structured reads. Recovery
+codes now require a terminal or dedicated descriptor. See the
+[guide](guide.md#recovery-delivery).
+
+Protocol 6 added revision-checked mutations, wallet entry discovery,
+registry replacement and paged management inventory. Each page requires
+fresh verification. A change to the inventory invalidates outstanding
+cursors. The first unlock rebuilds the wallet membership index on stores
+that predate it. This index helps route locked lookups. The decrypted
+metadata and current permissions determine access after unlock.

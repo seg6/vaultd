@@ -12,6 +12,7 @@ What you can do here:
 - [Recover from a lost password](#recover-from-a-lost-password)
 - [Use a security key](#use-a-security-key), for the store, its prompts
   and [polkit](#authenticate-to-polkit-the-same-way)
+- [Connect a personal secret](#connect-a-personal-secret) to an application's lookup
 - [Decide who may read what](#decide-who-may-read-what): the prompt,
   permissions, the audit log
 - [Keep SSH keys in the store](#keep-ssh-keys-in-the-store)
@@ -164,9 +165,28 @@ same line. Then restart the service:
 systemctl --user restart vault-session.service
 ```
 
+## Recovery delivery
+
+`init`, the creation step of `setup` and `recovery rotate` ask before
+displaying the code on the controlling terminal. Save it before pressing
+Enter. A terminal recorder may still capture the display. Without a terminal,
+pass an open writable descriptor numbered 3 or higher. The destination
+must be separate from standard streams and the password descriptor.
+`--yes` does not choose a destination. For a new store with a password
+already available on descriptor 4, use a protected, new file.
+
+```sh
+(umask 077; set -C; vaultctl --no-input --password-fd 4 --recovery-fd 3 init 3>recovery.txt)
+```
+
+The descriptor receives the code and a newline. Move it to secure storage.
+If delivery fails after the change, use another credential and rotate again.
+If the connection drops before acknowledgement, check the vault first.
+The client never retries an uncertain change.
+
 ## Recover from a lost password
 
-When you ran `vaultctl init`, it printed a recovery code, and that was
+When you ran `vaultctl init`, it displayed a recovery code, and that was
 the only time it showed it. With the code you can open the store and
 set a new password:
 
@@ -175,9 +195,10 @@ vaultctl unlock --recovery
 vaultctl passwd --recovery
 ```
 
-The first command unlocks the store and prints nothing on standard
-output. On standard error it reminds you to run the second one, which
-sets the new password.
+The first command unlocks the store silently. The second sets a new
+password. Plain `unlock` on an open vault does nothing. Explicit key,
+recovery and descriptor-based unlocks still verify the credential.
+`unlock --if-locked` skips input when the vault is already open.
 
 The code keeps working after that. If it may have been seen, or you no
 longer have it, replace it while you know the password:
@@ -186,7 +207,7 @@ longer have it, replace it while you know the password:
 vaultctl recovery rotate
 ```
 
-This prints a new code, once, and the old one stops unlocking the
+This displays a new code once and the old one stops unlocking the
 store. An older copy of the database, such as a backup of the file
 itself, is still opened by the old code.
 
@@ -220,7 +241,7 @@ first.
 ### Answer with the key only
 
 ```sh
-vaultctl key consent on
+vaultctl key approval touch
 ```
 
 From then on prompts, `vaultctl consent allow` and everything that
@@ -230,8 +251,12 @@ looks like the prompt gets your password, and the password is no longer
 enough to read secrets or answer prompts.
 
 The recovery code counts as a key, for when you lose yours. Add a second
-key if you have one. `vaultctl key consent off` goes back to the
-password, and removing the last key does too.
+key if you have one. `vaultctl key approval password` goes back to the
+password. To replace a lost key, use `vaultctl key add --recovery`, then
+`vaultctl key delete OLD_KEY --recovery`. You can also use
+`vaultctl key approval password --recovery`. Removing the last key disables global
+touch consent. If a policy rule requires touch, enroll another key or change
+that rule first. In system mode run these commands as root with `--owner`.
 
 A rule can also ask for a key for some items only, with
 `level = "touch"`; see [rule fields](#rule-fields).
@@ -270,6 +295,108 @@ own. To try the agent beside the desktop's, run it for one shell only:
 vault-polkit-agent --process $$ &
 pkexec true
 ```
+
+## Connect a personal secret
+
+Open **Vault Desktop** from the application menu or run `vault-desktop`.
+It uses the same vault as `vaultctl`. If the vault has an enrolled key and
+Linux detects a FIDO device, the desktop prompts for a touch or fingerprint
+first. The vault checks that the key belongs to it. A PIN field appears only
+when the key needs it. If no device is detected, use the password or choose
+**Use security key** after plugging it in. A vault that requires key approval
+still asks for the key after a password unlock.
+
+The desktop locks after five minutes without input, or after eight hours
+even if you stay active. Typing, scrolling and clicking in the focused window
+count. Mouse movement, polling and application requests do not. In **Settings**
+choose 1, 5, 15 or 30 minutes and configure locks on screen lock and suspend.
+Saving requires verification and ends other desktop sessions for this vault.
+
+- **Lock desktop** or `Ctrl+Shift+L` clears drafts and ends this window's session.
+  Other applications can continue using the vault.
+- **Lock vault** or `Ctrl+L` locks the whole vault. The session service also
+  locks it on suspend by default, independently of the desktop switch.
+- By default a reveal or a connection requires verification each time.
+  **Reuse for 1 minute** accepts a verification from the previous 60 seconds
+  for the selected category. Activity never restarts that minute. Replacing
+  or deleting a value, removing access and changing settings always require
+  a new verification.
+
+For a custom screen locker that does not report a lock through logind or
+the screensaver service, run this from its lock hook on your session bus.
+It only asks listening desktop windows to lock.
+
+```sh
+dbus-send --session --type=signal /org/vaultd/Desktop org.vaultd.Desktop.ScreenLocked
+```
+
+1. Select **New secret**, choose **API token** or **Password**, give it a
+   name and enter a single line of up to 1024 bytes. Select **Create secret**.
+   For an existing personal item, select it and choose **Use with**.
+2. Enter the executable that asks the keyring, such as `gh`. Choose
+   **Detect lookup**. You have 60 seconds to make the app ask. Choose a
+   read operation that won't create or replace a credential. For GitHub CLI,
+   run `gh auth token --hostname github.com >/dev/null`. The first request
+   should fail if there is no token. The redirection keeps any token off
+   the terminal.
+3. Select **Review connection** for the request you recognize. Check the
+   executable, collection, account and service. An empty attribute counts.
+   An omitted attribute means something different. The optional service
+   or username you entered when saving the item is for your reference.
+4. Choose **One read**, **Until vault locks**, **Until revoked** or
+   **Use existing policy**. Select **Connect**. In system mode the desktop
+   uses existing policy. Approve access at the usual prompt if asked.
+5. Repeat the same action in the app. **Secret released** means vaultd
+   returned the item to that process after a matching search. The remote
+   service still has to accept it. Some clients read more than once.
+
+A connection answers a search only while the vault is unlocked. It requires
+the same app identity, search scope and exact set of attributes. It persists
+across locks. Access is a separate decision. A read grant covers the item
+even if the app asks for it another way. One read can go to the next process
+of that app and expires on lock if unused. No choice here grants writes.
+
+If nothing appears, check whether the app actually asked Secret Service.
+An environment token, local configuration or existing keyring entry can
+satisfy the request first. Some apps send a helper to ask. Only unmatched
+searches with attributes from the selected executable appear here.
+Chromium Safe Storage and portal keys stay private. A connected lookup
+that also matches a stored credential fails until you resolve the conflict.
+
+In **Applications**, choose the app and open **Lookups**. Select **Manage**
+to inspect matches and releases since unlock, test the connection, revoke an
+item read grant or disconnect a lookup. **Security** lists all connected
+lookups and lets you lock the vault. Disconnecting leaves the secret in
+place. Other grants and collection policy can still apply.
+
+In **Check access**, select an application, action and item. The daemon
+evaluates a desktop request without reading the secret or changing access.
+For a verified portal client you can check retrieval of its own key only.
+A reported app ID alone cannot establish access.
+**Activity** lists the latest 80 audit events. To change the light or
+dark theme for this window, open **Settings**.
+
+In **My secrets**, **New secret** also offers **Secure note**. Enter adds a
+line. Input stays masked and the same 1024-byte limit applies. A saved note
+opens in its overview. For passwords and tokens, choose **Finish later** if
+you only want to save the item.
+
+Select **Reveal** and confirm **Show secret** to read a personal value.
+The daemon authorizes and records the read. The window hides the value after
+15 seconds, when it loses focus, or when you select **Hide**. **Copy value**
+explicitly copies the revealed value and closes the dialog. Clipboard history
+may keep the value after the dialog closes or the vault locks.
+
+**Edit** lets you rename the item, update a username or service, or replace
+the value. **Delete** asks for confirmation and removes the item's grants
+and connected lookups along with the secret. If another client changes the
+item first, the desktop clears the stale draft and asks you to review the
+current version. Once you submit a change, wait for the result. If the
+connection fails, inspect the item before retrying.
+
+Replacement clears
+item grants except the read permissions you explicitly keep. Revoke the
+old token at its issuer if it should stop working. An app can keep a copy.
 
 ## Decide who may read what
 
@@ -360,23 +487,74 @@ store locks. For a longer one, answer as root:
 sudo vaultctl --owner "$USER" consent allow --for persistent
 ```
 
+### Check application ownership
+
+```sh
+vaultctl app
+vaultctl app show helium
+vaultctl app item ITEM
+vaultctl app activity --item ITEM
+vaultctl app activity --after 1642
+```
+
+The first command lists owners and programs with grants. Use an executable
+path or full identity for ambiguous names. An item has a creator, an owner
+and a last secret writer when those are known. Writing a shared credential
+keeps its owner and invalidates earlier grants to other programs. A recorded
+grant may therefore have stopped working. The activity view counts actual
+release records, creations, denials and build approvals across retained history. The number after `--after` is an audit sequence.
+
+A key bound to a specific build stays put if the binary changes at the same
+path. Review the old identity and verify the replacement independently.
+Run `vaultctl app approve-update ITEM --sha256 FULL_NEW_DIGEST` to move
+that private key to the reviewed build. This replaces all grants on the
+item with a read grant for that build. Collection permissions and policy
+remain in force. See [Who has my keys?](application-experience.md).
+
+A portal row groups keys by the exact key holder and reported app ID.
+`portal` means the recognized broker held the portal bus name when observed.
+`reported` means that evidence is absent. Neither a friendly name nor an app
+ID grants access. `vaultctl app list --brokers` shows underlying holders.
+A collection permission is counted once. A lookup connects an exact search
+to a credential and can exist without a grant.
+
+```sh
+vaultctl app show --portal com.spotify.Client
+vaultctl access check helium read ITEM
+vaultctl access check --request REQUEST
+vaultctl audit --item ITEM --after 100
+vaultctl audit show 123
+```
+
+The preview evaluates a hypothetical desktop request by default. Use
+`--direct` for a direct client. Unknown means the supplied evidence is
+insufficient. A live, single-operation request carries its own identity.
+No preview reads the secret or consumes a grant. Filtered history returns
+the last 20 matches by default. Use `--limit` to change this. Verification
+of the retained chain is a separate `audit verify` operation.
+
 ### See and revoke permissions
 
 ```sh
-vaultctl grant list
-vaultctl grant revoke 3f9a…
+vaultctl access
+vaultctl access show GRANT
+vaultctl access revoke GRANT
 ```
 
-`grant list` shows the permissions in force, and `grant revoke` takes
-one back. It accepts any unique start of the id.
+`grant list` shows issued permissions. Policy, ownership or a later write
+can still block access. Use `grant revoke` with a unique ID prefix to
+remove a permission.
 
 ### Let a program in beforehand
 
-A program that has a permission never has to ask, and you can give it
-one before it first asks:
+You can give a program permission before it first asks. Use `access grant PATH read ITEM` for a single operation. To assign
+an unowned private key use `item assign` and review the exact identity.
+The older `grant add` interface can still assign an unowned private key
+when granting read access.
+Verify the executable first. Collection grants never assign ownership.
 
 ```sh
-vaultctl grant add --exe /usr/lib/chromium/chromium --item 788a1596…
+vaultctl item assign ITEM --exe /usr/lib/chromium/chromium
 vaultctl grant add --exe /usr/bin/gh --collection default --ops read
 ```
 
@@ -639,14 +817,41 @@ the network with them.
 ```sh
 echo -n hunter2 | vaultctl item add --label Mail -a service=mail -a user=ada
 vaultctl item search -a service=mail
-vaultctl item get -a service=mail
+vaultctl item reveal ITEM
 vaultctl item list
 vaultctl collection list
 ```
 
 `item add` reads the secret from standard input, or asks for it when
-run on a terminal, and prints the id of the new item. `item get` prints
-the secret.
+run on a terminal, and prints the id of the new item. `item get` writes exact bytes to a pipe or file. Use `item reveal` to
+display escaped text or a binary size on the controlling terminal.
+
+### Personal credentials from the CLI
+
+```sh
+vaultctl item create "GitHub token" --kind token --print-id
+vaultctl item connect ITEM --exe /usr/bin/gh
+vaultctl app show gh
+vaultctl item replace ITEM
+vaultctl item disconnect LOOKUP
+```
+
+Trigger the application's lookup while the second command waits. Review
+the observed attributes and collection. The application may need to retry.
+By default the connection adds no permission. Existing policy and grants
+apply. Use `--read session` to request read access as part of the connection.
+Replacement retires item grants unless you select eligible read grants
+with `--keep GRANT`. Disconnect leaves permissions in place unless you
+include `--revoke GRANT`. In system mode, granting or preserving access
+requires an administrator.
+
+### Scripts
+
+Use `--json` on structured reads for full IDs. `--no-input` disables terminal
+questions and security key gestures. A successful command exits 0, including
+a preview that predicts denial. An operational failure exits 1 and a syntax
+error exits 2. `run` preserves the child status. Raw streams such as
+`item get`, `policy show` and exports have their own formats.
 
 `vaultctl` asks for the store password whenever it reads a secret.
 vaultd never gives `vaultctl` a standing permission, because any
@@ -748,7 +953,7 @@ that is left out matches everything, and an empty list is an error.
 | Other field | Value | Meaning |
 |---|---|---|
 | `action` | `allow`, `ask`, `ask-always` or `deny` | what the core does. Required. |
-| `level` | `password` or `touch` | how you confirm an `ask`. `password` is the default. `touch` takes a security key, and the store needs one first. Where `vaultctl key consent on`, everything takes a touch. |
+| `level` | `password` or `touch` | how you confirm an `ask`. `password` is the default. `touch` takes a security key, and the store needs one first. Where `vaultctl key approval touch`, everything takes a touch. |
 | `max_lifetime` | `once`, `process`, `session` or `persistent` | the longest an answer to an `ask` may hold. The default is `once`. Under `ask-always` an answer always holds for one use. |
 | `notify` | `true` or `false` | marks the record in the audit log and shows a desktop notification. The same notification is not repeated within ten minutes. |
 
@@ -908,9 +1113,14 @@ answer when they ask for it. If the browser is refused or left waiting,
 it starts without the key and drops the cookies and passwords it can no
 longer read.
 
-A browser that stored its key in vaultd itself is never asked. A
-browser whose key was brought over from another keyring needs the
-permission that `vaultctl import` offers; see
+A recognized browser normally reads its own key under its creator grant.
+Two apps using the same Chromium Safe Storage attributes get separate
+keys when vaultd can tell their executables apart. A generic Electron
+runtime or a process that has lost its identity cannot acquire a key.
+Stop the app before investigating a missing key to protect the profile.
+
+A private key imported without an owner needs an explicit assignment.
+Verify which app created it before accepting a suggested owner. See
 [switching.md](switching.md#let-browsers-and-the-portal-read-their-keys).
 
 ### Answer for KWallet
@@ -991,6 +1201,8 @@ In system mode the core refuses these commands unless root runs them:
 | `vaultctl import`, from a backup or from another keyring | items and permissions |
 | `vaultctl grant add` | a standing permission for a program |
 | `vaultctl policy set` | a changed policy |
+| `vaultctl app approve-update` | a new build associated with a private key |
+| `vaultctl key add`, `key rm`, `key consent` | changes to keys or touch consent |
 
 Run them with `sudo` and `--owner`, which takes your user name or
 number:

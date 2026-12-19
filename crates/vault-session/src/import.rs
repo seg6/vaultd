@@ -123,6 +123,7 @@ pub enum Progress<'a> {
 }
 
 struct Reader<'a> {
+    owner: &'a str,
     bus: &'a Connection,
     session: OwnedObjectPath,
     /// The key of an encrypted session. `None` when the keyring only
@@ -157,50 +158,65 @@ fn text(value: Option<&OwnedValue>) -> Option<String> {
 }
 
 /// The unique name of whoever owns `name` on `bus`.
-fn owner_of(bus: &Connection, name: &str) -> Option<String> {
-    bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,))
-        .ok()?
-        .body()
-        .deserialize::<String>()
-        .ok()
-}
-
-/// The unique name of whoever owns the Secret Service name on `bus`.
-fn owner(bus: &Connection) -> Option<String> {
-    owner_of(bus, NAME)
-}
-
-/// Who owns `name` on `bus` right now. Nobody is started to find out.
-pub fn holder_of(bus: &Connection, name: &str) -> Option<Provider> {
-    owner_of(bus, name).map(|owner| described(bus, &owner))
-}
-
-/// Who owns the Secret Service name on `bus` right now. Nobody is started
-/// to find out.
-pub fn holder(bus: &Connection) -> Option<Provider> {
-    owner(bus).map(|owner| described(bus, &owner))
-}
-
-/// Who owns the Secret Service name on `bus`, starting the keyring the bus
-/// knows how to start when none is running.
-pub fn provider(bus: &Connection) -> Result<Provider, String> {
-    let owner = match owner(bus) {
-        Some(owner) => owner,
-        None => {
-            // Keyrings are started by the bus when first called.
-            let _ = bus.call_method(
-                Some(BUS),
-                BUS_PATH,
-                Some(BUS),
-                "StartServiceByName",
-                &(NAME, 0u32),
-            );
-            owner(bus).ok_or_else(|| {
-                format!("no keyring is running: no program on this bus provides {NAME}")
-            })?
+fn owner_of(bus: &Connection, name: &str) -> Result<Option<String>, String> {
+    match bus.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &(name,)) {
+        Ok(reply) => reply
+            .body()
+            .deserialize::<String>()
+            .map(Some)
+            .map_err(|e| format!("invalid owner for {name}: {e}")),
+        Err(zbus::Error::MethodError(code, _, _))
+            if code.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+        {
+            Ok(None)
         }
-    };
-    Ok(described(bus, &owner))
+        Err(e) => Err(format!(
+            "cannot identify the owner of {name}: {}",
+            explain(&e)
+        )),
+    }
+}
+
+pub fn holder_of(bus: &Connection, name: &str) -> Result<Option<Provider>, String> {
+    Ok(owner_of(bus, name)?.map(|owner| described(bus, &owner)))
+}
+
+/// Bind review and import to one unique name on the same connection.
+pub struct Binding<'a> {
+    bus: &'a Connection,
+    unique: Option<String>,
+    provider: Option<Provider>,
+}
+
+impl<'a> Binding<'a> {
+    pub fn inspect(bus: &'a Connection) -> Result<Self, String> {
+        let unique = owner_of(bus, NAME)?;
+        let provider = unique.as_deref().map(|name| described(bus, name));
+        Ok(Self {
+            bus,
+            unique,
+            provider,
+        })
+    }
+
+    pub fn provider(&self) -> Option<&Provider> {
+        self.provider.as_ref()
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        if owner_of(self.bus, NAME)? != self.unique {
+            return Err("the Secret Service provider changed. Review the import again.".into());
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, progress: &mut dyn FnMut(Progress<'_>)) -> Result<Source, String> {
+        self.verify()?;
+        let owner = self.unique.as_deref().ok_or("no keyring to import")?;
+        let source = read_from(self.bus, owner, progress)?;
+        self.verify()?;
+        Ok(source)
+    }
 }
 
 fn described(bus: &Connection, owner: &str) -> Provider {
@@ -232,15 +248,15 @@ impl<'a> Reader<'a> {
         B: serde::Serialize + DynamicType,
     {
         self.bus
-            .call_method(Some(NAME), path, Some(interface), method, body)
+            .call_method(Some(self.owner), path, Some(interface), method, body)
     }
 
     /// Opens a session, encrypted where the keyring can.
-    fn open(bus: &'a Connection) -> Result<Reader<'a>, String> {
+    fn open(bus: &'a Connection, owner: &'a str) -> Result<Reader<'a>, String> {
         let open =
             |algorithm: &str, input: Value<'_>| -> zbus::Result<(OwnedValue, OwnedObjectPath)> {
                 bus.call_method(
-                    Some(NAME),
+                    Some(owner),
                     ROOT,
                     Some(SERVICE),
                     "OpenSession",
@@ -260,12 +276,14 @@ impl<'a> Reader<'a> {
             });
         match encrypted {
             Ok((session, key)) => Ok(Reader {
+                owner,
                 bus,
                 session,
                 key: Some(key),
             }),
             Err(first) => match open("plain", Value::from("")) {
                 Ok((_, session)) => Ok(Reader {
+                    owner,
                     bus,
                     session,
                     key: None,
@@ -317,7 +335,8 @@ impl<'a> Reader<'a> {
         }
         let rule = MatchRule::builder()
             .msg_type(message::Type::Signal)
-            .interface(PROMPT)
+            .sender(self.owner)
+            .and_then(|rule| rule.interface(PROMPT))
             .and_then(|rule| rule.member("Completed"))
             .and_then(|rule| rule.path(prompt.as_str()))
             .map_err(|err| err.to_string())?
@@ -457,14 +476,38 @@ impl<'a> Reader<'a> {
 /// and does not stop the rest. Only having no keyring to read, or one
 /// that opens no session, is an error.
 pub fn read(bus: &Connection, progress: &mut dyn FnMut(Progress<'_>)) -> Result<Source, String> {
-    let provider = provider(bus)?;
+    let mut binding = Binding::inspect(bus)?;
+    if binding.provider().is_none() {
+        let _ = bus.call_method(
+            Some(BUS),
+            BUS_PATH,
+            Some(BUS),
+            "StartServiceByName",
+            &(NAME, 0u32),
+        );
+        binding = Binding::inspect(bus)?;
+        if binding.provider().is_none() {
+            return Err(format!(
+                "no keyring is running: no program on this bus provides {NAME}"
+            ));
+        }
+    }
+    binding.read(progress)
+}
+
+fn read_from(
+    bus: &Connection,
+    owner: &str,
+    progress: &mut dyn FnMut(Progress<'_>),
+) -> Result<Source, String> {
+    let provider = described(bus, owner);
     if provider.ours() {
         return Err(format!(
             "the keyring on this bus is vaultd itself ({}), there is nothing to import",
             provider.name()
         ));
     }
-    let reader = Reader::open(bus)?;
+    let reader = Reader::open(bus, owner)?;
     let paths: Vec<OwnedObjectPath> = reader
         .property(ROOT, SERVICE, "Collections")
         .map_err(|why| format!("cannot list the keyring's collections: {why}"))?;
@@ -514,8 +557,6 @@ pub fn read_bus(
         .map_err(|err| format!("cannot connect to the message bus: {err}"))?;
     read(&bus, progress)
 }
-
-// --- from what was read to what the store takes ----------------------------
 
 /// Hashes fields so that no two different lists of fields give the same
 /// bytes.
@@ -630,6 +671,8 @@ impl Source {
                     created,
                     modified: time(item.modified).max(created),
                     // No program of this store wrote it.
+                    owner: None,
+                    creator: None,
                     written: None,
                 });
             }

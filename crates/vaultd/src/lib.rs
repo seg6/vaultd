@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod alarm;
+mod app_keys;
 pub mod audit;
 pub mod backup;
 pub mod consent;
@@ -12,6 +13,7 @@ pub mod error;
 pub mod events;
 pub mod grants;
 mod keys;
+mod lookups;
 pub mod owner;
 pub mod pkgdb;
 pub mod policy;

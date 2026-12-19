@@ -261,7 +261,7 @@ fn picture(daemon: &Daemon, password: &str) -> Picture {
             };
             items.push(Item {
                 id: item.id,
-                about: item.meta.expect("the owner sees what it stored"),
+                about: *item.meta.expect("the owner sees what it stored"),
                 secret: secret.secret.expose().to_vec(),
                 content_type: secret.content_type,
             });
@@ -458,7 +458,13 @@ fn a_backup_restores_a_store_item_for_item() {
     assert_eq!(picture(&target, "other"), original);
 
     // Both sides have it on record.
-    assert_eq!(audited(&mut client, "Export").len(), 1);
+    assert_eq!(
+        audited(&mut client, "Export")
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>(),
+        ["started", "ok"]
+    );
     let records = audited(&mut admin, "Import");
     assert_eq!(records.len(), 2);
     assert!(
@@ -736,6 +742,8 @@ fn an_item(label: &str, secret: Vec<u8>) -> BackupItem {
         content_type: "text/plain".into(),
         created: 1_700_000_000,
         modified: 1_700_000_500,
+        owner: None,
+        creator: None,
         written: None,
     }
 }
@@ -884,7 +892,7 @@ fn the_check_finds_what_was_damaged() {
     let (daemon, mut client) = a_store("check");
     let found = check(&mut client);
     assert!(found.ok, "{:?}", found.problems);
-    assert_eq!(found.format, 2);
+    assert_eq!(found.format, 3);
     assert_eq!((found.collections, found.items, found.grants), (2, 7, 7));
     assert!(found.audit_records >= 10);
     // Looking leaves no trace: the same again.
@@ -979,4 +987,184 @@ fn the_check_finds_what_was_damaged() {
         "{found:?}"
     );
     assert_eq!(found.len(), 5, "{found:?}");
+}
+
+#[test]
+fn review_unlock_io_error_should_leave_store_locked() {
+    let (d, mut a, _) = Daemon::initialised("reviewunlock", "pw");
+    a.call(Call::Lock).unwrap();
+    let db = d.database();
+    db.execute_batch("CREATE TRIGGER offline BEFORE INSERT ON aliases BEGIN SELECT RAISE(ABORT,'write failure'); END;").unwrap();
+    let failed = a.call(Call::Unlock(Unlock {
+        credential: Credential::Password(Secret::from("pw")),
+    }));
+    assert!(failed.is_err());
+    let Reply::Status(s) = a.call(Call::Status).unwrap() else {
+        panic!()
+    };
+    assert_eq!(s.state, StoreState::Locked);
+}
+
+#[test]
+fn review_after_restore_without_permissions_new_approval_works() {
+    let (d, mut a, _) = Daemon::initialised("reviewsource", "pw");
+    for i in 0..5 {
+        add(
+            &mut a,
+            "default",
+            &format!("item{i}"),
+            Attrs::new(),
+            b"sample",
+        );
+    }
+    let id = add(&mut a, "default", "last", Attrs::new(), b"sample");
+    let file = d.file("copy");
+    export(&mut a, &file, Some("demo")).unwrap();
+    let (_target, mut b, _) = Daemon::initialised("reviewdest", "pw");
+    import(&mut b, &file, "demo", false).unwrap();
+    let reply = b
+        .call(Call::AddGrant(AddGrant {
+            exe: "/usr/bin/sleep".into(),
+            object: ObjectMatch::Item(id),
+            ops: Ops::READ,
+        }))
+        .unwrap();
+    let Reply::Grant(g) = reply else { panic!() };
+    let Reply::Item(item) = b.call(Call::GetItem(ById { id })).unwrap() else {
+        panic!()
+    };
+    let written = item.meta.unwrap().written.unwrap();
+    assert_ne!(g.subject, written.by);
+    assert!(
+        g.seq > written.at,
+        "new grant {} is not newer than restored item watermark {}",
+        g.seq,
+        written.at
+    );
+}
+
+#[test]
+fn review_failed_export_should_not_say_ok() {
+    let (d, mut a, _) = Daemon::initialised("reviewexport", "pw");
+    let _ = d.file("readonly");
+    let file = File::open(d.dir.join("readonly")).unwrap();
+    assert!(export(&mut a, &file, Some("demo")).is_err());
+    let events = audited(&mut a, "Export");
+    assert_eq!(
+        events
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>(),
+        ["started", "failed"]
+    );
+}
+
+#[test]
+fn safe_storage_binding_survives_an_encrypted_backup_and_reopen() {
+    let (source, mut a, _) = Daemon::initialised("app-source", "pw");
+    let marks = attrs(&[
+        ("xdg:schema", "chrome_libsecret_os_crypt_password_v1"),
+        ("application", "chromium"),
+    ]);
+    let id = add(&mut a, "default", "Safe Storage", marks.clone(), b"sample");
+    let file = source.file("copy");
+    export(&mut a, &file, Some("demo")).unwrap();
+    let (target, mut b, _) = Daemon::initialised("app-dest", "other");
+    import(&mut b, &file, "demo", true).unwrap();
+    let mut app = target.connect();
+    for locked in [false, true, false] {
+        let Reply::Items(found) = app
+            .call(Call::Search(Search {
+                attrs: marks.clone(),
+                collection: None,
+            }))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, id);
+        assert_eq!(
+            found[0].access,
+            if locked {
+                Access::Locked
+            } else {
+                Access::Granted
+            }
+        );
+        if locked {
+            b.call(Call::Unlock(Unlock {
+                credential: Credential::Password(Secret::from("other")),
+            }))
+            .unwrap();
+        } else {
+            let Reply::Secret(s) = app.call(Call::GetSecret(ById { id })).unwrap() else {
+                panic!()
+            };
+            assert_eq!(s.secret.expose(), b"sample");
+            b.call(Call::Lock).unwrap();
+        }
+    }
+}
+
+#[test]
+fn assigning_an_imported_key_preserves_unknown_provenance_and_refuses_duplicates() {
+    let (daemon, mut admin, default) = Daemon::initialised("unassigned", "pw");
+    let marks = attrs(&[
+        ("xdg:schema", "chrome_libsecret_os_crypt_password_v2"),
+        ("application", "chromium"),
+    ]);
+    let mut keys = vec![
+        an_item("one", b"old".to_vec()),
+        an_item("two", b"other".to_vec()),
+    ];
+    for key in &mut keys {
+        key.attrs = marks.clone();
+    }
+    let (one, two) = (keys[0].id, keys[1].id);
+    let mut previous = contents_of(default, keys);
+    previous.format = 1;
+    let backup = frame::encode(&previous).unwrap();
+    import_plain(&mut admin, &daemon, &backup).unwrap();
+    let mut app = daemon.connect();
+    let search = || {
+        Call::Search(Search {
+            attrs: marks.clone(),
+            collection: None,
+        })
+    };
+    assert!(matches!(app.call(search()),Ok(Reply::Items(v)) if v.is_empty()));
+    let bind = |id| {
+        Call::AddGrant(AddGrant {
+            exe: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            object: ObjectMatch::Item(id),
+            ops: Ops::READ,
+        })
+    };
+    let Reply::Grant(grant) = admin.call(bind(one)).unwrap() else {
+        panic!()
+    };
+    assert!(
+        matches!(admin.call(bind(two)),Err(ClientError::Server(e)) if e.code==ErrorCode::Exists)
+    );
+    let Reply::Items(items) = app.call(search()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(items.len(), 1);
+    let meta = items[0].meta.as_ref().unwrap();
+    assert_eq!(meta.owner.as_ref(), Some(&grant.subject));
+    assert!(meta.creator.is_none() && meta.written.is_none());
+    let Reply::Secret(old) = app.call(Call::GetSecret(ById { id: one })).unwrap() else {
+        panic!()
+    };
+    assert_eq!(old.secret.expose(), b"old");
+    admin
+        .call(Call::RevokeGrant(ById { id: grant.id }))
+        .unwrap();
+    assert!(
+        matches!(app.call(Call::GetSecret(ById{id:one})),Err(ClientError::Server(e)) if e.code==ErrorCode::NeedsConsent)
+    );
 }

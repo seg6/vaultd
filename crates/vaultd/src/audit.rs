@@ -21,9 +21,10 @@ use crate::vault::{Vault, now};
 /// Where journald takes records.
 pub const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 
+#[derive(Clone)]
 pub struct Audit {
     /// The socket records are copied to, and one to send them from.
-    journal: Option<(UnixDatagram, PathBuf)>,
+    journal: Option<(std::sync::Arc<UnixDatagram>, PathBuf)>,
 }
 
 fn chain(key: &Key, previous: &[u8], seq: u64, ts: i64, record: &[u8]) -> [u8; 32] {
@@ -58,7 +59,7 @@ impl Audit {
                 // records for one socket, and the next send would wait
                 // for room that may never come.
                 socket.set_nonblocking(true).ok()?;
-                Some((socket, to))
+                Some((std::sync::Arc::new(socket), to))
             }),
         }
     }
@@ -74,17 +75,16 @@ impl Audit {
             self.to_journal(record, None);
             return Ok(());
         };
-        let written = self.chain_append(vault, key, record, ts);
-        // The journal hears of every record, and is given the number only
-        // of one that is in the chain: a number the store never kept would
-        // read as a record cut from it.
-        let store = vault.store_name();
-        let numbered = match (&written, &store) {
-            (Ok(seq), Some(store)) => Some((store.as_str(), *seq)),
-            _ => None,
-        };
-        self.to_journal(record, numbered);
-        written.map(|_| ())
+        let seq = self.chain_append(vault, key, record, ts)?;
+        if self.journal.is_some() {
+            let store = vault.store_name();
+            let audit = self.clone();
+            let record = record.clone();
+            vault.db().after_commit(move || {
+                audit.to_journal(&record, store.as_deref().map(|name| (name, seq)));
+            });
+        }
+        Ok(())
     }
 
     fn chain_append(&self, vault: &Vault, key: &Key, record: &AuditRecord, ts: i64) -> Result<u64> {
@@ -102,6 +102,47 @@ impl Audit {
             record: bytes.to_vec(),
         })?;
         Ok(seq)
+    }
+
+    pub fn page(
+        &self,
+        vault: &Vault,
+        query: vaultd_proto::AuditQuery,
+    ) -> Result<vaultd_proto::AuditPage> {
+        let pruned_through = base(vault)?.0;
+        let through = match query.through {
+            Some(high) => high,
+            None => vault.db().audit_last()?.map_or(pruned_through, |r| r.seq),
+        };
+        let rows = vault.db().audit_range(query.after, through)?;
+        let mut page = vaultd_proto::AuditPage {
+            pruned_through,
+            through,
+            entries: Vec::new(),
+            unreadable: Vec::new(),
+            next: None,
+        };
+        let mut previous = query.after;
+        let mut size = 0;
+        for (index, row) in rows.into_iter().enumerate() {
+            if index == 128 || (index > 0 && size + row.record.len() > vaultd_proto::MAX_REPLY / 4)
+            {
+                page.next = Some(previous);
+                break;
+            }
+            previous = row.seq;
+            size += row.record.len();
+            match decode(&row.record) {
+                Ok(record) => page.entries.push(AuditEntry {
+                    seq: row.seq,
+                    ts: row.ts,
+                    record,
+                    labels: BTreeMap::new(),
+                }),
+                Err(_) => page.unreadable.push(row.seq),
+            }
+        }
+        Ok(page)
     }
 
     pub fn tail(&self, vault: &Vault, count: u32) -> Result<Vec<AuditEntry>> {
@@ -165,30 +206,31 @@ impl Audit {
         };
         let mut start = last_old.seq.to_le_bytes().to_vec();
         start.extend_from_slice(&last_old.mac);
-        let removed = vault.db().transaction(|db| {
+        vault.db().transaction(|db| {
             db.meta_set(BASE, &start)?;
-            db.audit_delete_through(last_old.seq)
-        })?;
-        let mut record = AuditRecord {
-            event: "AuditPrune".into(),
-            outcome: "ok".into(),
-            subject: None,
-            channel: None,
-            items: Vec::new(),
-            collection: None,
-            op: None,
-            level: None,
-            grant: None,
-            detail: None,
-            notify: false,
-        };
-        record.detail = Some(format!(
-            "records {} to {}",
-            last_old.seq.saturating_sub(removed) + 1,
-            last_old.seq
-        ));
-        self.append(vault, &record)?;
-        Ok(removed)
+            let removed = db.audit_delete_through(last_old.seq)?;
+            let mut record = AuditRecord {
+                portal: None,
+                event: "AuditPrune".into(),
+                outcome: "ok".into(),
+                subject: None,
+                channel: None,
+                items: Vec::new(),
+                collection: None,
+                op: None,
+                level: None,
+                grant: None,
+                detail: None,
+                notify: false,
+            };
+            record.detail = Some(format!(
+                "records {} to {}",
+                last_old.seq.saturating_sub(removed) + 1,
+                last_old.seq
+            ));
+            self.append(vault, &record)?;
+            Ok(removed)
+        })
     }
 
     /// Sends a copy to the journal. `numbered` is the store and the
@@ -255,6 +297,7 @@ mod tests {
 
     fn record(event: &str) -> AuditRecord {
         AuditRecord {
+            portal: None,
             event: event.into(),
             outcome: "released".into(),
             subject: None,
@@ -357,6 +400,45 @@ mod tests {
     }
 
     #[test]
+    fn history_pages_are_pinned_across_appends_and_report_damage() {
+        let (dir, vault, _, _) = new_vault("audit-pages");
+        let audit = Audit::new(None);
+        let sample = record("GetSecret");
+        for _ in 0..10_010 {
+            audit.append(&vault, &sample).unwrap();
+        }
+        let raw = Connection::open(dir.0.join("store.db")).unwrap();
+        raw.execute("UPDATE audit SET record=x'ff' WHERE seq=141", [])
+            .unwrap();
+        let mut after = 0;
+        let mut through = None;
+        let mut bad = Vec::new();
+        let mut count = 0;
+        loop {
+            let page = audit
+                .page(&vault, vaultd_proto::AuditQuery { after, through })
+                .unwrap();
+            if through.is_none() {
+                through = Some(page.through);
+                audit.append(&vault, &sample).unwrap();
+            }
+            assert_eq!(page.through, 10_010);
+            bad.extend(page.unreadable);
+            assert!(
+                page.entries
+                    .iter()
+                    .all(|e| e.seq > after && e.seq <= page.through)
+            );
+            count += page.entries.len();
+            let Some(next) = page.next else { break };
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(count, 10_009);
+        assert_eq!(bad, [141]);
+    }
+
+    #[test]
     fn the_chain_notices_edits_and_gaps() {
         let (dir, mut vault, _code, _default) = new_vault("audit");
         let audit = Audit::new(None);
@@ -437,5 +519,41 @@ mod tests {
         assert!(verdict.ok, "{verdict:?}");
         let tail = audit.tail(&vault, 10).unwrap();
         assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [4, 5]);
+    }
+
+    #[test]
+    fn review_clock_correction_keeps_recent_entries() {
+        let (_dir, vault, _, _) = new_vault("review-prune");
+        let audit = Audit::new(None);
+        let day = 86400;
+        for age in [400, 1, 399, 2] {
+            audit
+                .append_at(&vault, &record("GetSecret"), now() - day * age)
+                .unwrap();
+        }
+        let count = audit.prune(&vault, 365 * day).unwrap();
+        assert_eq!(count, 1);
+        assert!(audit.verify(&vault).unwrap().ok);
+        assert_eq!(audit.tail(&vault, 10).unwrap()[0].seq, 2);
+    }
+
+    #[test]
+    fn review_journal_does_not_number_uncommitted_events() {
+        let (dir, vault, _, _) = new_vault("review-rollback");
+        let path = dir.0.join("journal");
+        let j = UnixDatagram::bind(&path).unwrap();
+        j.set_nonblocking(true).unwrap();
+        let audit = Audit::new(Some(path));
+        let result = vault.db().transaction(|_| {
+            audit.append(&vault, &record("GetSecret"))?;
+            Err::<(), _>(crate::error::Error::invalid("rollback"))
+        });
+        assert!(result.is_err());
+        assert_eq!(audit.verify(&vault).unwrap().records, 0);
+        let mut buf = [0u8; 4096];
+        if let Ok(n) = j.recv(&mut buf) {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(!text.contains("VAULTD_SEQ="), "{text}");
+        }
     }
 }

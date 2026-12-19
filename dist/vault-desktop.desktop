@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vault Desktop
+GenericName=Password and Secret Manager
+Comment=Manage secrets and application access with vaultd
+Keywords=vaultd;vault-desktop;password;keyring;credentials;secrets;YubiKey;
+TryExec=vault-desktop
+Exec=vault-desktop
+Icon=vault-desktop
+Terminal=false
+Categories=System;Security;
+StartupWMClass=vault-desktop

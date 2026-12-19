@@ -1329,7 +1329,6 @@ fn a_yes_covers_what_the_prompt_listed_and_nothing_that_came_up_since() {
     assert_eq!(read(&mut client, first), Err(ErrorCode::NeedsConsent));
 }
 
-// --- a prompt that connects by itself ------------------------------------------
 //
 // A core that runs as a user of its own cannot start a prompt on the
 // owner's display. It says that one is wanted, and the prompt the front
