@@ -18,7 +18,7 @@ The same prompt can also take over from your desktop's polkit agent, so
 
 - Secret Service, the secret portal and KWallet. Browsers, git, `gh`, mail
   clients and Flatpak apps work unmodified.
-- [Application ownership and activity](docs/application-experience.md) in `vaultctl apps`.
+- [Application ownership and activity](docs/application-experience.md) in `vaultctl app list`.
 - [Personal secrets](docs/guide.md#connect-a-personal-secret) in `vault-desktop`.
   Manage passwords, API tokens and secure notes. See the lookup an app
   actually makes and decide whether it may read a particular item.
@@ -44,9 +44,9 @@ Packages for Debian 13, Ubuntu 26.04, Fedora and Arch are on the
 [releases page](https://github.com/seg6/vaultd/releases):
 
 ```sh
-sudo apt install ./vaultd_0.3.0-1_debian13_amd64.deb
-sudo dnf install ./vaultd-0.3.0-1.fc45.x86_64.rpm
-sudo pacman -U vaultd-0.3.0-1-x86_64.pkg.tar.zst
+sudo apt install ./vaultd_0.4.0-1_debian13_amd64.deb
+sudo dnf install ./vaultd-0.4.0-1.fc45.x86_64.rpm
+sudo pacman -U vaultd-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
 From source (Rust 1.97, PAM, libfido2, libudev and libxkbcommon headers):

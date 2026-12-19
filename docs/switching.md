@@ -197,7 +197,7 @@ vaultctl grant list
 vaultctl grant revoke 3f9a…
 ```
 
-`grant list` shows permissions issued. See `vaultctl apps item ITEM` for ownership and grant limits. `grant revoke` takes one
+`grant list` shows permissions issued. See `vaultctl app item ITEM` for ownership and grant limits. `grant revoke` takes one
 back.
 
 ## How a keyring gets started

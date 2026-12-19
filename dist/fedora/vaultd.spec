@@ -3,8 +3,8 @@
 %global debug_package %{nil}
 
 Name:           vaultd
-Version:        0.4.0~dev.1
-%global upstream_version 0.4.0-dev.1
+Version:        0.4.0
+%global upstream_version 0.4.0
 Release:        1%{?dist}
 Summary:        A secret store for the desktop that knows which program is asking
 License:        MIT
@@ -130,8 +130,8 @@ fi
 %{_datadir}/fish/vendor_completions.d/vaultctl.fish
 
 %changelog
-* Sat Dec 19 2026 seg6 <hi@seg6.space> - 0.4.0~dev.1-1
-- Development snapshot with store format 3 and protocol 6.
+* Sun Dec 20 2026 seg6 <hi@seg6.space> - 0.4.0-1
+- Vault Desktop, application ownership, store format 3 and protocol 8.
 
 * Fri Dec 11 2026 seg6 <hi@seg6.space> - 0.3.0-1
 - Store format 2: an item is its last writer's. Polkit prompt, audit

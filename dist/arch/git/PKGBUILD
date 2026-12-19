@@ -6,7 +6,7 @@
 #     cd dist/arch/git && makepkg -si
 
 pkgname=vaultd-git
-pkgver=0.4.0dev1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="A secret store for the desktop that knows which program is asking"
 arch=('x86_64' 'aarch64')

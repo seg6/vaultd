@@ -2068,7 +2068,7 @@ for that.
 | Request | Command | What it leaves behind |
 |---|---|---|
 | `AddGrant` | `vaultctl grant add` | a standing grant for a program named by path |
-| `ApproveUpdate` | `vaultctl apps approve-update` | a private key assigned to a reviewed build |
+| `ApproveUpdate` | `vaultctl app approve-update` | a private key assigned to a reviewed build |
 | `KeyAdd`, `KeyRemove`, `SetKeyConsent` | `vaultctl key add`, `rm`, `consent` | security keys and consent mode |
 | `SetPolicy` | `vaultctl policy set` | a changed policy |
 | `Export` | `vaultctl export`, encrypted or with `--plain` | a copy of the store, SSH keys included |

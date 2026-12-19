@@ -19,12 +19,13 @@ This tree uses store format 3, backup contents format 2 and core protocol
 version 8. Upgrade the daemon and clients together. The standard upgrade
 backs up an earlier database before changing its format number. It leaves
 existing rows intact. A last writer alone cannot prove ownership, so
-older private keys remain unassigned. Review them with `vaultctl apps`
+older private keys remain unassigned. Use `vaultctl item list --all` to find
+their IDs and `vaultctl app item ITEM` to review ownership
 before launching applications that rely on them. To assign a known key,
 use `vaultctl item assign ITEM --exe PATH` with the
 appropriate system-mode privileges. No secrets are copied between apps.
 
-Protocol 7 adds the actual admin capability, observation of the portal bus
+Protocol 7 added the actual admin capability, observation of the portal bus
 owner, metadata-only permission previews, report revisions, reviewed item
 grants and bounded audit pages. Older entries lack verified portal evidence.
 Existing store and backup formats remain readable. Replace scripts that

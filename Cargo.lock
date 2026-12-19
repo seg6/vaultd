@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "docker-credential-vaultd"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "git-credential-vaultd"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "vaultd",
  "vaultd-proto",
@@ -2734,14 +2734,14 @@ dependencies = [
 
 [[package]]
 name = "pam-asker"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "pam-vaultd"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "pam-asker",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "vault-desktop"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "eframe",
  "image",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "vault-polkit-agent"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "vaultd-proto",
@@ -4046,7 +4046,7 @@ dependencies = [
 
 [[package]]
 name = "vault-prompt"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "accesskit_unix",
  "eframe",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "vault-session"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "aes",
  "cbc",
@@ -4088,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "vault-token"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "vaultd-proto",
@@ -4097,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "vaultctl"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "vaultd"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4138,7 +4138,7 @@ dependencies = [
 
 [[package]]
 name = "vaultd-proto"
-version = "0.4.0-dev.1"
+version = "0.4.0"
 dependencies = [
  "ciborium",
  "libc",

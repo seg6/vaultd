@@ -5,32 +5,53 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
-## Unreleased
+## 0.4.0 - 2026-12-20
 
-- The desktop and vaultctl share application grouping and permission evidence.
-  Portal requests retain both the reported client ID and the original caller.
-  Access previews use daemon policy without reading a secret.
-- Desktop sessions now expire on inactivity, screen lock or suspend. Sensitive
-  actions use separate verification. Settings are saved in the vault.
-- Vault Desktop prefers a connected security key for sign-in and approvals.
-  Scrollbars stay at the edges of panes and clear of dialog controls.
-- Added personal secret creation, replacement, lookup connections, reviewed
-  key assignment, filtered audit history, JSON queries and local noun defaults.
-- Breaking CLI changes. Recovery codes require a terminal or a separate
-  `--recovery-fd`. Use `item reveal` for terminal display. Plain `unlock` is
-  silent on an open vault. Human reports and diagnostics have changed.
-  Update scripts before deploying protocol 8.
+Vault Desktop lets you create passwords, API tokens and secure notes, then
+connect them to an application's actual lookup. Vaultd now tracks which
+application owns a private key, even when two programs use the same label.
 
-- Added application ownership, personal credentials and exact lookup connections
-  in vault-desktop. Browser Safe Storage keys are scoped to their owners on
-  Secret Service and on recognized KWallet folder and key pairs.
-- This development build uses store format 3, backup contents format 2 and
-  core protocol 8. Upgrade clients and services together. Review unassigned
-  keys with `vaultctl apps`.
-- Fixed KWallet folder deletion, failed lookup changes, integrity checks,
-  setup undo and portal edits during import. Imports use the backup size limit.
-- Added revision-checked helper changes, atomic registry replacement and
-  paged inventory reads. System mode keeps the source through activation.
+### Upgrading from 0.3
+
+- Upgrade the daemon, session service and clients together. Protocol 8
+  requires matching binaries. Close Vault Desktop before upgrading.
+  Restarting the daemon locks the vault.
+- In user mode, run `systemctl --user restart vaultd.service vault-session.service`.
+  In system mode, run `sudo systemctl restart "vaultd@$(id -u).service"`
+  and then `systemctl --user restart vault-session.service`. Run
+  `vaultctl doctor` to check the installation.
+- The first open upgrades the store to format 3 and keeps a copy of the
+  previous database. Older releases cannot open the upgraded store.
+  Backups now use contents format 2 to preserve ownership.
+- Before launching apps that depend on existing private keys, review
+  keys with `vaultctl item list --all` and `vaultctl app item ITEM`.
+  Assign a key only if you know the original executable, using
+  `vaultctl item assign ITEM --exe PATH`. In system mode, use
+  `sudo vaultctl --owner "$USER" item assign ITEM --exe PATH`.
+- Update scripts that parse human-readable output. Use `--json` on
+  supported reads. Recovery codes require a terminal or a separate
+  `--recovery-fd`. Use `vaultctl item reveal` to display a secret on
+  the terminal. Unlocking an open vault is silent.
+
+### Added
+
+- Vault Desktop and `vaultctl` group applications, show permission sources
+  and preview access without reading the secret. Portal activity records
+  both the broker and the client ID it reports.
+- Chromium Safe Storage keys are scoped to their owners through Secret
+  Service and recognized KWallet folder and key pairs.
+- Desktop sessions lock after inactivity, screen lock or suspend. Settings
+  control the idle timeout and verification for sensitive actions. A
+  connected security key is preferred for sign-in and approvals.
+- The CLI supports personal credentials, lookup connections, reviewed key
+  assignment and filtered audit history.
+
+### Fixed
+
+- Corrected KWallet folder deletion, rollback of failed lookup changes,
+  integrity checks, setup undo and portal edits during import.
+- System-mode switching keeps the source store until activation succeeds.
+  Inventory reads are paged and helper updates check for concurrent edits.
 
 ## 0.3.0 - 2026-12-11
 

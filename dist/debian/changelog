@@ -1,8 +1,8 @@
-vaultd (0.4.0~dev.1-1) UNRELEASED; urgency=medium
+vaultd (0.4.0-1) unstable; urgency=medium
 
-  * Development build with application ownership, vault-desktop and protocol 6.
+  * Vault Desktop, application ownership, store format 3 and protocol 8.
 
- -- seg6 <hi@seg6.space>  Sat, 19 Dec 2026 00:00:00 +0000
+ -- seg6 <hi@seg6.space>  Sun, 20 Dec 2026 00:39:00 +0100
 
 vaultd (0.3.0-1) unstable; urgency=medium
 
