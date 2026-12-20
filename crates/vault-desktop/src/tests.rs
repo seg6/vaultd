@@ -53,10 +53,7 @@ fn disposable_gh_demo() {
     screen.paint(vec![egui::Event::Text("gh".into())]);
     screen.click("Detect lookup");
     assert!(!request().status.success());
-    screen.app.poll();
-    screen.click("Review connection");
-    screen.click("Connect");
-    screen.approve("demo");
+    screen.connect_observed("demo");
     let result = request();
     assert!(result.status.success());
     assert!(result.stdout == b"sample-only\n");
@@ -94,10 +91,7 @@ fn disposable_gh_demo() {
     let retry = screen.paint(vec![]);
     assert!(retry.iter().any(|t| t.0 == "Waiting for a read"));
     assert!(!retry.iter().any(|t| t.0 == "Secret released"));
-    screen.click("Manage connection");
-    screen.click("Disconnect");
-    screen.click("Disconnect");
-    screen.approve("demo");
+    screen.disconnect("demo");
     assert!(!request().status.success());
     screen.click("Security");
     screen.click("Lock vault");
@@ -225,6 +219,33 @@ impl Screen {
         }
     }
 
+    fn connect_observed(&mut self, password: &str) {
+        self.app.poll();
+        // A digest or a long executable path can push the actions below
+        // the fold. "Connect" is also a step label above the button.
+        self.scroll_dialog();
+        self.click("Review connection");
+        assert!(matches!(
+            self.ws().dialog,
+            Some(Dialog::Flow(Flow {
+                step: Step::Review { .. },
+                ..
+            }))
+        ));
+        self.scroll_dialog();
+        self.click("Connect");
+        self.approve(password);
+    }
+
+    fn disconnect(&mut self, password: &str) {
+        self.click("Manage connection");
+        self.scroll_dialog();
+        self.click("Disconnect");
+        self.click("Disconnect");
+        self.approve(password);
+        assert!(self.ws().data.lookups.connections.is_empty());
+    }
+
     fn approve(&mut self, password: &str) {
         self.settle();
         assert!(self.ws().approval.is_some());
@@ -286,19 +307,7 @@ fn desktop_creates_connects_and_observes_a_release() {
     assert!(
         matches!(relay.call_with_fd(search(), Some(pid.as_fd())).unwrap(), Reply::Items(v) if v.is_empty())
     );
-    screen.app.poll();
-    screen.scroll_dialog();
-    screen.click("Review connection");
-    assert!(matches!(
-        screen.ws().dialog,
-        Some(Dialog::Flow(Flow {
-            step: Step::Review { .. },
-            ..
-        }))
-    ));
-    screen.scroll_dialog();
-    screen.click("Connect");
-    screen.approve("pw");
+    screen.connect_observed("pw");
     let Reply::Items(items) = relay.call_with_fd(search(), Some(pid.as_fd())).unwrap() else {
         panic!()
     };
@@ -317,12 +326,7 @@ fn desktop_creates_connects_and_observes_a_release() {
     assert!(labels.iter().any(|t| t.0 == "Secret released"));
     assert!(matches!(screen.ws().dialog, Some(Dialog::Connection(_))));
     assert!(!labels.iter().any(|t| t.0.contains("only-public-test-data")));
-    screen.click("Manage connection");
-    screen.scroll_dialog();
-    screen.click("Disconnect");
-    screen.click("Disconnect");
-    screen.approve("pw");
-    assert!(screen.ws().data.lookups.connections.is_empty());
+    screen.disconnect("pw");
     screen.click("My secrets");
     screen.click("Edit");
     screen.form().secret.push("replacement-test-data");
