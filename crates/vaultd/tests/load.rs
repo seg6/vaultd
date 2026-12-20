@@ -77,6 +77,16 @@ impl Drop for Daemon {
     }
 }
 
+// Bulk setup can outlast the initial proof on a busy runner. Authenticate
+// on the same connection just before exercising the protected inventory.
+fn authenticate(client: &mut Client) {
+    client
+        .call(Call::Authenticate(Authenticate {
+            password: Secret::from("pw"),
+        }))
+        .unwrap();
+}
+
 fn add(client: &mut Client, label: &str, attrs: &[(&str, &str)], secret: &str) -> Id {
     let attrs = attrs
         .iter()
@@ -284,6 +294,7 @@ fn a_list_too_long_to_send_is_a_refusal_and_the_connection_goes_on() {
     };
     assert_eq!(told.code, ErrorCode::Invalid);
     assert!(told.msg.contains("too long to send"), "{told:?}");
+    authenticate(&mut owner);
     assert_eq!(owner.inventory().unwrap().unwrap().len(), many);
     // The same connection, and another program's, carry on.
     assert!(answered(&mut owner) < AT_ONCE);
@@ -539,6 +550,7 @@ fn status_during_paged_inventory() {
     let mut observer = daemon.connect();
     let target = search(&mut owner, "username", "1")[0].id;
     let mut locker = daemon.connect();
+    authenticate(&mut owner);
     println!("idle status {:?}", answered(&mut observer));
     let scan = thread::spawn(move || {
         let start = Instant::now();
