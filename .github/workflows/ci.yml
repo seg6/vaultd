@@ -18,8 +18,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Incremental state is large and of no use to a build that starts from
-  # a cache of the dependencies.
+  # Keep the release profile unchanged. Development builds use Cargo's
+  # default incremental mode for local crates.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
@@ -64,6 +64,10 @@ jobs:
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/workspace-cache
+        env:
+          RUSTUP_HOME: /home/ci/.rustup
+          CARGO_HOME: /home/ci/.cargo
       - name: Give the cache to the user
         run: |
           mkdir -p target fuzz/target
@@ -73,7 +77,7 @@ jobs:
           runuser -u ci -- sh dist/check-release.sh
           runuser -u ci -- sh tests/store-copy.sh
       - name: Format and lint both Rust workspaces
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && sh dist/check-rust.sh'
+        run: runuser -u ci -- env -u CARGO_INCREMENTAL sh -c '. ~/.cargo/env && sh dist/check-rust.sh'
       # The prompt is shown in a sway of the tests' own, without a screen
       # and drawn by the processor. Without sway those tests would pass
       # unrun, so here they are told not to, and the same for git. The
@@ -83,7 +87,7 @@ jobs:
         # test uses this setting, with a temporary profile and local page.
         env:
           VAULTD_TEST_CHROMIUM_NO_SANDBOX: "1"
-        run: runuser -u ci -- sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 VAULTD_REQUIRE_INTEGRATIONS=1 cargo test --workspace --locked'
+        run: runuser -u ci -- env -u CARGO_INCREMENTAL sh -c '. ~/.cargo/env && VAULTD_REQUIRE_SWAY=1 VAULTD_REQUIRE_GIT=1 VAULTD_REQUIRE_INTEGRATIONS=1 cargo test --workspace --locked'
       - name: Verify the desktop token flow with GitHub CLI
         run: |
           runuser -u ci -- sh -c '. ~/.cargo/env && cargo build --release --locked && python3 tests/try-desktop.py --check'
@@ -112,6 +116,7 @@ jobs:
         with:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/workspace-cache
       # As the packages build it, and with what that is for looked at:
       # no path of the machine it was built on in what gets installed.
       - name: Build
@@ -132,7 +137,7 @@ jobs:
       - name: Let users make namespaces as Flatpak does
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: The core as a user of its own
-        run: VAULTD_SYSTEM_TESTS=sudo VAULTD_REQUIRE_SYSTEM=1 cargo test --locked -p vaultd --test system
+        run: VAULTD_SYSTEM_TESTS=sudo VAULTD_REQUIRE_SYSTEM=1 env -u CARGO_INCREMENTAL cargo test --locked -p vaultd --test system
       - name: Install
         run: |
           sudo PAMDIR=/usr/lib/x86_64-linux-gnu/security dist/install.sh
