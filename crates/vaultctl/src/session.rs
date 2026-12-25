@@ -68,7 +68,7 @@ impl Failure {
         Self::with_kind(msg.into(), FailureKind::Usage)
     }
 
-    fn approval() -> Self {
+    pub(super) fn approval() -> Self {
         Self::with_kind("Vault approval required.".into(), FailureKind::Approval)
     }
 
@@ -83,6 +83,16 @@ impl Failure {
 
 impl From<ClientError> for Failure {
     fn from(err: ClientError) -> Self {
+        if let ClientError::Io(io) = &err
+            && matches!(
+                io.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+        {
+            return Failure::new("vaultd disconnected. Check the current state before retrying");
+        }
         let kind = match &err {
             ClientError::Server(body) => FailureKind::Server(body.code),
             _ => FailureKind::Operation,
@@ -98,6 +108,7 @@ impl From<io::Error> for Failure {
 }
 
 pub struct Session {
+    pub(crate) socket: std::path::PathBuf,
     client: Client,
     pub custom_target: bool,
     pub purpose: &'static str,
@@ -214,6 +225,7 @@ impl Session {
             Err(other) => return Err(other.into()),
         };
         Ok(Some(Session {
+            socket: socket.to_owned(),
             client,
             custom_target: true,
             purpose: "approve this operation",
@@ -406,6 +418,31 @@ impl Session {
         Ok(self.client.call(call)?)
     }
 
+    /// The PAM helper runs under one deadline. Each retry requests a fresh
+    /// assertion. Missing devices, PIN requests and server errors end the run.
+    pub fn pam_key_auth(&mut self, verify_only: bool, polkit: bool) -> Result<()> {
+        if polkit {
+            self.call(Call::BeginPolkit)?;
+        }
+        let mut attempts = vaultd_proto::token::KeyAttempts::default();
+        loop {
+            let call = if verify_only {
+                Call::KeyVerify
+            } else {
+                Call::KeyAuth
+            };
+            match self.client.call(call) {
+                Ok(Reply::Done) => return Ok(()),
+                Ok(other) => return Err(vaultd_proto::client::unexpected(&other).into()),
+                Err(ClientError::Server(ErrorBody {
+                    token: Some(ref why @ (TokenError::NoMatch | TokenError::NoTouch)),
+                    ..
+                })) if !attempts.fallback(why) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     /// Unlocks with a credential, which also presents it on this connection.
     pub fn unlock(&mut self, credential: Credential) -> Result<()> {
         self.call(Call::Unlock(Unlock { credential }))?;
@@ -417,10 +454,14 @@ impl Session {
     /// most once per run. Where the store takes a security key for consent,
     /// the password only unlocks it, and a touch is asked for after.
     pub fn elevate(&mut self) -> Result<()> {
-        self.authenticate(false)
+        self.authenticate(false, None)
     }
 
-    fn authenticate(&mut self, require_password: bool) -> Result<()> {
+    pub fn approve_with(&mut self, device: Option<&str>) -> Result<()> {
+        self.authenticate(false, device)
+    }
+
+    fn authenticate(&mut self, require_password: bool, device: Option<&str>) -> Result<()> {
         if self.elevated && (!require_password || self.presented.is_some()) {
             return Ok(());
         }
@@ -432,7 +473,7 @@ impl Session {
             return Err(Failure::new("vault is not initialized. Run vaultctl init"));
         }
         if !require_password && status.state == StoreState::Unlocked && status.touch {
-            self.touch_key()?;
+            self.verify_key(device)?;
             return Ok(());
         }
         let password = self.password(if status.state == StoreState::Locked {
@@ -452,7 +493,7 @@ impl Session {
                 if let Reply::Status(status) = self.call(Call::Status)?
                     && status.touch
                 {
-                    self.touch_key()?;
+                    self.verify_key(device)?;
                 }
             }
             Err(ClientError::Server(body))
@@ -463,7 +504,7 @@ impl Session {
                 if require_password {
                     self.unlock(Credential::Password(copy(&password)))?;
                 }
-                self.touch_key()?;
+                self.verify_key(device)?;
                 if !require_password {
                     return Ok(());
                 }
@@ -514,7 +555,12 @@ impl Session {
                     token: Some(TokenError::NoMatch),
                     ..
                 })) if attempt < 3 && self.password_fd.is_none() => {
-                    crate::interaction::confirm("Verification failed. Try again?")?;
+                    let message = if say.contains("(Fingerprint)") {
+                        "Fingerprint not recognized. Try again?"
+                    } else {
+                        "Verification failed. Try again?"
+                    };
+                    crate::interaction::confirm(message)?;
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -524,9 +570,29 @@ impl Session {
 
     /// Proves presence with a touch of one of the store's keys.
     pub fn touch_key(&mut self) -> Result<KeyInfo> {
+        self.verify_key(None)
+    }
+
+    pub fn verify_key(&mut self, device: Option<&str>) -> Result<KeyInfo> {
+        let (selected, target) = crate::keys::approval_target(self, device)?;
+        let device = selected.as_deref();
+        let prompt = if target.starts_with("nod (") {
+            format!("Approve in nod to {}.", self.purpose)
+        } else {
+            format!("Use {target} to {}.", self.purpose)
+        };
         let key = self.with_key(
-            &format!("Touch your security key to {}.", self.purpose),
-            |pin| Call::AuthenticateKey(AuthenticateKey { pin }),
+            &prompt,
+            |pin| {
+                let auth = AuthenticateKey { pin };
+                match device {
+                    Some(device) => Call::AuthenticateKeyOn {
+                        device: device.into(),
+                        auth,
+                    },
+                    None => Call::AuthenticateKey(auth),
+                }
+            },
             |reply| match reply {
                 Reply::Key(key) => Some(key),
                 _ => None,
@@ -537,12 +603,16 @@ impl Session {
     }
 
     /// Unlocks with a touch of one of the store's keys.
-    pub fn unlock_key(&mut self) -> Result<()> {
+    pub fn unlock_key(&mut self, device: Option<&str>) -> Result<()> {
+        let (selected, target) = crate::keys::approval_target(self, device)?;
         self.with_key(
-            "Touch your security key to unlock the vault.",
+            &format!("Use {target} to unlock the vault."),
             |pin| {
                 Call::Unlock(Unlock {
-                    credential: Credential::Key(KeyPin { pin }),
+                    credential: Credential::Key(KeyPin {
+                        pin,
+                        device: selected.clone(),
+                    }),
                 })
             },
             |reply| matches!(reply, Reply::Done).then_some(()),
@@ -564,7 +634,7 @@ impl Session {
 
     /// The store password, asking for it if it was not presented yet.
     pub fn store_password(&mut self) -> Result<Secret> {
-        self.authenticate(true)?;
+        self.authenticate(true, None)?;
         self.presented
             .as_ref()
             .map(copy)

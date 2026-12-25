@@ -32,12 +32,14 @@ const UV: u8 = 0x04;
 const ASK_MAX: Duration = Duration::from_secs(120);
 
 /// What a key is doing while the core waits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     /// No key is plugged in.
     Insert,
     /// A key waits for a touch or a fingerprint.
     Touch,
+    Choices(vaultd_proto::token::KeyChoices),
+    Using(vaultd_proto::token::KeyKind),
 }
 
 /// Asks a key.
@@ -84,14 +86,41 @@ impl Tokens {
         }
     }
 
+    pub fn candidates(&self) -> Result<Vec<vaultd_proto::token::DeviceInfo>, TokenError> {
+        self.inventory(TokenRequest::Candidates)
+    }
+
+    pub fn devices(&self) -> Result<Vec<vaultd_proto::token::DeviceInfo>, TokenError> {
+        self.inventory(TokenRequest::Devices)
+    }
+
+    fn inventory(
+        &self,
+        request: TokenRequest,
+    ) -> Result<Vec<vaultd_proto::token::DeviceInfo>, TokenError> {
+        match self.ask(request, &mut |_| {}, &|| false)? {
+            TokenEvent::Devices(devices) => Ok(devices),
+            TokenEvent::Failed(why) => Err(why),
+            _ => Err(TokenError::Other("vault-token answered out of turn".into())),
+        }
+    }
+
     pub fn enroll(
         &self,
         request: TokenRequest,
         progress: &mut dyn FnMut(Progress),
         stop: &dyn Fn() -> bool,
-    ) -> Result<Enrolled, TokenError> {
+    ) -> Result<(Enrolled, Asserted), TokenError> {
         match self.ask(request, progress, stop)? {
-            TokenEvent::Enrolled(enrolled) => Ok(enrolled),
+            TokenEvent::Registered { enrolled, proof } => Ok((enrolled, proof)),
+            TokenEvent::Failed(why) => Err(why),
+            _ => Err(TokenError::Other("vault-token answered out of turn".into())),
+        }
+    }
+
+    pub fn probe(&self) -> Result<(), TokenError> {
+        match self.ask(TokenRequest::Probe, &mut |_| {}, &|| false)? {
+            TokenEvent::Ready => Ok(()),
             TokenEvent::Failed(why) => Err(why),
             _ => Err(TokenError::Other("vault-token answered out of turn".into())),
         }
@@ -211,10 +240,29 @@ fn ask_program(
     frame::send(ours.as_fd(), &payload, None).map_err(failed)?;
     let deadline = Instant::now() + ASK_MAX;
     loop {
-        if stop() || Instant::now() >= deadline {
-            return Err(TokenError::NoTouch);
+        let cancelled = stop();
+        if cancelled || Instant::now() >= deadline {
+            // Interrupt HID polling so the helper can cancel the device
+            // before closing it. Reaped still bounds unresponsive helpers.
+            // SAFETY: this child has not yet been waited on, so its PID
+            // cannot have been reused.
+            unsafe {
+                libc::kill(child.0.id() as libc::pid_t, libc::SIGUSR1);
+            }
+            let until = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < until {
+                if child.0.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return Err(if cancelled {
+                TokenError::Cancelled
+            } else {
+                TokenError::NoTouch
+            });
         }
-        if !readable(&ours, Duration::from_millis(200)).map_err(failed)? {
+        if !readable(&ours, Duration::from_millis(60)).map_err(failed)? {
             continue;
         }
         let Some(frame) = frame::recv(ours.as_fd()).map_err(failed)? else {
@@ -226,6 +274,8 @@ fn ask_program(
         match frame::decode::<TokenEvent>(&frame.payload).map_err(failed)? {
             TokenEvent::Insert => progress(Progress::Insert),
             TokenEvent::Touch => progress(Progress::Touch),
+            TokenEvent::Choices(choices) => progress(Progress::Choices(choices)),
+            TokenEvent::Using(kind) => progress(Progress::Using(kind)),
             last => return Ok(last),
         }
     }
@@ -373,7 +423,25 @@ pub mod soft {
                 return Ok(TokenEvent::Failed(TokenError::NoKey));
             }
             Ok(match request {
-                TokenRequest::Enroll { rp, pin, .. } => {
+                TokenRequest::Probe => TokenEvent::Ready,
+                TokenRequest::Candidates | TokenRequest::Devices => {
+                    TokenEvent::Devices(vec![vaultd_proto::token::DeviceInfo {
+                        path: "soft".into(),
+                        product: "Soft Key".into(),
+                        kind: Default::default(),
+                    }])
+                }
+                TokenRequest::Register {
+                    device,
+                    rp,
+                    pin,
+                    proof,
+                    salt,
+                    ..
+                } => {
+                    if device.as_deref().is_some_and(|id| id != "soft") {
+                        return Ok(TokenEvent::Failed(TokenError::NoKey));
+                    }
                     if let Err(why) = Self::verify_user(&state, pin.as_ref()) {
                         return Ok(TokenEvent::Failed(why));
                     }
@@ -389,7 +457,7 @@ pub mod soft {
                     let point = key.verifying_key().to_sec1_point(false);
                     let credential = Credential {
                         id: random::<24>().to_vec(),
-                        rp,
+                        rp: rp.clone(),
                         key,
                         random: random(),
                     };
@@ -400,15 +468,35 @@ pub mod soft {
                         product: "Soft Key".into(),
                     };
                     state.credentials.push(credential);
-                    TokenEvent::Enrolled(enrolled)
+                    drop(state);
+                    let assertion = TokenRequest::Assert {
+                        hints: Vec::new(),
+                        device,
+                        rp,
+                        credentials: vec![enrolled.credential.clone()],
+                        challenge: proof,
+                        salt: Some(salt),
+                        pin,
+                        no_wait: true,
+                    };
+                    match self.ask(assertion, progress, _stop)? {
+                        TokenEvent::Asserted(proof) => TokenEvent::Registered { enrolled, proof },
+                        other => other,
+                    }
                 }
                 TokenRequest::Assert {
+                    hints: _,
                     rp,
                     credentials,
                     challenge,
                     salt,
                     pin,
+                    no_wait: _,
+                    device,
                 } => {
+                    if device.as_deref().is_some_and(|id| id != "soft") {
+                        return Ok(TokenEvent::Failed(TokenError::NoKey));
+                    }
                     if let Err(why) = Self::verify_user(&state, pin.as_ref()) {
                         return Ok(TokenEvent::Failed(why));
                     }
@@ -439,6 +527,7 @@ pub mod soft {
                         Secret::new(mac.finalize().into_bytes().to_vec())
                     });
                     TokenEvent::Asserted(Asserted {
+                        kind: Default::default(),
                         credential: credential.id.clone(),
                         auth_data,
                         signature: signature.to_der().as_bytes().to_vec(),

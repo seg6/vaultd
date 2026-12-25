@@ -100,6 +100,9 @@ pub(super) struct Unlock {
     /// Use a security key instead of the password
     #[arg(long)]
     key: bool,
+    /// Use a specific security key
+    #[arg(long, requires = "key")]
+    device: Option<String>,
     /// Do nothing unless the store is locked (no password is read)
     #[arg(long)]
     if_locked: bool,
@@ -109,6 +112,7 @@ pub(super) fn unlock(session: &mut Session, options: Unlock) -> Result<()> {
     let Unlock {
         recovery,
         key,
+        device,
         if_locked,
     } = options;
     if (if_locked && session.hello.state != StoreState::Locked)
@@ -120,7 +124,7 @@ pub(super) fn unlock(session: &mut Session, options: Unlock) -> Result<()> {
         return Err(Failure::new("vault is not initialized. Run vaultctl init"));
     }
     if key {
-        return session.unlock_key();
+        return session.unlock_key(device.as_deref());
     }
     let credential = if recovery {
         Credential::Recovery(session.password("Recovery code")?)

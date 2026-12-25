@@ -1760,8 +1760,16 @@ store.
 | `session` | Waits up to two seconds for the socket, which appears with the user's service manager, and opens the store with the kept password. |
 | `password` | After the login password has been changed, changes the store's from the old one to the new one. Without both (root setting a password) it does nothing, and the store keeps its old password. |
 
-The module runs inside the login manager, usually as root, and it is
-built so that nothing it does can break a login:
+With `key`, the auth step probes for a security key and runs
+`vaultctl key auth` to verify the user and unlock the vault. With
+`key verify_only` it runs `vaultctl key verify` instead.
+A privileged helper uses the system vault's root-only socket. A
+nonprivileged screen locker uses the user's socket. Successful key
+authentication returns `PAM_SUCCESS`. Configure this step as
+`sufficient` before password authentication to retain password fallback.
+
+The ordinary password integration runs inside the login manager,
+usually as root. The following applies to password handling.
 
 - It never speaks the core protocol itself. It starts `vaultctl` in a
   child process.
@@ -1773,7 +1781,7 @@ built so that nothing it does can break a login:
   nowhere else.
 - The child gets a deadline, five seconds unless configured otherwise,
   and is killed when it passes.
-- Every entry point returns `PAM_IGNORE`. A wrong password, a missing
+- The password integration returns `PAM_IGNORE`. A wrong password, a missing
   core, a hung helper and a store that was never created all end the
   same way: the login goes on, the store stays locked, and a prompt
   opens it on first use.
@@ -1863,7 +1871,7 @@ through HKDF, wraps MK in a keyslot of the key's own (8.1). The
 credential id, the public key, the signature counter and the key's name
 go into a sealed record.
 
-The key is used two ways:
+The key is used in three ways.
 
 - To unlock, the core asks for the `hmac-secret` output and unwraps MK
   with it. An authenticator gives a different output without user
@@ -1872,13 +1880,44 @@ The key is used two ways:
   signs it. The core checks the relying party, the user-present and
   user-verified flags, the signature against the sealed public key, and
   that the counter moved forward.
+- For PAM `verify_only`, the core checks a fresh assertion without
+  requesting `hmac-secret`, opening the store or granting a session proof.
+  A copy of credential IDs, public keys, counters, last-use times and routing hints
+  is encrypted under a separate subkey of the service key. It is bound
+  to the sealed enrollment and updated in the same transaction. An
+  ordinary unlock seeds this copy for existing stores and merges newer
+  counters from verification while locked. Enrollment always comes from
+  the sealed records. Protect the database and service key from writes
+  by the authenticating user. The system service provides that isolation.
 
 The core reaches keys through `vault-token`, a helper it starts for each
 request with a socket pair, as it does the prompt. The helper links
-libfido2, finds the key, picks the first one touched when there are
-several, and reports when it waits for a touch. The core believes
-nothing it says: a signature has to verify, and a wrong `hmac-secret`
-output unwraps nothing.
+libfido2 and chooses one device before starting verification. An explicit
+selector wins. Otherwise it ranks attached devices by the most recent
+enrollment or successful use of matching models. Duplicate credentials do not
+create duplicate devices. Unknown models, identical devices and tied
+timestamps may require an explicit choice. Labels have no effect on
+routing. The proof still has to verify and the derived output has to
+open the requested slot.
+
+For known enrollments, the first device list uses udev metadata and the
+saved verification method. This lets the user switch before a busy key
+answers. The helper checks the selection against a fresh libfido2 manifest
+and reads the method from the selected device. Discovery and switching
+never authorize an operation.
+
+The consent prompt selects on its existing connection. The desktop and
+polkit use a second connection scoped by a random ticket. Only the
+installed prompter can discover a single active system polkit ticket.
+It registers before hardening hides its executable and before reading
+the polkit cookie. The hardened worker must present the registration
+nonce from the same process while the original connection stays open.
+Overlapping prompts cannot discover a ticket. Device presence can
+suggest starting key verification. Only the live selection determines
+which key and verification method the prompt displays.
+A switch stops the pending helper and discards its reply. The next
+request uses a fresh challenge. No PIN crosses a switch. A ticket
+provides no access to the result or the proof.
 
 With `vaultctl key consent on` the store takes a key for consent. The
 setting is in the sealed record, so it is known only while the store is

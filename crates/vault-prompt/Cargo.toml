@@ -20,6 +20,7 @@ image.workspace = true
 libc.workspace = true
 raw-window-handle.workspace = true
 smithay-client-toolkit.workspace = true
+udev = "0.9.3"
 unic-langid.workspace = true
 vaultd-proto = { path = "../vaultd-proto" }
 wayland-backend.workspace = true

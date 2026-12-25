@@ -1298,6 +1298,42 @@ fn a_collection_that_is_not_there_is_named_as_typed() {
 }
 
 #[test]
+fn pam_key_auth_retries_only_when_a_touch_can_help() {
+    use vaultd::token::{Tokens, soft::SoftKey};
+    let key = Arc::new(SoftKey::new());
+    let daemon = Daemon::with_settings(
+        "pam-key",
+        Settings {
+            tokens: Tokens::Custom(key.clone()),
+            ..Settings::default()
+        },
+    );
+    daemon.init();
+    daemon.with_password(&["key", "add", "--label", "desk"], "pw\n");
+    key.ignore(true);
+    let before = key.requests();
+    assert!(!daemon.run(&["key", "auth"], "").ok);
+    assert_eq!(key.requests(), before + 3);
+    key.unplug(true);
+    assert!(!daemon.run(&["key", "auth"], "").ok);
+    assert_eq!(key.requests(), before + 4);
+    key.unplug(false);
+    key.ignore(false);
+    assert!(daemon.run(&["key", "auth"], "").ok);
+    assert_eq!(key.requests(), before + 5);
+
+    assert!(daemon.run(&["lock"], "").ok);
+    let verify = ["--no-input", "key", "verify"];
+    key.ignore(true);
+    assert!(!daemon.run(&verify, "").ok);
+    assert_eq!(key.requests(), before + 8);
+    key.ignore(false);
+    assert!(daemon.run(&verify, "").ok);
+    assert_eq!(key.requests(), before + 9);
+    assert!(!daemon.run(&["status"], "").stdout.contains("unlocked"));
+}
+
+#[test]
 fn touch_backups_check_the_password_and_recovery_works_without_the_key() {
     use vaultd::token::{Tokens, soft::SoftKey};
     let key = Arc::new(SoftKey::new());

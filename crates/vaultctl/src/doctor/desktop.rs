@@ -16,14 +16,21 @@ fn pam_services(dirs: &[PathBuf]) -> Vec<String> {
             let Ok(text) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            let used = text
+            let mut lines = text
                 .lines()
                 .map(|line| line.split('#').next().unwrap_or(""))
-                .any(|line| line.contains("pam_vaultd.so"));
-            if let (true, Ok(name)) = (used, entry.file_name().into_string())
-                && !services.contains(&name)
-            {
-                services.push(name);
+                .filter(|line| line.contains("pam_vaultd.so"))
+                .peekable();
+            if lines.peek().is_none() {
+                continue;
+            }
+            if let Ok(mut name) = entry.file_name().into_string() {
+                if lines.all(|line| line.split_whitespace().any(|arg| arg == "verify_only")) {
+                    name.push_str(" (verify only)");
+                }
+                if !services.contains(&name) {
+                    services.push(name);
+                }
             }
         }
     }
@@ -49,7 +56,7 @@ pub(super) fn pam(report: &mut Report, system: bool) {
     match (installed, services.is_empty()) {
         (true, false) => {
             report.ok(format!(
-                "login through {} unlocks the store",
+                "vaultd handles PAM authentication for {}",
                 services.join(", ")
             ));
             if !system {
@@ -231,10 +238,14 @@ mod tests {
             "etc/swaylock",
             "auth include login\nauth optional pam_vaultd.so # opens the store\n",
         );
+        dir.file(
+            "etc/sudo",
+            "auth sufficient pam_vaultd.so key verify_only\n",
+        );
         dir.file("lib/ly", "auth optional pam_vaultd.so\n");
         assert_eq!(
             pam_services(&[dir.0.join("etc"), dir.0.join("lib"), dir.0.join("nowhere")]),
-            ["ly", "swaylock"]
+            ["ly", "sudo (verify only)", "swaylock"]
         );
     }
 }

@@ -82,6 +82,8 @@ pub fn event(record: &AuditRecord) -> String {
         "Unlock" => "unlock",
         "Lock" => "lock",
         "AuthenticateKey" => "verify key",
+        "KeyAuth" => "login with key",
+        "KeyVerify" => "verify key for PAM",
         "KeyAdd" => "add key",
         "KeyRemove" => "remove key",
         "SetKeyConsent" => "change approval",

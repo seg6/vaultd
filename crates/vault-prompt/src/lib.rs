@@ -1,6 +1,23 @@
 //! Shared, non-persisting desktop controls.
 
+use std::io;
+
+/// A hint for choosing the first prompt. Only the daemon can establish
+/// whether the device actually holds one of this vault's credentials.
+pub fn key_present() -> bool {
+    fn detect() -> io::Result<bool> {
+        let mut devices = udev::Enumerator::new()?;
+        devices.match_subsystem("hidraw")?;
+        devices.match_property("ID_FIDO_TOKEN", "1")?;
+        Ok(devices.scan_devices()?.next().is_some())
+    }
+
+    detect().unwrap_or(false)
+}
+
 pub mod field;
+pub mod selection;
+mod switcher;
 pub mod theme;
 pub mod touch;
 

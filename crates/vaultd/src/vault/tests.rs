@@ -330,3 +330,48 @@ fn a_store_takes_as_many_collections_as_it_has_memory_for_keys_and_no_more() {
     add(&mut vault).unwrap();
     assert!(matches!(add(&mut vault), Err(Error::Invalid(_))));
 }
+
+#[test]
+fn pam_records_are_seeded_on_unlock_and_bound_to_the_sealed_enrollment() {
+    let (dir, mut vault, _, _) = new_vault("pam-keys");
+    let records = KeyRecords {
+        touch: true,
+        keys: vec![KeyRecord {
+            kind: Default::default(),
+            slot: Id::random(),
+            label: "test".into(),
+            product: "test".into(),
+            aaguid: vec![0; 16],
+            credential: vec![1; 32],
+            public_key: vec![2; 64],
+            counter: 1,
+            added: now(),
+            last_used: None,
+        }],
+    };
+    // Simulate a pre-upgrade vault with only the master-sealed records.
+    vault
+        .sealed_put(KEYS_SEALED, &encode(&records).unwrap())
+        .unwrap();
+    vault.lock();
+    assert!(vault.pam_keys().unwrap().is_empty());
+    assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
+    vault.load_key_records().unwrap();
+    let old = vault.db.meta_get(PAM_KEYS).unwrap().unwrap();
+    drop(vault);
+    let vault = Vault::open(&dir.0).unwrap();
+    let mut keys = vault.pam_keys().unwrap();
+    assert_eq!(keys.len(), 1);
+    keys[0].counter = 4;
+    vault.put_pam_keys(&keys).unwrap();
+    assert_eq!(vault.state(), StoreState::Locked);
+    drop(vault);
+    let mut vault = Vault::open(&dir.0).unwrap();
+    assert_eq!(vault.pam_keys().unwrap()[0].counter, 4);
+    assert!(unlock(&mut vault, Credential::Password(Secret::from("pw"))));
+    assert_eq!(vault.load_key_records().unwrap().keys[0].counter, 4);
+    vault.put_key_records(&KeyRecords::default()).unwrap();
+    vault.db.meta_set(PAM_KEYS, &old).unwrap();
+    vault.lock();
+    assert!(matches!(vault.pam_keys(), Err(Error::Corrupt(_))));
+}

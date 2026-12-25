@@ -465,6 +465,32 @@ fn connected_optional_key_is_preferred_for_unlock_login_and_approval() {
 }
 
 #[test]
+fn optional_key_retries_three_times_across_status_updates() {
+    let (key, _owner, root) = enrolled_key();
+    key.ignore(true);
+    let before = key.requests();
+    let mut screen = open_desktop(&root, || true);
+    for attempt in 1..=3 {
+        screen.wait();
+        assert_eq!(key.requests(), before + attempt);
+        if attempt < 3 {
+            screen.app.dispatch(Message::SwitchMethod(Method::Password));
+            assert!(matches!(&screen.app.session, Session::Gate(gate)
+                if gate.method == Method::Touch && gate.automatic && !gate.show_switch()));
+            screen.paint(vec![]);
+        }
+    }
+    assert!(matches!(&screen.app.session, Session::Gate(gate)
+        if gate.method == Method::Password && gate.show_switch()));
+    screen.paint(vec![]);
+    screen.paint(vec![egui::Event::Text("pw".into())]);
+    screen.app.dispatch(Message::Verify);
+    screen.settle();
+    assert!(matches!(screen.app.session, Session::Ready(_)));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn missing_optional_key_starts_with_password_and_manual_key_still_works() {
     let (key, _owner, root) = enrolled_key();
     let before = key.requests();

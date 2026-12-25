@@ -32,6 +32,7 @@ enum Step {
     Password(&'static str, Lifetime),
     /// Answer with a touch of a security key.
     Key(Lifetime),
+    Pin(Lifetime, &'static str),
     Cancel,
     /// Do nothing until the test says to go on, like a user who has not
     /// answered yet.
@@ -193,10 +194,15 @@ impl Launch for Stub {
                             _ => return Some(0),
                         }
                     }
-                    Step::Key(lifetime) => {
+                    Step::Key(lifetime) | Step::Pin(lifetime, _) => {
+                        let pin = match step {
+                            Step::Pin(_, pin) => Some(Secret::from(pin)),
+                            _ => None,
+                        };
                         let answer = frame::encode(&PromptAnswer::Key {
                             lifetime,
-                            pin: None,
+                            pin,
+                            device: None,
                         })
                         .unwrap();
                         if frame::send(sock.as_fd(), &answer, None).is_err() {
@@ -1641,6 +1647,38 @@ fn where_consent_takes_a_key_the_prompt_asks_for_a_touch() {
     stub.await_verdict(PromptVerdict::Accepted);
     assert!(stub.seen().verdicts.contains(&PromptVerdict::Touch));
     assert_eq!(read(&mut client, item).as_deref(), Ok("s3cret"));
+}
+
+#[test]
+fn three_wrong_pins_leave_the_password_available_for_unlock() {
+    let bad = Step::Pin(Lifetime::Once, "bad");
+    let stub = Stub::playing(&[&[
+        bad.clone(),
+        bad.clone(),
+        bad,
+        Step::Password("pw", Lifetime::Once),
+    ]]);
+    let (daemon, mut admin, key, _) = touch_store("prompt-pin-fallback", &stub);
+    key.set_pin("1234");
+    admin.call(Call::Lock).unwrap();
+    let mut client = daemon.connect();
+    let ticket = consent(client.call(unlock()));
+    assert_eq!(
+        outcome(&mut client, &ticket.id).state,
+        ConsentState::Granted
+    );
+    stub.await_verdict(PromptVerdict::Accepted);
+    assert_eq!(
+        stub.seen()
+            .verdicts
+            .iter()
+            .filter(|v| matches!(
+                v,
+                PromptVerdict::KeyFailed(vaultd_proto::token::TokenError::PinWrong { .. })
+            ))
+            .count(),
+        3
+    );
 }
 
 #[test]

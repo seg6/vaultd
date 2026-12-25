@@ -141,6 +141,10 @@ pub fn wrong_password() -> String {
     plain("wrong-password")
 }
 
+pub fn key_fallback() -> String {
+    plain("key-fallback")
+}
+
 pub fn use_key() -> String {
     plain("use-key")
 }
@@ -249,6 +253,18 @@ pub fn polkit_message(message: &str) -> String {
     let trimmed = out.trim_end_matches('.').len();
     out.truncate(trimmed);
     out
+}
+
+pub fn key_hint(kind: vaultd_proto::token::KeyKind) -> String {
+    use vaultd_proto::token::KeyKind;
+    plain(match kind {
+        KeyKind::Hardware => "key-hardware",
+        KeyKind::Multiple => "key-multiple",
+        KeyKind::Phone => "key-phone",
+        KeyKind::FaceId => "key-face",
+        KeyKind::TouchId => "key-touch-id",
+        KeyKind::Fingerprint => "key-fingerprint",
+    })
 }
 
 pub fn key_touch(request: &PromptRequest) -> String {

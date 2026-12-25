@@ -16,7 +16,7 @@ use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
-use vaultd_proto::{Call, Channel, Event, Level, Mode, Policy, Reply, StoreState};
+use vaultd_proto::{Call, Channel, Event, Id, Level, Mode, Policy, Reply, StoreState};
 
 mod access;
 mod authentication;
@@ -29,6 +29,7 @@ mod permissions;
 mod personal;
 mod records;
 mod registry;
+mod selection;
 
 use access::Refusals;
 use authentication::{Proof, Verification};
@@ -51,6 +52,8 @@ pub struct Config {
 
 /// Per-connection state.
 pub struct Session {
+    polkit_prompt: Option<Arc<Id>>,
+    selection: Option<Arc<Mutex<selection::Selection>>>,
     hello: bool,
     pub(crate) channel: Channel,
     client: String,
@@ -67,6 +70,8 @@ impl Session {
     pub fn new(sink: Sink) -> Self {
         Session {
             hello: false,
+            polkit_prompt: None,
+            selection: None,
             channel: Channel::Direct,
             client: String::new(),
             proof: None,
@@ -144,6 +149,8 @@ pub(crate) struct Inner {
     /// memory the hashing was set to, and the limit on wrong ones has to
     /// have seen every earlier try before it lets the next one start.
     guessing: Mutex<()>,
+    polkit_prompts: selection::Prompts,
+    selections: selection::Registry,
 }
 
 pub(crate) struct State {
@@ -270,6 +277,8 @@ impl Core {
             consent: config.consent,
             relayers: config.relayers,
             guessing: Mutex::new(()),
+            polkit_prompts: Default::default(),
+            selections: Default::default(),
         });
         consent::spawn(Arc::clone(&inner))?;
         Ok(Core { inner })

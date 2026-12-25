@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vaultd_proto::frame;
-use vaultd_proto::token::{TokenError, TokenEvent, TokenRequest};
+use vaultd_proto::token::{KeyChoices, KeyHint, TokenError, TokenEvent, TokenRequest};
 use zeroize::Zeroizing;
 
 use key::Device;
@@ -38,8 +38,6 @@ Options:
 
 /// How long the helper waits for a key to be plugged in.
 const WAIT_FOR_KEY: Duration = Duration::from_secs(30);
-/// How long it waits for one of several keys to be touched.
-const WAIT_FOR_CHOICE: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
     harden();
@@ -101,27 +99,71 @@ fn serve(request: TokenRequest, sock: BorrowedFd<'_>) -> Result<TokenEvent, Toke
         let _ = send(sock, &TokenEvent::Touch);
     };
     match request {
-        TokenRequest::Enroll {
+        TokenRequest::Candidates => key::attached()
+            .map(TokenEvent::Devices)
+            .map_err(|error| TokenError::Other(error.to_string())),
+        TokenRequest::Probe => {
+            let present = key::plugged_in()?
+                .iter()
+                .filter_map(|found| Device::open(found).ok())
+                .any(|device| device.is_fido2());
+            if present {
+                Ok(TokenEvent::Ready)
+            } else {
+                Err(TokenError::NoKey)
+            }
+        }
+        TokenRequest::Devices => {
+            let devices = key::plugged_in()?
+                .iter()
+                .filter_map(|item| {
+                    let device = Device::open(item).ok()?;
+                    if !device.is_fido2() {
+                        return None;
+                    }
+                    let mut info = item.info();
+                    info.kind = device.kind();
+                    Some(info)
+                })
+                .collect();
+            Ok(TokenEvent::Devices(devices))
+        }
+        TokenRequest::Register {
+            device,
             rp,
             user,
             challenge,
+            proof,
+            salt,
             pin,
         } => {
             let pin = pin_of(pin.as_ref().map(|p| p.expose()))?;
-            let device = find(sock, &mut touch)?;
-            device
-                .enroll(&rp, &user, &challenge, pin.as_deref(), &mut touch)
-                .map(TokenEvent::Enrolled)
+            // Verification must use the very same open handle. Never re-enumerate
+            // or fall back to another authenticator after creating a credential.
+            let key = find(sock, false, device.as_deref(), None)?;
+            let enrolled = key.enroll(&rp, &user, &challenge, pin.as_deref(), &mut touch)?;
+            let proof = key.assert(
+                &rp,
+                std::slice::from_ref(&enrolled.credential),
+                &proof,
+                Some(&salt),
+                pin.as_deref(),
+                &mut touch,
+            )?;
+            Ok(TokenEvent::Registered { enrolled, proof })
         }
         TokenRequest::Assert {
+            hints,
+            device,
             rp,
             credentials,
             challenge,
             salt,
             pin,
+            no_wait,
         } => {
             let pin = pin_of(pin.as_ref().map(|p| p.expose()))?;
-            let device = find(sock, &mut touch)?;
+            let device = find(sock, no_wait, device.as_deref(), Some(&hints))?;
             device
                 .assert(
                     &rp,
@@ -136,20 +178,83 @@ fn serve(request: TokenRequest, sock: BorrowedFd<'_>) -> Result<TokenEvent, Toke
     }
 }
 
-/// The key to use: the one plugged in, or the one touched of several.
-fn find(sock: BorrowedFd<'_>, touch: &mut dyn FnMut()) -> Result<Device, TokenError> {
+fn preview(
+    devices: Vec<vaultd_proto::token::DeviceInfo>,
+    hints: &[KeyHint],
+    selector: Option<&str>,
+) -> Option<KeyChoices> {
+    let mut choices = KeyChoices::rank(devices, hints);
+    if choices.devices.is_empty() {
+        return None;
+    }
+    if let Some(selector) = selector {
+        let mut matches = choices.devices.iter().filter(|d| d.matches(selector));
+        let path = matches.next()?.path.clone();
+        if matches.next().is_some() {
+            return None;
+        }
+        choices.selected = Some(path);
+    }
+    Some(choices)
+}
+
+/// Select before opening a device. In particular, never start competing
+/// user-presence requests on other authenticators just to disambiguate them.
+fn find(
+    sock: BorrowedFd<'_>,
+    no_wait: bool,
+    selector: Option<&str>,
+    hints: Option<&[KeyHint]>,
+) -> Result<Device, TokenError> {
+    // Give the window a usable selector before libfido2 touches USB.
+    // Unknown enrollments and ambiguous explicit selectors wait for the manifest.
+    if let Some(hints) = hints
+        && !hints.is_empty()
+        && hints.iter().all(|h| !h.product.is_empty())
+        && let Ok(attached) = key::attached()
+        && let Some(view) = preview(attached, hints, selector)
+    {
+        send(sock, &TokenEvent::Choices(view)).map_err(TokenError::Other)?;
+    }
     let deadline = Instant::now() + WAIT_FOR_KEY;
     let mut said = false;
-    let devices = loop {
-        let devices: Vec<Device> = key::plugged_in()?
-            .iter()
-            .filter_map(|found| Device::open(found).ok())
-            .filter(Device::is_fido2)
-            .collect();
-        if !devices.is_empty() {
-            break devices;
+    loop {
+        let found = key::plugged_in()?;
+        let mut choices = hints
+            .map(|hints| KeyChoices::rank(found.iter().map(key::Found::info).collect(), hints));
+        let chosen = match (selector, &choices) {
+            (Some(id), _) => Some(key::select(&found, Some(id))?),
+            (None, None) if !found.is_empty() => Some(key::select(&found, None)?),
+            (None, Some(options)) if !options.devices.is_empty() => {
+                let Some(path) = options.selected.as_deref() else {
+                    send(sock, &TokenEvent::Choices(options.clone())).map_err(TokenError::Other)?;
+                    return Err(TokenError::Choose);
+                };
+                Some(key::select(&found, Some(path))?)
+            }
+            _ => None,
+        };
+        if let Some(item) = chosen {
+            let device = Device::open(item)?;
+            if !device.is_fido2() {
+                return Err(TokenError::Unsupported);
+            }
+            let kind = device.kind();
+            if let Some(mut options) = choices.take() {
+                options.selected = Some(item.info().path);
+                if let Some(current) = options
+                    .devices
+                    .iter_mut()
+                    .find(|d| Some(&d.path) == options.selected.as_ref())
+                {
+                    current.kind = kind;
+                }
+                send(sock, &TokenEvent::Choices(options)).map_err(TokenError::Other)?;
+            }
+            send(sock, &TokenEvent::Using(kind)).map_err(TokenError::Other)?;
+            return Ok(device);
         }
-        if Instant::now() >= deadline {
+        if no_wait || Instant::now() >= deadline {
             return Err(TokenError::NoKey);
         }
         if !said {
@@ -157,11 +262,7 @@ fn find(sock: BorrowedFd<'_>, touch: &mut dyn FnMut()) -> Result<Device, TokenEr
             said = true;
         }
         thread::sleep(Duration::from_millis(250));
-    };
-    if devices.len() > 1 {
-        touch();
     }
-    key::choose(devices, WAIT_FOR_CHOICE)
 }
 
 type Pin = Zeroizing<Vec<u8>>;
@@ -206,5 +307,49 @@ fn harden() {
             rlim_max: 0,
         };
         libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaultd_proto::token::{DeviceInfo, KeyKind};
+
+    #[test]
+    fn cached_choices_respect_enrollment_and_explicit_routes() {
+        let reader = DeviceInfo {
+            path: "/dev/hidraw1".into(),
+            product: "YubiKey FIDO+CCID".into(),
+            kind: KeyKind::Hardware,
+        };
+        let phone = DeviceInfo {
+            path: "/dev/hidraw2".into(),
+            product: "nod (Face ID)".into(),
+            kind: KeyKind::FaceId,
+        };
+        let hints = [
+            KeyHint {
+                product: reader.product.clone(),
+                kind: KeyKind::Fingerprint,
+                added: Some(1),
+                last_used: Some(2),
+            },
+            KeyHint {
+                product: phone.product.clone(),
+                kind: KeyKind::FaceId,
+                added: Some(3),
+                last_used: None,
+            },
+        ];
+        let devices = vec![reader.clone(), phone.clone()];
+        let one = preview(devices.clone(), &hints[..1], None).unwrap();
+        assert_eq!(one.devices.len(), 1);
+        assert_eq!(one.prompt_kind(), KeyKind::Fingerprint);
+        let both = preview(devices.clone(), &hints, None).unwrap();
+        assert_eq!(both.prompt_kind(), KeyKind::FaceId);
+        let pinned = preview(devices.clone(), &hints, Some(&reader.path)).unwrap();
+        assert_eq!(pinned.prompt_kind(), KeyKind::Fingerprint);
+        assert!(preview(devices.clone(), &hints, Some("/dev/missing")).is_none());
+        assert!(preview(devices, &hints[..1], Some("nod")).is_none());
     }
 }

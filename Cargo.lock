@@ -4028,7 +4028,6 @@ dependencies = [
  "image",
  "libc",
  "resvg",
- "udev",
  "vault-prompt",
  "vaultd",
  "vaultd-proto",
@@ -4059,6 +4058,7 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "smithay-client-toolkit",
+ "udev",
  "unic-langid",
  "vaultd",
  "vaultd-proto",
@@ -4091,6 +4091,7 @@ name = "vault-token"
 version = "0.4.0"
 dependencies = [
  "libc",
+ "udev",
  "vaultd-proto",
  "zeroize",
 ]

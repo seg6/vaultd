@@ -15,12 +15,13 @@ use crate::vault::{KeyRecord, now};
 const MAX_KEYS: usize = 16;
 const MAX_LABEL: usize = 64;
 
-fn copy(pin: &Option<Secret>) -> Option<Secret> {
-    pin.as_ref().map(|pin| Secret::new(pin.expose().to_vec()))
-}
-
 fn info(record: &KeyRecord) -> KeyInfo {
     KeyInfo {
+        kind: if record.kind == vaultd_proto::token::KeyKind::Hardware {
+            vaultd_proto::token::KeyKind::from_product(&record.product)
+        } else {
+            record.kind
+        },
         id: record.slot,
         label: record.label.clone(),
         product: record.product.clone(),
@@ -35,6 +36,65 @@ fn untrue(why: &str) -> Error {
 }
 
 impl Inner {
+    /// Hints are for routing only. The locked copy never supplies permission
+    /// to perform an operation or substitutes for the credential allow list.
+    pub(crate) fn key_hints(&self) -> Result<Vec<vaultd_proto::token::KeyHint>> {
+        use vaultd_proto::token::KeyHint;
+        let state = self.lock();
+        match state.vault.state() {
+            StoreState::Uninitialised => Ok(Vec::new()),
+            StoreState::Unlocked => Ok(state
+                .keys
+                .keys
+                .iter()
+                .map(|k| KeyHint {
+                    added: Some(k.added),
+                    product: k.product.clone(),
+                    kind: k.kind,
+                    last_used: k.last_used,
+                })
+                .collect()),
+            StoreState::Locked => Ok(match state.vault.pam_keys() {
+                Ok(keys) => keys,
+                // A missing hint cannot prevent an ordinary unlock and
+                // refresh. PAM verification itself still requires its cache.
+                Err(Error::Corrupt(_)) => Vec::new(),
+                Err(error) => return Err(error),
+            }
+            .into_iter()
+            .map(|k| KeyHint {
+                added: k.added,
+                product: k.product,
+                kind: k.kind,
+                last_used: k.last_used,
+            })
+            .collect()),
+        }
+    }
+
+    pub(crate) fn key_choices(&self) -> Result<vaultd_proto::token::KeyChoices> {
+        {
+            let state = self.lock();
+            if state.vault.state() == StoreState::Uninitialised || state.vault.key_count()? == 0 {
+                return Ok(Default::default());
+            }
+        }
+        let hints = self.key_hints()?;
+        // Never open every key to learn which enrolled model to ask.
+        // Old records and systems without udev can still use the full list.
+        if !hints.is_empty()
+            && hints.iter().all(|h| !h.product.is_empty())
+            && let Ok(attached) = self.consent.tokens.candidates()
+        {
+            let choices = vaultd_proto::token::KeyChoices::rank(attached, &hints);
+            if !choices.devices.is_empty() {
+                return Ok(choices);
+            }
+        }
+        let devices = self.consent.tokens.devices().map_err(Error::Token)?;
+        Ok(vaultd_proto::token::KeyChoices::rank(devices, &hints))
+    }
+
     /// Makes a credential on a key and a keyslot it opens. Two touches:
     /// one to make the credential, one to get the hmac-secret output that
     /// wraps the master key, which also proves the credential works.
@@ -43,6 +103,7 @@ impl Inner {
         session: &Session,
         caller: &Caller<'_>,
         add: KeyAdd,
+        device: Option<String>,
     ) -> Result<Reply> {
         let label: String = add.label.trim().chars().take(MAX_LABEL).collect();
         let store_id = {
@@ -63,13 +124,17 @@ impl Inner {
             ));
         }
         let rp = token::rp(&store_id);
-        let enrolled = tokens
+        let challenge = token::challenge(&store_id, "add");
+        let (enrolled, asserted) = tokens
             .enroll(
-                TokenRequest::Enroll {
+                TokenRequest::Register {
+                    device,
                     rp: rp.clone(),
                     user: store_id.to_vec(),
                     challenge: token::challenge(&store_id, "add").to_vec(),
-                    pin: copy(&add.pin),
+                    proof: challenge.to_vec(),
+                    salt: token::unlock_salt(&store_id).to_vec(),
+                    pin: add.pin,
                 },
                 &mut |_| {},
                 &|| false,
@@ -78,20 +143,6 @@ impl Inner {
         if !token::valid_public_key(&enrolled.public_key) {
             return Err(untrue("its public key is not a P-256 point"));
         }
-        let challenge = token::challenge(&store_id, "add");
-        let asserted = tokens
-            .assert(
-                TokenRequest::Assert {
-                    rp: rp.clone(),
-                    credentials: vec![enrolled.credential.clone()],
-                    challenge: challenge.to_vec(),
-                    salt: Some(token::unlock_salt(&store_id).to_vec()),
-                    pin: copy(&add.pin),
-                },
-                &mut |_| {},
-                &|| false,
-            )
-            .map_err(Error::Token)?;
         if asserted.credential != enrolled.credential {
             return Err(untrue("another credential answered"));
         }
@@ -120,9 +171,10 @@ impl Inner {
         }
         let at = now();
         let record = KeyRecord {
+            kind: asserted.kind,
             slot: Id::random(),
             label: if label.is_empty() {
-                enrolled.product.clone()
+                asserted.kind.name(&enrolled.product).to_string()
             } else {
                 label
             },
@@ -152,6 +204,7 @@ impl Inner {
         session: &mut Session,
         caller: &Caller<'_>,
         pin: Option<Secret>,
+        device: Option<String>,
     ) -> Result<Reply> {
         let (store_id, epoch) = {
             let state = self.lock();
@@ -168,8 +221,14 @@ impl Inner {
             }
             (state.vault.id()?, state.epoch)
         };
-        let record = self
-            .touch(&store_id, pin, &mut |_| {}, &|| false)
+        let mut pin = pin;
+        let record = session
+            .with_selection(
+                device,
+                pin.is_some(),
+                || false,
+                |device, progress, stop| self.touch(&store_id, pin.take(), device, progress, stop),
+            )
             .inspect_err(|err| {
                 let state = self.lock();
                 let cx = state.cx(session, caller);
@@ -197,6 +256,7 @@ impl Inner {
         &self,
         store_id: &[u8; 16],
         pin: Option<Secret>,
+        device: Option<String>,
         progress: &mut dyn FnMut(Progress),
         stop: &dyn Fn() -> bool,
     ) -> Result<KeyRecord> {
@@ -219,11 +279,14 @@ impl Inner {
             .tokens
             .assert(
                 TokenRequest::Assert {
+                    hints: self.key_hints()?,
+                    device,
                     rp: rp.clone(),
                     credentials,
                     challenge: challenge.to_vec(),
                     salt: None,
                     pin,
+                    no_wait: false,
                 },
                 progress,
                 stop,
@@ -248,6 +311,7 @@ impl Inner {
         let mut records = state.keys.clone();
         records.keys[index].counter = counter;
         records.keys[index].last_used = Some(now());
+        records.keys[index].kind = asserted.kind;
         state.vault.put_key_records(&records)?;
         let record = records.keys[index].clone();
         state.keys = records;
@@ -256,6 +320,25 @@ impl Inner {
 }
 
 impl State {
+    /// Remember only an endpoint whose credential actually opened the vault.
+    /// The product is enrollment metadata, never a user-supplied key label.
+    pub(crate) fn remember_unlock(
+        &mut self,
+        used: Option<(Vec<u8>, vaultd_proto::token::KeyKind)>,
+    ) -> Result<()> {
+        let Some((credential, kind)) = used else {
+            return Ok(());
+        };
+        let mut records = self.keys.clone();
+        if let Some(key) = records.keys.iter_mut().find(|k| k.credential == credential) {
+            key.kind = kind;
+            key.last_used = Some(now());
+            self.vault.put_key_records(&records)?;
+            self.keys = records;
+        }
+        Ok(())
+    }
+
     /// Adding and removing keys, and switching consent between the
     /// password and a key, take what a change to the policy takes.
     fn may_change_keys(&self, cx: &crate::core::Cx<'_>) -> Result<()> {

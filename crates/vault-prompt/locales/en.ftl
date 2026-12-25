@@ -20,15 +20,22 @@ wrong-password = Wrong password.
 
 # Security keys. The store may take a key instead of the password, or as
 # well as it.
+key-fallback = Key verification failed. Enter your store password.
 use-key = Use security key
 use-password = Use password
 # The label of the field a key's PIN goes in.
 pin = Security key PIN
 # Where the password field would be, while the key waits: the touch is
 # the answer, with no button to choose first.
-key-touch = Touch your security key to allow
-key-touch-unlock = Touch your security key to unlock
-key-insert = Plug in your security key
+key-touch = Use your security key to allow
+key-touch-unlock = Use your security key to unlock
+key-insert = Connect a security key
+key-hardware = Use your security key
+key-multiple = Choose a security key
+key-phone = Approve in nod
+key-face = Use Face ID in nod
+key-touch-id = Use Touch ID in nod
+key-fingerprint = Use your fingerprint
 key-needed = The store is open. This needs your security key as well.
 key-pin = Enter the key's PIN.
 # The key is waiting again after these.
@@ -142,7 +149,7 @@ polkit-heading-unknown = Authentication required
 polkit-command-cut = { $count } more characters are not shown here
 polkit-password = Password
 polkit-password-for = Password for { $user }
-polkit-touch = Touch your security key to allow
+polkit-touch = Use your security key to allow
 polkit-wrong = That didn’t work. Try again.
 polkit-failed = Authentication failed.
 detail-sign-in-as = Sign in as

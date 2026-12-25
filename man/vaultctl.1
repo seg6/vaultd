@@ -143,21 +143,28 @@ Use key approval touch or key approval password to change it.
 Use key show KEY to inspect a key. The preferred forms for enrollment
 and removal are key add [NAME] and key delete KEY.
 FIDO2 keys with hmac\-secret, such as a YubiKey 5 or Bio. A key that was
-added unlocks the store on its own, with its fingerprint or PIN.
+added unlocks the store on its own, with its built-in verification method or PIN.
 .TP
 .B key list
-List the keys with their ids, models and when they were last used.
+List keys, verification methods and last use. The alias keys list also works.
 .TP
-.BR "key add" " [" \-\-label
-.IR LABEL ]
-Add a key. It takes two touches: one makes a credential on the key, the
-other proves it. Requires fresh authentication.
+.B key devices
+List connected FIDO2 devices, their verification types when known and
+current paths. Device paths may change on reconnect.
 .TP
-.B key test
-Touch a key to check that it is one of the store's.
+.B key add [NAME] [\-\-device DEVICE] [\-\-approve\-with DEVICE]
+Register and verify on the same device. NAME is a label.
+Use \-\-device to choose the new device when several are connected.
+Use \-\-approve\-with to choose an enrolled key for fresh authorization
+when the store requires one. A selector is nod, yubikey, an exact model
+or a path from key devices. It must identify one device.
 .TP
-.BI "key rm " KEY
-Remove a key, named by label or id.
+.B key test [\-\-device DEVICE]
+Verify that the device holds an enrolled credential.
+.TP
+.B key delete KEY [\-\-approve\-with DEVICE]
+Remove a key, named by label or id. Prefer another enrolled device for
+approval if available. Use the option to select the approver explicitly.
 .TP
 .BR "key consent on" | off
 With

@@ -127,11 +127,41 @@ pub enum Call {
     SshGenerate(SshGenerate),
     SshList,
     KeyAdd(KeyAdd),
+    /// A separate method makes an older daemon reject rather than ignore a selector.
+    KeyAddOn {
+        device: String,
+        add: KeyAdd,
+    },
+    KeyDevices,
+    KeyChoices,
+    BeginKey(Id),
+    BeginPolkit,
+    /// Register the installed prompt before it hides its executable.
+    PreparePolkit(Id),
+    /// On a fresh connection from the same process, after the PAM cue.
+    PolkitTicket(Id),
+    ControlKey {
+        ticket: Id,
+        device: Option<String>,
+    },
+    AuthenticateKeyOn {
+        device: String,
+        auth: AuthenticateKey,
+    },
     KeyList,
     KeyRemove(ById),
     /// Proves the user is here with a touch of a security key: what
     /// [`Call::Authenticate`] does with the password.
     AuthenticateKey(AuthenticateKey),
+    /// Checks whether the store has an enrolled security key and a FIDO2 key
+    /// is plugged in right now.
+    KeyPresent,
+    /// Verifies a live security key touch (signature + UV + counter) and
+    /// unlocks the store with its hmac-secret in one assertion. Fails fast
+    /// when no key is plugged in.
+    KeyAuth,
+    /// Verify a PAM assertion without unlocking or authorizing a vault session.
+    KeyVerify,
     SetKeyConsent(SetKeyConsent),
 }
 
@@ -145,10 +175,21 @@ impl Call {
             Call::Import(_) => "Import",
             Call::SshGenerate(_) => "SshGenerate",
             Call::SshList => "SshList",
-            Call::KeyAdd(_) => "KeyAdd",
+            Call::KeyAdd(_) | Call::KeyAddOn { .. } => "KeyAdd",
+            Call::BeginPolkit => "BeginPolkit",
+            Call::PreparePolkit(_) => "PreparePolkit",
+            Call::PolkitTicket(_) => "PolkitTicket",
+            Call::BeginKey(_) => "BeginKey",
+            Call::ControlKey { .. } => "ControlKey",
+            Call::KeyChoices => "KeyChoices",
+            Call::KeyDevices => "KeyDevices",
+            Call::AuthenticateKeyOn { .. } => "AuthenticateKey",
             Call::KeyList => "KeyList",
             Call::KeyRemove(_) => "KeyRemove",
             Call::AuthenticateKey(_) => "AuthenticateKey",
+            Call::KeyPresent => "KeyPresent",
+            Call::KeyAuth => "KeyAuth",
+            Call::KeyVerify => "KeyVerify",
             Call::SetKeyConsent(_) => "SetKeyConsent",
             Call::Hello(_) => "Hello",
             Call::Confirm(_) => "Confirm",
@@ -244,6 +285,9 @@ pub enum Reply {
     SshKeys(Vec<SshKeyInfo>),
     Key(KeyInfo),
     Keys(KeysReply),
+    PolkitTicket(Option<Id>),
+    KeyChoices(crate::token::KeyChoices),
+    KeyDevices(Vec<crate::token::DeviceInfo>),
 }
 
 // Replies may contain recovery codes, tokens and private metadata.
@@ -284,6 +328,9 @@ impl std::fmt::Debug for Reply {
             Self::SshKeys(_) => "SshKeys",
             Self::Key(_) => "Key",
             Self::Keys(_) => "Keys",
+            Self::PolkitTicket(_) => "PolkitTicket",
+            Self::KeyChoices(_) => "KeyChoices",
+            Self::KeyDevices(_) => "KeyDevices",
             Self::Desktop(_) => "Desktop",
         })
     }
@@ -489,6 +536,8 @@ pub enum Credential {
 /// ask for it; leave it out to learn whether this one does.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct KeyPin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<Secret>,
 }
@@ -882,6 +931,8 @@ pub struct SetKeyConsent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyInfo {
+    #[serde(default)]
+    pub kind: crate::token::KeyKind,
     pub id: Id,
     pub label: String,
     /// What the key called itself when it was added.

@@ -1,6 +1,6 @@
 .TH PAM_VAULTD 8 "December 2026" "vaultd 0.4" "System Administration"
 .SH NAME
-pam_vaultd \- unlock the vaultd store with the login password
+pam_vaultd \- authenticate with a security key or unlock the vault at login
 .SH SYNOPSIS
 .B pam_vaultd.so
 .RB [ helper=\c
@@ -9,9 +9,13 @@ pam_vaultd \- unlock the vaultd store with the login password
 .IR PATH ]
 .RB [ timeout=\c
 .IR SECONDS ]
+.RB [ key
+.RB [ verify_only | picker ]]
+.RB [ nocue ]
 .RB [ debug ]
 .SH DESCRIPTION
 .B pam_vaultd
+can authenticate with a vault security key. In its default mode it
 hands the password a user logs in with to that user's
 .BR vaultd (1),
 so the store is unlocked when the session starts. It does three things,
@@ -25,22 +29,21 @@ suspend locked it.
 On the password stack it changes the store password along with the login
 password.
 .PP
-The module cannot fail a login or hold one up. Whatever goes wrong, it
-returns
+Without the key option, an unsuccessful unlock returns
 .B PAM_IGNORE
 and the store stays locked until it is first used.
 .PP
-The module never talks to the core. It starts the helper,
+For password integration, the module starts the helper,
 .BR vaultctl (1),
 as the user, gives it the password on standard input and waits no longer
 than the timeout.
 .SH MODULE TYPES PROVIDED
 .TP
 .B auth
-Remembers the password. If the user's core can already be reached, as
+With the key option, verifies a security key as described below.
+Otherwise, remembers the password. If the user's core can already be reached, as
 when a screen is unlocked, the module unlocks the store right away.
-Without a typed password (autologin, a fingerprint, a key) it does
-nothing.
+The default mode does nothing if no password was typed.
 .TP
 .B session
 Unlocks the store with the remembered password at a first login, once
@@ -68,7 +71,38 @@ user's store the module looks nowhere else. The password then cannot go
 to a socket that one of the user's programs put in the core's place.
 .TP
 .BI timeout= SECONDS
-How long the helper gets, from 1 to 30 seconds. The default is 5.
+How long the helper gets, from 1 to 30 seconds. The default is 5,
+or 20 for key authentication.
+.TP
+.B key
+In system mode, check for a security key before asking for a touch.
+Retry failed touches up to three attempts within the authentication
+timeout. If no key is available or verification fails, the PAM stack
+determines what comes next. Success returns PAM_SUCCESS and opens the
+vault unless verify_only is set.
+.TP
+.B verify_only
+Use with key for administrative authentication, such as sudo and polkit.
+Check the signature, user verification and counter without requesting the
+unlock secret or granting access to the vault. The vault stays in its
+current lock state. Existing vaults need one ordinary unlock after an
+upgrade to prepare verification while locked.
+.TP
+.B picker
+Use only with key on a login or lock screen that understands the vaultd
+picker conversation. Ignored with verify_only or nocue.
+A single device produces an informational message. Multiple devices produce
+repeated visible prompts. Both carry "vaultd-key-v1 INDEX METHODS".
+INDEX is a one-based selection or zero if none is selected. Each character
+in METHODS describes one device (b YubiKey Bio, f fingerprint, s nod Face ID,
+t nod Touch ID, n nod, y YubiKey, k other security key).
+Reply immediately with 0 to continue or the one-based index of a device in
+that prompt to switch. Never send a password or PIN as a picker reply.
+A selection only routes the request. Authentication still requires a
+verified assertion from an enrolled key.
+.TP
+.B nocue
+Suppress the request to use the key.
 .TP
 .B debug
 Log what happened to the system log.

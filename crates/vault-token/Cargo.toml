@@ -11,5 +11,6 @@ description = "Security key helper for the vaultd secret store"
 
 [dependencies]
 libc.workspace = true
+udev = "0.9.3"
 vaultd-proto = { path = "../vaultd-proto" }
 zeroize.workspace = true

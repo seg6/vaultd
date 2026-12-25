@@ -172,7 +172,10 @@ pub(super) enum Command {
         command: Option<ConsentCommand>,
     },
     /// Manage security keys and approval
-    #[command(after_help = "System mode requires admin approval for key changes.")]
+    #[command(
+        alias = "keys",
+        after_help = "System mode requires admin approval for key changes."
+    )]
     Key {
         #[command(subcommand)]
         command: Option<KeyCommand>,
@@ -328,7 +331,7 @@ impl Command {
                 command: Some(ItemCommand::Connect { .. }),
             } => "detect a lookup",
             Self::Key {
-                command: Some(KeyCommand::Test),
+                command: Some(KeyCommand::Test { .. }),
             } => "test it",
             Self::Policy {
                 command: Some(PolicyCommand::Set { .. }),
@@ -384,6 +387,7 @@ impl Command {
                     command: None
                         | Some(
                             KeyCommand::List
+                                | KeyCommand::Devices
                                 | KeyCommand::Show { .. }
                                 | KeyCommand::Consent { setting: None, .. }
                         )

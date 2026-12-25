@@ -13,7 +13,6 @@ description = "Manage personal credentials and application lookups in vaultd"
 eframe.workspace = true
 image.workspace = true
 libc.workspace = true
-udev = "0.9.3"
 zbus.workspace = true
 resvg = { version = "0.47", default-features = false }
 vaultd-proto = { path = "../vaultd-proto" }

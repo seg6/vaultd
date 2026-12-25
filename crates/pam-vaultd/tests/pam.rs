@@ -18,6 +18,8 @@ use vaultd::consent::{Prompter, Settings};
 use vaultd::core::{Config, Core};
 use vaultd::crypto::KdfParams;
 use vaultd::server;
+use vaultd::token::{Ask, Progress, Tokens, soft::SoftKey};
+use vaultd_proto::token::{DeviceInfo, KeyChoices, KeyKind, TokenError, TokenEvent, TokenRequest};
 use vaultd_proto::{Call, Client, Credential, Id, Init, Reply, Secret, StoreState, Unlock};
 
 const PAM_SUCCESS: c_int = 0;
@@ -134,6 +136,8 @@ struct Stack {
     stuck_helper: bool,
     /// Give the module a helper that is not installed.
     missing_helper: bool,
+    tokens: Option<Tokens>,
+    key_options: Option<&'static str>,
 }
 
 struct Rig {
@@ -169,6 +173,9 @@ impl Rig {
                     audit_keep: None,
                     consent: Settings {
                         prompter: Prompter::None,
+                        tokens: stack
+                            .tokens
+                            .unwrap_or_else(|| Tokens::Custom(Arc::new(SoftKey::new()))),
                         ..Settings::default()
                     },
                 },
@@ -194,11 +201,14 @@ impl Rig {
             socket.display()
         );
         let extra = stack.asker;
+        let auth = match stack.key_options {
+            Some(options) => format!("auth required {ours} key {options}"),
+            None => format!("auth required {asker}\nauth optional {ours}"),
+        };
         std::fs::write(
             dir.join("pam.d/vaultd-test"),
             format!(
-                "auth required {asker}\n\
-                 auth optional {ours}\n\
+                "{auth}\n\
                  account required pam_permit.so\n\
                  password required {asker} {extra}\n\
                  password optional {ours}\n\
@@ -435,4 +445,103 @@ fn a_password_set_without_the_old_one_leaves_the_store_as_it_is() {
     assert_eq!(rig.change_password(), PAM_SUCCESS);
     assert!(!rig.opens_with("next-pw"));
     assert!(rig.opens_with("login-pw"));
+}
+
+#[test]
+fn verify_only_and_login_authenticate_but_only_login_opens_the_store() {
+    for (options, expected) in [
+        ("verify_only", StoreState::Locked),
+        ("verify_only picker", StoreState::Locked),
+        ("picker", StoreState::Unlocked),
+        ("", StoreState::Unlocked),
+    ] {
+        let rig = Rig::with(
+            "key",
+            Stack {
+                key_options: Some(options),
+                ..Stack::default()
+            },
+        );
+        rig.listen();
+        enroll(&rig);
+        assert_eq!(rig.authenticate(), PAM_SUCCESS);
+        assert_eq!(rig.state(), expected);
+    }
+}
+
+fn enroll(rig: &Rig) {
+    let mut admin = rig.client();
+    admin
+        .call(Call::Unlock(Unlock {
+            credential: Credential::Password(Secret::from("login-pw")),
+        }))
+        .unwrap();
+    admin
+        .call(Call::KeyAdd(vaultd_proto::KeyAdd {
+            label: "test".into(),
+            pin: None,
+        }))
+        .unwrap();
+    admin.call(Call::Lock).unwrap();
+}
+
+// The preferred device waits until the user switches. Only the second key
+// can actually prove possession of the credential enrolled by this fixture.
+struct Pair(SoftKey);
+
+impl Ask for Pair {
+    fn ask(
+        &self,
+        request: TokenRequest,
+        progress: &mut dyn FnMut(Progress),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<TokenEvent, TokenError> {
+        if let TokenRequest::Assert { device, .. } = &request {
+            progress(Progress::Choices(KeyChoices {
+                devices: vec![
+                    DeviceInfo {
+                        path: "phone".into(),
+                        product: "nod".into(),
+                        kind: KeyKind::FaceId,
+                    },
+                    DeviceInfo {
+                        path: "soft".into(),
+                        product: "YubiKey FIDO+CCID".into(),
+                        kind: KeyKind::Fingerprint,
+                    },
+                ],
+                selected: Some(device.clone().unwrap_or_else(|| "phone".into())),
+            }));
+            if device.as_deref() != Some("soft") {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !stop() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                return Err(TokenError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(70));
+        }
+        self.0.ask(request, progress, stop)
+    }
+}
+
+#[test]
+fn picker_redirects_a_live_request_and_rejects_invalid_answers() {
+    for (answer, success) in [("2", true), ("3", false), ("+2", false), ("invalid", false)] {
+        let rig = Rig::with(
+            "picker",
+            Stack {
+                tokens: Some(Tokens::Custom(Arc::new(Pair(SoftKey::new())))),
+                key_options: Some("picker"),
+                ..Stack::default()
+            },
+        );
+        rig.listen();
+        enroll(&rig);
+        rig.types(&[answer]);
+        rig.types(&["0"; 32]);
+        assert_eq!(rig.authenticate() == PAM_SUCCESS, success);
+        assert!(rig.typed.lock().unwrap().len() <= 32);
+        assert_eq!(rig.state() == StoreState::Unlocked, success);
+    }
 }

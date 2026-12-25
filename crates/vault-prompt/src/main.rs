@@ -96,9 +96,6 @@ fn main() -> ExitCode {
     // The desktop is asked for light or dark first: once hardened, the
     // portal will not answer this process.
     let theme = theme::system_theme();
-    if !std::env::args().any(|arg| arg == "--attach") {
-        harden();
-    }
     match run(theme) {
         Ok(code) => code,
         Err(message) => {
@@ -137,9 +134,13 @@ fn run(theme: Option<egui::Theme>) -> Result<ExitCode, String> {
             attached = Some(sock.try_clone().map_err(|err| err.to_string())?);
             (sock, None)
         }
-        Some("--fd") => (inherited(args.next())?, None),
+        Some("--fd") => {
+            harden();
+            (inherited(args.next())?, None)
+        }
         Some("--polkit") => return run_polkit(window, theme, args.collect()),
         Some("--demo") => {
+            harden();
             let spec = args
                 .next()
                 .ok_or_else(|| usage(format!("--demo requires a prompt kind ({})", demo::KINDS)))?;
@@ -260,9 +261,12 @@ fn run_polkit(
     args: Vec<String>,
 ) -> Result<ExitCode, String> {
     let mut args = args.into_iter();
-    let (request, reach) = match args.next().as_deref() {
+    let (request, reach, registration) = match args.next().as_deref() {
         Some("--fd") => {
             let sock = inherited(args.next())?;
+            let registration =
+                vault_prompt::selection::PolkitPrompt::prepare(vaultd_proto::default_socket_path());
+            harden();
             let request: PolkitRequest = match frame::recv(sock.as_fd()) {
                 Ok(Some(frame)) => frame::decode(&frame.payload).map_err(|e| e.to_string())?,
                 Ok(None) => {
@@ -270,9 +274,10 @@ fn run_polkit(
                 }
                 Err(err) => return Err(format!("cannot read the request: {err}")),
             };
-            (request, Reach::system())
+            (request, Reach::system(), registration)
         }
         Some("--demo") => {
+            harden();
             let kind = args
                 .next()
                 .ok_or_else(|| usage("--polkit --demo requires touch or password"))?;
@@ -280,7 +285,8 @@ fn run_polkit(
             if kind != "touch" && !command.is_empty() {
                 return Err(usage("only --polkit --demo touch takes a command"));
             }
-            demo::polkit(&kind, &command).map_err(usage)?
+            let (request, reach) = demo::polkit(&kind, &command).map_err(usage)?;
+            (request, reach, None)
         }
         _ => return Err(usage("--polkit requires --fd N or --demo touch|password")),
     };
@@ -323,7 +329,7 @@ fn run_polkit(
             None => Face::Letter(letter),
         };
         let view = polkit::PolkitView::new(request, fonts.strong, name, face, round, size.x);
-        Ok(Box::new(polkit::PolkitDialog::new(view, reach, wake)) as Box<dyn Prompt>)
+        Ok(Box::new(polkit::PolkitDialog::new(view, reach, registration, wake)) as Box<dyn Prompt>)
     };
     let ending = show(window, text::polkit_window(), size, make)?;
     Ok(ExitCode::from(match ending {

@@ -74,6 +74,46 @@ impl Inner {
                 return Err(Error::invalid("the portal app id is not an app id"));
             }
         }
+        if let Call::BeginKey(ticket) = call {
+            if session.channel != Channel::Direct {
+                return Err(Error::invalid("direct connection required"));
+            }
+            return self.begin_key(session, ticket, false);
+        }
+        if matches!(call, Call::BeginPolkit) {
+            if !session.is_admin() || session.channel != Channel::Direct {
+                return Err(Error::Denied(
+                    "polkit requires a system administrator connection".into(),
+                ));
+            }
+            return self.begin_key(session, vaultd_proto::Id::random(), true);
+        }
+        if let Call::PreparePolkit(nonce) = call {
+            if session.channel != Channel::Direct || !self.may_prompt(caller.subject) {
+                return Err(Error::Denied(
+                    "only the installed prompter can select a polkit key".into(),
+                ));
+            }
+            self.polkit_prompts
+                .register(session, caller.subject.instance, nonce);
+            return Ok(Reply::Done);
+        }
+        if let Call::PolkitTicket(nonce) = call {
+            if session.channel != Channel::Direct
+                || !self
+                    .polkit_prompts
+                    .recognizes(caller.subject.instance, nonce)
+            {
+                return Err(Error::Denied("no matching polkit prompt".into()));
+            }
+            return Ok(Reply::PolkitTicket(self.polkit_ticket()));
+        }
+        if let Call::ControlKey { ticket, device } = call {
+            if session.channel != Channel::Direct {
+                return Err(Error::invalid("direct connection required"));
+            }
+            return self.control_key(ticket, device);
+        }
         if let Call::Desktop(op) = call {
             return match op {
                 vaultd_proto::DesktopCall::Verify {
@@ -173,8 +213,40 @@ impl Inner {
                 assign,
             } => self.add_grant(session, caller, grant, Some((revision, subject, assign))),
             Call::ApproveUpdate(update) => self.approve_update(session, caller, update),
-            Call::KeyAdd(add) => self.key_add(session, caller, add),
-            Call::AuthenticateKey(auth) => self.authenticate_key(session, caller, auth.pin),
+            Call::KeyAdd(add) => self.key_add(session, caller, add, None),
+            Call::KeyAddOn { device, add } => self.key_add(session, caller, add, Some(device)),
+            Call::BeginKey(_)
+            | Call::BeginPolkit
+            | Call::PreparePolkit(_)
+            | Call::PolkitTicket(_)
+            | Call::ControlKey { .. } => unreachable!(),
+            Call::KeyChoices => {
+                if session.channel() != Channel::Direct {
+                    return Err(Error::Unsupported(
+                        "cannot choose keys over a relayed connection".into(),
+                    ));
+                }
+                self.key_choices().map(Reply::KeyChoices)
+            }
+            Call::KeyDevices => {
+                if session.channel() != Channel::Direct {
+                    return Err(Error::Unsupported(
+                        "cannot list devices over a relayed connection".into(),
+                    ));
+                }
+                self.consent
+                    .tokens
+                    .devices()
+                    .map(Reply::KeyDevices)
+                    .map_err(Error::Token)
+            }
+            Call::AuthenticateKeyOn { device, auth } => {
+                self.authenticate_key(session, caller, auth.pin, Some(device))
+            }
+            Call::AuthenticateKey(auth) => self.authenticate_key(session, caller, auth.pin, None),
+            Call::KeyPresent => self.key_present(),
+            Call::KeyAuth => self.key_auth(session, caller),
+            Call::KeyVerify => self.key_verify(session, caller),
             Call::Export(export) => self.export(session, caller, export),
             Call::Import(import) => self.import(session, caller, import),
             other => {
@@ -321,8 +393,20 @@ impl State {
             | Call::ReviewGrant { .. }
             | Call::GrantIfCurrent { .. }
             | Call::ApproveUpdate(_)
+            | Call::BeginKey(_)
+            | Call::BeginPolkit
+            | Call::PreparePolkit(_)
+            | Call::PolkitTicket(_)
+            | Call::ControlKey { .. }
+            | Call::KeyChoices
+            | Call::KeyDevices
+            | Call::KeyAddOn { .. }
+            | Call::AuthenticateKeyOn { .. }
             | Call::KeyAdd(_)
-            | Call::AuthenticateKey(_) => Err(Error::Internal(
+            | Call::AuthenticateKey(_)
+            | Call::KeyPresent
+            | Call::KeyVerify
+            | Call::KeyAuth => Err(Error::Internal(
                 "request routed to the wrong handler".into(),
             )),
         }

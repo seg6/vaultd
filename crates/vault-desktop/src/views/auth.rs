@@ -54,8 +54,24 @@ impl Gate {
             |ui| {
                 let p = colors(ui);
                 let touching = self.method == Method::Touch || busy && self.method == Method::Pin;
-                let title = if touching && (busy || self.automatic) {
-                    "Touch your security key"
+                if busy && let Some(picker) = &self.picker {
+                    picker.poll(&mut self.choices);
+                    self.key_kind = self.choices.prompt_kind();
+                }
+                let discovering =
+                    touching && self.choices.devices.is_empty() && (busy || self.automatic);
+                let title = if discovering {
+                    "Verifying your identity"
+                } else if touching && (busy || self.automatic) {
+                    use vaultd_proto::token::KeyKind;
+                    match self.key_kind {
+                        KeyKind::FaceId => "Approve with Face ID",
+                        KeyKind::TouchId => "Approve with Touch ID",
+                        KeyKind::Phone => "Approve in nod",
+                        KeyKind::Multiple => "Choose a security key",
+                        KeyKind::Hardware => "Use your security key",
+                        KeyKind::Fingerprint => "Use your fingerprint",
+                    }
                 } else if touching && self.can_switch {
                     "Verify with your security key"
                 } else if touching {
@@ -99,7 +115,13 @@ impl Gate {
                     } else {
                         touch::Mark::Still
                     };
-                    touch::touch(ui, Palette::of(ui), mark, title);
+                    touch::touch(
+                        ui,
+                        Palette::of(ui),
+                        (!discovering).then_some(self.key_kind),
+                        mark,
+                        title,
+                    );
                 } else {
                     let r = band(ui, 58.);
                     mark(ui, r.center(), Mark::Logo, 54.);
@@ -139,10 +161,17 @@ impl Gate {
                     }
                 }
                 if busy {
+                    if touching && let Some(picker) = &self.picker {
+                        if vault_prompt::touch::picker(ui, &mut self.choices) {
+                            self.proof.clear();
+                            picker.switch(&self.choices);
+                        }
+                        return;
+                    }
                     center(
                         ui,
                         if touching {
-                            "Waiting for touch"
+                            "Waiting for approval"
                         } else {
                             "Verifying..."
                         },
@@ -168,10 +197,10 @@ impl Gate {
                 if Button::primary(submit).enabled(valid).at(ui, r) || valid && enter {
                     action = Some(Message::Verify);
                 }
-                if self.can_switch || approving {
+                if self.show_switch() || approving {
                     ui.add_space(10.);
                     let r = band(ui, 34.);
-                    if self.can_switch {
+                    if self.show_switch() {
                         let (label, other) = if self.method == Method::Password {
                             ("Use security key", Method::Touch)
                         } else {

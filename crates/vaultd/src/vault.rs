@@ -37,6 +37,7 @@ pub fn now() -> i64 {
 struct ServiceKeys {
     index: Key,
     audit: Key,
+    pam: Key,
 }
 
 /// Keys that exist only while the store is unlocked.
@@ -74,6 +75,8 @@ pub struct KeyRecords {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct KeyRecord {
+    #[serde(default)]
+    pub kind: vaultd_proto::token::KeyKind,
     /// The keyslot the key unlocks.
     pub slot: Id,
     pub label: String,
@@ -87,6 +90,24 @@ pub struct KeyRecord {
     pub added: i64,
     pub last_used: Option<i64>,
 }
+
+/// The subset needed to verify a signature while the store is locked.
+/// Never use these records to authorize a vault operation.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PamKey {
+    #[serde(default)]
+    pub added: Option<i64>,
+    #[serde(default)]
+    pub product: String,
+    #[serde(default)]
+    pub kind: vaultd_proto::token::KeyKind,
+    pub credential: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub counter: u32,
+    pub last_used: Option<i64>,
+}
+
+const PAM_KEYS: &str = "pam_verifiers";
 
 /// Name of the sealed value that holds [`KeyRecords`].
 const KEYS_SEALED: &str = "keys";
@@ -307,6 +328,7 @@ impl Vault {
             vault.service = Some(ServiceKeys {
                 index: crypto::derive(&service, "index", &[]),
                 audit: crypto::derive(&service, "audit", &[]),
+                pam: crypto::derive(&service, "pam-verify", &[]),
             });
         }
         Ok(vault)
@@ -452,6 +474,7 @@ impl Vault {
         self.service = Some(ServiceKeys {
             index: crypto::derive(&service, "index", &[]),
             audit: crypto::derive(&service, "audit", &[]),
+            pam: crypto::derive(&service, "pam-verify", &[]),
         });
         // One change to the file: a store that exists has its keyslots and
         // its default collection, and the recovery code was handed out.
@@ -594,7 +617,95 @@ impl Vault {
     }
 
     pub fn put_key_records(&self, records: &KeyRecords) -> Result<()> {
-        self.sealed_put(KEYS_SEALED, &encode(records)?)
+        self.db.transaction(|_| {
+            self.sealed_put(KEYS_SEALED, &encode(records)?)?;
+            self.put_pam_keys(
+                &records
+                    .keys
+                    .iter()
+                    .map(|key| PamKey {
+                        added: Some(key.added),
+                        product: key.product.clone(),
+                        kind: key.kind,
+                        credential: key.credential.clone(),
+                        public_key: key.public_key.clone(),
+                        counter: key.counter,
+                        last_used: key.last_used,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+    }
+
+    // Bind the copy to this exact sealed enrollment, including changes
+    // made by older cores that did not maintain the verification data.
+    fn pam_aad(&self) -> Result<Vec<u8>> {
+        let (generation, sealed) = self
+            .db
+            .sealed_get(KEYS_SEALED)?
+            .ok_or(Error::Token(vaultd_proto::token::TokenError::NoKey))?;
+        Ok(crypto::row_aad(
+            self.store_id()?,
+            PAM_KEYS,
+            &sealed,
+            generation,
+        ))
+    }
+
+    pub(crate) fn pam_keys(&self) -> Result<Vec<PamKey>> {
+        let Some(ciphertext) = self.db.meta_get(PAM_KEYS)? else {
+            return Ok(Vec::new());
+        };
+        let plain = crypto::open(&self.service()?.pam, &self.pam_aad()?, &ciphertext)
+            .map_err(|_| Error::Corrupt("PAM key records"))?;
+        Ok(decode(&plain)?)
+    }
+
+    pub(crate) fn put_pam_keys(&self, keys: &[PamKey]) -> Result<()> {
+        let ciphertext = crypto::seal(&self.service()?.pam, &self.pam_aad()?, &encode(&keys)?);
+        self.db.meta_set(PAM_KEYS, &ciphertext)
+    }
+
+    /// The first ordinary unlock after an upgrade or service-key replacement
+    /// seeds the verification data. Only sealed records define enrollment.
+    pub(crate) fn load_key_records(&self) -> Result<KeyRecords> {
+        let mut records = self.key_records()?;
+        if records.keys.is_empty() {
+            return Ok(records);
+        }
+        let cached = match self.pam_keys() {
+            Ok(keys) => keys,
+            Err(Error::Corrupt(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        let mut changed = cached.len() != records.keys.len();
+        for key in &mut records.keys {
+            let Some(seen) = cached
+                .iter()
+                .find(|k| k.credential == key.credential && k.public_key == key.public_key)
+            else {
+                changed = true;
+                continue;
+            };
+            if seen.counter != key.counter
+                || seen.last_used != key.last_used
+                || seen.product != key.product
+                || seen.kind != key.kind
+            {
+                if seen.last_used >= key.last_used
+                    && seen.kind != vaultd_proto::token::KeyKind::Hardware
+                {
+                    key.kind = seen.kind;
+                }
+                key.counter = key.counter.max(seen.counter);
+                key.last_used = key.last_used.max(seen.last_used);
+                changed = true;
+            }
+        }
+        if changed {
+            self.put_key_records(&records)?;
+        }
+        Ok(records)
     }
 
     /// Adds a keyslot that `hmac`, the key's output for the unlock salt,

@@ -21,19 +21,6 @@ pub(crate) use lock::Reason;
 
 use inventory::InventoryCache;
 
-/// A hint for choosing the first prompt. Only the daemon can establish
-/// whether the device actually holds one of this vault's credentials.
-pub fn key_present() -> bool {
-    fn detect() -> io::Result<bool> {
-        let mut devices = udev::Enumerator::new()?;
-        devices.match_subsystem("hidraw")?;
-        devices.match_property("ID_FIDO_TOKEN", "1")?;
-        Ok(devices.scan_devices()?.next().is_some())
-    }
-
-    detect().unwrap_or(false)
-}
-
 /// Only items with visible metadata enter the desktop inventory.
 #[derive(Clone)]
 pub struct VisibleItem {
@@ -85,6 +72,7 @@ pub enum State {
 }
 
 pub struct Request {
+    pub ticket: Option<Id>,
     pub id: u64,
     pub call: Option<Call>,
     pub refresh: bool,
@@ -179,6 +167,13 @@ impl Backend {
             link: None,
             monitor: lock::Monitor::default(),
         }
+    }
+
+    pub fn picker(&self, ticket: Id) -> vault_prompt::selection::Picker {
+        let ctx = self.ctx.clone();
+        vault_prompt::selection::Picker::start(self.path.clone(), ticket, move || {
+            ctx.request_repaint()
+        })
     }
 
     pub fn watch(&self) {
@@ -286,6 +281,9 @@ fn serve(
                 continue;
             }
         };
+        if let Some(ticket) = req.ticket {
+            client.call(Call::BeginKey(ticket))?;
+        }
         let receipt = execute(&mut client, req.call)?;
         let state = sample(&mut client, &mut inventory, &mut subscribed, req.refresh);
         dirty = false;

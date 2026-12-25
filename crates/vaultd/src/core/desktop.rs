@@ -84,7 +84,7 @@ impl Inner {
         // Reuse the normal throttle, security-key challenge and audit. Consume
         // the proof before returning control to the connection's request loop.
         match credential {
-            Credential::Key(key) => self.authenticate_key(session, caller, key.pin)?,
+            Credential::Key(key) => self.authenticate_key(session, caller, key.pin, key.device)?,
             Credential::Password(_) => self.present(session, caller, credential, false)?,
             Credential::Recovery(_) => {
                 return Err(Error::invalid("Use a vault password or security key"));

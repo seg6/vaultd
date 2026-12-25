@@ -122,6 +122,8 @@ pub enum PromptAnswer {
     /// Answer with a touch of a security key. The core starts asking the
     /// key and says so with [`PromptVerdict::Touch`].
     Key {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
         lifetime: Lifetime,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pin: Option<Secret>,
@@ -141,13 +143,17 @@ pub enum PromptVerdict {
     /// The password was wrong; the user may try again.
     WrongPassword,
     /// Too many wrong passwords; no further answer is taken for this long.
-    Throttled { seconds: u32 },
+    Throttled {
+        seconds: u32,
+    },
     /// The request was withdrawn, answered elsewhere or timed out.
     Closed,
     /// No security key is plugged in; the core waits a while for one.
     Insert,
     /// A security key waits for a touch or a fingerprint.
     Touch,
+    Choices(crate::token::KeyChoices),
+    Using(crate::token::KeyKind),
     /// The password opened the store, and what is asked takes a touch of
     /// a security key: the prompt asks for one now.
     NeedsKey,

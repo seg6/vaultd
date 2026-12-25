@@ -6,6 +6,10 @@
 use libc::{c_char, c_int, c_uchar, size_t};
 
 #[repr(C)]
+pub struct fido_cbor_info_t {
+    _private: [u8; 0],
+}
+#[repr(C)]
 pub struct fido_dev_t {
     _private: [u8; 0],
 }
@@ -30,6 +34,7 @@ pub const COSE_ES256: c_int = -7;
 pub const FIDO_EXT_HMAC_SECRET: c_int = 0x01;
 pub const FIDO_CRED_PROT_UV_REQUIRED: c_int = 0x03;
 
+pub const FIDO_UV_MODE_FP: u64 = 0x0002;
 pub const FIDO_OK: c_int = 0x00;
 pub const FIDO_ERR_UNSUPPORTED_EXTENSION: c_int = 0x16;
 pub const FIDO_ERR_OPERATION_DENIED: c_int = 0x27;
@@ -62,19 +67,22 @@ unsafe extern "C" {
     pub fn fido_dev_info_path(info: *const fido_dev_info_t) -> *const c_char;
     pub fn fido_dev_info_product_string(info: *const fido_dev_info_t) -> *const c_char;
 
+    pub fn fido_cbor_info_new() -> *mut fido_cbor_info_t;
+    pub fn fido_cbor_info_free(info: *mut *mut fido_cbor_info_t);
+    pub fn fido_dev_get_cbor_info(dev: *mut fido_dev_t, info: *mut fido_cbor_info_t) -> c_int;
+    pub fn fido_cbor_info_uv_modality(info: *const fido_cbor_info_t) -> u64;
+
     pub fn fido_dev_new() -> *mut fido_dev_t;
     pub fn fido_dev_free(dev: *mut *mut fido_dev_t);
     pub fn fido_dev_open(dev: *mut fido_dev_t, path: *const c_char) -> c_int;
-    pub fn fido_dev_close(dev: *mut fido_dev_t) -> c_int;
     pub fn fido_dev_cancel(dev: *mut fido_dev_t) -> c_int;
+    pub fn fido_dev_set_sigmask(dev: *mut fido_dev_t, mask: *const libc::sigset_t) -> c_int;
+    pub fn fido_dev_close(dev: *mut fido_dev_t) -> c_int;
     pub fn fido_dev_is_fido2(dev: *const fido_dev_t) -> bool;
     pub fn fido_dev_has_pin(dev: *const fido_dev_t) -> bool;
     pub fn fido_dev_has_uv(dev: *const fido_dev_t) -> bool;
     pub fn fido_dev_supports_cred_prot(dev: *const fido_dev_t) -> bool;
     pub fn fido_dev_get_retry_count(dev: *mut fido_dev_t, retries: *mut c_int) -> c_int;
-    pub fn fido_dev_get_touch_begin(dev: *mut fido_dev_t) -> c_int;
-    pub fn fido_dev_get_touch_status(dev: *mut fido_dev_t, touched: *mut c_int, ms: c_int)
-    -> c_int;
     pub fn fido_dev_make_cred(
         dev: *mut fido_dev_t,
         cred: *mut fido_cred_t,

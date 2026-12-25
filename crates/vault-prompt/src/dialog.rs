@@ -112,6 +112,16 @@ pub struct Dialog {
 
 impl Dialog {
     pub fn new(view: View, sock: OwnedFd, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
+        Self::with_probe(view, sock, wake, vault_prompt::key_present)
+    }
+
+    fn with_probe(
+        mut view: View,
+        sock: OwnedFd,
+        wake: impl Fn() + Send + 'static,
+        present: impl FnOnce() -> bool,
+    ) -> io::Result<Self> {
+        view.start(present);
         let mut dialog = Dialog {
             view,
             link: Link::start(sock, wake)?,
@@ -182,10 +192,23 @@ impl Dialog {
             // The user went over to the password while the key waited.
             return;
         }
+        if why == TokenError::Choose {
+            self.view.state = State::Editing;
+            self.view.kind = Some(vaultd_proto::token::KeyKind::Multiple);
+            self.view.key_note = KeyNote::Failed(why);
+            return;
+        }
+        if self.view.optional_key() && self.view.attempts.fallback(&why) {
+            self.view.choose(false);
+            self.view.key_note = KeyNote::Failed(why);
+            return;
+        }
         match why {
             // Nobody touched it in time, or it was unplugged and not put
             // back: the prompt is still up, so the key is asked again.
-            TokenError::NoTouch | TokenError::NoKey if self.asked.elapsed() >= SHORTEST_WAIT => {
+            TokenError::NoTouch | TokenError::NoKey
+                if self.view.optional_key() || self.asked.elapsed() >= SHORTEST_WAIT =>
+            {
                 if !matches!(self.view.key_note, KeyNote::Needed) {
                     self.view.key_note = KeyNote::Ready;
                 }
@@ -260,6 +283,17 @@ impl Dialog {
                         self.view.key_note = KeyNote::Insert;
                     }
                 }
+                Some(PromptVerdict::Choices(choices)) => {
+                    if self.outstanding == 1 && self.view.key {
+                        self.view.kind = choices.selected().map(|d| d.kind);
+                        self.view.choices = choices;
+                    }
+                }
+                Some(PromptVerdict::Using(kind)) => {
+                    if self.outstanding == 1 && self.view.key {
+                        self.view.kind = Some(kind);
+                    }
+                }
                 Some(PromptVerdict::Touch) => {
                     // A note about the last touch stays while the key waits
                     // for the next.
@@ -268,8 +302,7 @@ impl Dialog {
                     }
                 }
                 Some(PromptVerdict::NeedsKey) => {
-                    self.view.key = true;
-                    self.view.pin = false;
+                    self.view.require_key();
                     self.view.key_note = KeyNote::Needed;
                     self.submit();
                 }
@@ -350,6 +383,10 @@ mod tests {
 
     /// A dialog that takes a key, and the core's end of its socket.
     fn dialog(key: PromptKey) -> (Dialog, UnixStream) {
+        with_key(key, false)
+    }
+
+    fn with_key(key: PromptKey, present: bool) -> (Dialog, UnixStream) {
         let request = PromptRequest {
             what: PromptWhat::Unlock,
             subject: PromptSubject {
@@ -375,7 +412,10 @@ mod tests {
             false,
             WIDTH,
         );
-        (Dialog::new(view, ours.into(), || {}).unwrap(), core)
+        (
+            Dialog::with_probe(view, ours.into(), || {}, || present).unwrap(),
+            core,
+        )
     }
 
     fn answer(core: &UnixStream) -> PromptAnswer {
@@ -398,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn where_only_a_key_answers_it_is_asked_as_the_prompt_opens() {
+    fn required_key_starts_even_when_absent_but_optional_key_does_not() {
         let (dialog, core) = dialog(PromptKey::Only);
         assert!(matches!(answer(&core), PromptAnswer::Key { pin: None, .. }));
         assert!(dialog.view.waiting());
@@ -407,6 +447,63 @@ mod tests {
         let (_dialog, core) = super::tests::dialog(PromptKey::Offer);
         core.set_nonblocking(true).unwrap();
         assert!(frame::recv(core.as_fd()).is_err());
+    }
+
+    #[test]
+    fn connected_key_gets_three_attempts_before_password() {
+        let (mut dialog, core) = with_key(PromptKey::Offer, true);
+        core.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        for why in [
+            TokenError::NoMatch,
+            TokenError::NoTouch,
+            TokenError::NoMatch,
+        ] {
+            assert!(dialog.view.waiting() && !dialog.view.can_switch());
+            assert!(matches!(answer(&core), PromptAnswer::Key { pin: None, .. }));
+            let asked = dialog.asked;
+            tell(&core, PromptVerdict::KeyFailed(why));
+            poll_until(&mut dialog, |d| d.asked > asked || !d.view.key);
+        }
+        assert!(dialog.view.can_switch() && dialog.view.focus_field);
+        assert!(matches!(
+            dialog.view.answer(),
+            PromptAnswer::Password { .. }
+        ));
+        assert_eq!(dialog.outstanding, 0);
+    }
+
+    #[test]
+    fn pin_prompt_is_not_a_failure_and_a_missing_key_falls_back() {
+        let (mut dialog, core) = with_key(PromptKey::Offer, true);
+        answer(&core);
+        tell(&core, PromptVerdict::KeyFailed(TokenError::PinRequired));
+        poll_until(&mut dialog, |d| d.view.pin);
+        for retries in [7, 6] {
+            dialog.key_failed(TokenError::PinWrong { retries });
+            assert!(dialog.view.pin && !dialog.view.can_switch());
+        }
+        dialog.key_failed(TokenError::PinWrong { retries: 5 });
+        assert!(!dialog.view.key && !dialog.view.pin);
+        dialog.view.choose(true);
+        dialog.key_failed(TokenError::NoKey);
+        assert!(!dialog.view.key);
+    }
+
+    #[test]
+    fn required_touch_after_password_never_falls_back() {
+        let (mut dialog, core) = with_key(PromptKey::Offer, false);
+        assert!(!dialog.view.key && dialog.view.can_switch());
+        dialog.submit();
+        assert!(matches!(answer(&core), PromptAnswer::Password { .. }));
+        tell(&core, PromptVerdict::NeedsKey);
+        poll_until(&mut dialog, |d| d.view.waiting());
+        for _ in 0..3 {
+            assert!(matches!(answer(&core), PromptAnswer::Key { .. }));
+            let asked = dialog.asked;
+            tell(&core, PromptVerdict::KeyFailed(TokenError::NoMatch));
+            poll_until(&mut dialog, |d| d.asked > asked);
+        }
+        assert!(dialog.view.waiting() && !dialog.view.can_switch());
     }
 
     #[test]

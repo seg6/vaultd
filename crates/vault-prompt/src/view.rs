@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 use vaultd_proto::Lifetime;
 use vaultd_proto::prompt::{PromptAnswer, PromptKey, PromptRequest, PromptWhat};
-use vaultd_proto::token::TokenError;
+use vaultd_proto::token::{KeyAttempts, TokenError};
 
 use crate::field::PasswordField;
 use crate::text;
@@ -75,9 +75,14 @@ pub struct View {
     width: f32,
     /// The answer is a touch of a security key, not the password.
     pub key: bool,
+    pub attempts: KeyAttempts,
+    // Once offered, a password stays available if the user retries the key.
+    password_offered: bool,
     /// The key wants its PIN, and the field is for that.
     pub pin: bool,
     pub key_note: KeyNote,
+    pub choices: vaultd_proto::token::KeyChoices,
+    pub kind: Option<vaultd_proto::token::KeyKind>,
     /// What last happened to a touch, and when.
     pub flash: Option<(Flash, Instant)>,
 }
@@ -104,8 +109,12 @@ impl View {
             round,
             width,
             key: request.key == PromptKey::Only,
+            attempts: KeyAttempts::default(),
+            password_offered: false,
             pin: false,
             key_note: KeyNote::Ready,
+            choices: Default::default(),
+            kind: None,
             flash: None,
             request,
         }
@@ -118,8 +127,37 @@ impl View {
     }
 
     /// Whether the user may switch between the password and a key.
-    fn can_switch(&self) -> bool {
+    pub fn can_switch(&self) -> bool {
+        self.optional_key() && self.password_offered
+    }
+
+    pub fn optional_key(&self) -> bool {
         self.request.key == PromptKey::Offer
+    }
+
+    pub fn start(&mut self, present: impl FnOnce() -> bool) {
+        if self.optional_key() {
+            self.key = present();
+            self.password_offered = !self.key;
+        }
+    }
+
+    pub fn require_key(&mut self) {
+        self.request.key = PromptKey::Only;
+        self.choose(true);
+    }
+
+    pub fn choose(&mut self, key: bool) {
+        self.key = key;
+        self.password_offered |= !key;
+        self.attempts = KeyAttempts::default();
+        self.pin = false;
+        self.key_note = KeyNote::Ready;
+        self.flash = None;
+        self.wrong = false;
+        self.field.clear();
+        self.focus_field = true;
+        self.state = State::Editing;
     }
 
     /// The request in one breath, for a screen reader: what the heading,
@@ -168,6 +206,7 @@ impl View {
             // would count as a wrong one.
             let pin = (self.pin && !self.field.is_empty()).then(|| self.field.take());
             return PromptAnswer::Key {
+                device: self.choices.selected.clone(),
                 lifetime: self.lifetime,
                 pin,
             };
@@ -431,7 +470,7 @@ impl View {
                 _ => Mark::Still,
             };
             let spoken = format!("{}. {asked}", text::key_touch(&self.request));
-            widgets::touch(ui, look.palette, mark, &spoken);
+            widgets::touch(ui, look.palette, self.kind, mark, &spoken);
             None
         };
 
@@ -451,7 +490,11 @@ impl View {
                     Some((text::key_not_enrolled(), palette.error))
                 }
                 KeyNote::Needed => Some((text::key_needed(), palette.text)),
-                _ => closing(ui),
+                _ => closing(ui)
+                    .filter(|_| {
+                        deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(8)
+                    })
+                    .or_else(|| self.kind.map(|kind| (text::key_hint(kind), palette.text))),
             },
             State::Checking => Some((text::checking(), palette.muted)),
             State::Throttled(until) => {
@@ -466,6 +509,9 @@ impl View {
                 _ => closing(ui),
             },
             State::Editing if self.wrong => Some((text::wrong_password(), palette.error)),
+            State::Editing if matches!(self.key_note, KeyNote::Failed(_)) => {
+                Some((text::key_fallback(), palette.text))
+            }
             State::Editing => closing(ui),
         };
         // The line is always there, so the window keeps its height as
@@ -479,7 +525,17 @@ impl View {
             // Under the fingerprint, which is centred.
             ui.vertical_centered(|ui| ui.label(line));
         }
-        ui.add_space(12.0);
+        if shows_field {
+            ui.add_space(12.);
+        } else {
+            ui.add_space(11.);
+            if vault_prompt::touch::picker(ui, &mut self.choices) {
+                self.choose(true);
+                self.kind = self.choices.selected().map(|d| d.kind);
+                return Action::Submit;
+            }
+            ui.add_space(if self.can_switch() { 8. } else { 20. });
+        }
 
         let (no, yes) = match self.request.what {
             PromptWhat::Unlock => (text::cancel(), text::unlock()),
@@ -505,22 +561,8 @@ impl View {
                 })
                 .inner;
             if switch.clicked() {
-                self.key = !self.key;
-                self.pin = false;
-                self.key_note = KeyNote::Ready;
-                self.wrong = false;
-                self.field.clear();
-                self.focus_field = true;
-                if self.key {
-                    // Choosing the key is choosing to touch it: it is
-                    // asked at once.
-                    submit = true;
-                } else {
-                    // A key that was asked keeps waiting until it gives
-                    // up, and a touch still answers; the password is
-                    // taken meanwhile.
-                    self.state = State::Editing;
-                }
+                self.choose(!self.key);
+                submit = self.key;
             }
             ui.add_space(8.0);
         }
@@ -588,6 +630,7 @@ pub fn measure(request: &PromptRequest, fonts: &Fonts, name: &str) -> Vec2 {
                     width,
                 );
                 view.key = key;
+                view.password_offered = true;
                 ui.scope(|ui| height = f32::max(height, view.show(ui).1));
             }
         });

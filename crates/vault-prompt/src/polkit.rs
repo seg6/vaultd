@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Label, Margin, RichText, Ui, Vec2, vec2};
+use vault_prompt::selection::PolkitPrompt;
 use vaultd_proto::polkit::PolkitRequest;
+use vaultd_proto::token::KeyKind;
 
 use crate::dialog::{Ending, Prompt};
 use crate::field::PasswordField;
@@ -116,6 +118,9 @@ pub struct PolkitView {
     pub note: Option<(String, Tone)>,
     focus_field: bool,
     flash: Option<(Flash, Instant)>,
+    kind: Option<KeyKind>,
+    picker: Option<vault_prompt::selection::Picker>,
+    choices: vaultd_proto::token::KeyChoices,
 }
 
 /// A rough guess from what PAM says that it is waiting for a touch or a
@@ -156,6 +161,9 @@ impl PolkitView {
             note: None,
             focus_field: true,
             flash: None,
+            kind: None,
+            picker: None,
+            choices: Default::default(),
         }
     }
 
@@ -332,7 +340,7 @@ impl PolkitView {
                             match row.kind {
                                 RowKind::Command => {}
                                 RowKind::Name => {
-                                    for line in command_lines(ui, &row.value) {
+                                    for line in action_lines(&row.value, columns(ui)) {
                                         ui.add(mono(line));
                                     }
                                 }
@@ -423,8 +431,13 @@ impl PolkitView {
                     _ if self.waiting() => Mark::Waiting,
                     _ => Mark::Still,
                 };
+                if let Some(picker) = &self.picker {
+                    picker.poll(&mut self.choices);
+                    self.kind =
+                        (!self.choices.devices.is_empty()).then(|| self.choices.prompt_kind());
+                }
                 let spoken = format!("{}. {asked}", text::polkit_touch());
-                widgets::touch(ui, look.palette, mark, &spoken);
+                widgets::touch(ui, look.palette, self.kind, mark, &spoken);
                 None
             }
         };
@@ -438,6 +451,10 @@ impl PolkitView {
             None if self.state == State::Checking && shows_field => {
                 (text::checking(), palette.muted)
             }
+            None if self.waiting() => match self.kind {
+                Some(kind) => (text::key_hint(kind), palette.text),
+                None => (" ".into(), palette.bg),
+            },
             None => (" ".to_owned(), palette.bg),
         };
         let line = RichText::new(line).size(SMALL).color(color);
@@ -446,8 +463,17 @@ impl PolkitView {
         } else {
             ui.vertical_centered(|ui| ui.add(Label::new(line).wrap()));
         }
-        ui.add_space(12.0);
-
+        if shows_field {
+            ui.add_space(12.);
+        } else {
+            ui.add_space(11.);
+            if vault_prompt::touch::picker(ui, &mut self.choices)
+                && let Some(picker) = &self.picker
+            {
+                picker.switch(&self.choices);
+            }
+            ui.add_space(20.);
+        }
         let ready = editing && !self.field.is_empty();
         let mut submit = ready
             && field.is_some_and(|field| field.has_focus())
@@ -479,14 +505,31 @@ impl PolkitView {
 /// and inside a word only where it is longer than a line: nothing of it is
 /// left out.
 fn command_lines(ui: &Ui, command: &str) -> Vec<String> {
+    wrap_columns(command, columns(ui))
+}
+
+/// Keep the operation intact when a dotted polkit name needs a second line.
+fn action_lines(name: &str, width: usize) -> Vec<String> {
+    if name.chars().count() > width
+        && let Some((prefix, operation)) = name.rsplit_once('.')
+        && !operation.is_empty()
+        && prefix.chars().count() < width
+    {
+        let mut lines = vec![format!("{prefix}.")];
+        lines.extend(wrap_columns(operation, width));
+        return lines;
+    }
+    wrap_columns(name, width)
+}
+
+fn columns(ui: &Ui) -> usize {
     let glyph = ui
         .painter()
         .layout_no_wrap("M".into(), path_font(), egui::Color32::PLACEHOLDER)
         .size()
         .x
         .max(1.0);
-    let columns = ((ui.available_width() / glyph).floor() as usize).max(8);
-    wrap_columns(command, columns)
+    ((ui.available_width() / glyph).floor() as usize).max(8)
 }
 
 /// The lines of a command that are shown: all of them up to
@@ -582,6 +625,7 @@ const RESTARTS: u32 = 3;
 pub struct PolkitDialog {
     view: PolkitView,
     reach: Reach,
+    registration: Option<PolkitPrompt>,
     session: Option<Session>,
     wake: Arc<dyn Fn() + Send + Sync>,
     ending: Ending,
@@ -593,11 +637,17 @@ pub struct PolkitDialog {
 }
 
 impl PolkitDialog {
-    pub fn new(view: PolkitView, reach: Reach, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn new(
+        view: PolkitView,
+        reach: Reach,
+        registration: Option<PolkitPrompt>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let wake = Mutex::new(wake);
         let mut dialog = PolkitDialog {
             view,
             reach,
+            registration,
             session: None,
             wake: Arc::new(move || (wake.lock().expect("wake lock"))()),
             ending: Ending::None,
@@ -663,6 +713,9 @@ impl PolkitDialog {
     /// The run ended without the user being let in.
     fn failed(&mut self) {
         self.session = None;
+        self.view.picker = None;
+        self.view.choices = Default::default();
+        self.view.kind = None;
         if self.answered {
             self.restarts = 0;
             self.view.note = Some((text::polkit_wrong(), Tone::Error));
@@ -681,6 +734,8 @@ impl PolkitDialog {
     fn heard(&mut self, said: Said) {
         match said {
             Said::Ask { text, .. } => {
+                self.view.picker = None;
+                self.view.choices = Default::default();
                 let label = text::polkit_field(
                     &text,
                     &self.view.request.user,
@@ -694,6 +749,25 @@ impl PolkitDialog {
                 self.view.focus_field = true;
             }
             Said::Info(text) if asks_for_touch(&text) => {
+                self.view.choices = Default::default();
+                self.view.picker = self
+                    .registration
+                    .as_ref()
+                    .filter(|_| {
+                        text.trim() == "Use your security key to approve."
+                            && !self.view.request.other_user
+                    })
+                    .map(|prompt| {
+                        let wake = Arc::clone(&self.wake);
+                        prompt.picker(move || wake())
+                    });
+                self.view.kind = if self.view.picker.is_some() {
+                    None
+                } else if text.to_lowercase().contains("finger") {
+                    Some(KeyKind::Fingerprint)
+                } else {
+                    Some(KeyKind::Hardware)
+                };
                 self.view.mode = Mode::Touch;
                 self.view.state = State::Checking;
             }
@@ -808,7 +882,7 @@ mod tests {
             false,
             WIDTH,
         );
-        PolkitDialog::new(view, reach, || {})
+        PolkitDialog::new(view, reach, None, || {})
     }
 
     fn poll_until(dialog: &mut PolkitDialog, done: impl Fn(&PolkitDialog) -> bool) {
@@ -818,6 +892,20 @@ mod tests {
             dialog.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_cue_without_live_selection_never_offers_a_phantom_choice() {
+        let (reach, helper) = fake_helper(vec![
+            "PAM_TEXT_INFO Use your security key to approve.",
+            "SUCCESS",
+        ]);
+        let mut dialog = dialog(reach);
+        poll_until(&mut dialog, |d| d.ending == Ending::Accepted);
+        assert_eq!(dialog.view.kind, Some(KeyKind::Hardware));
+        assert!(dialog.view.choices.devices.is_empty());
+        assert!(dialog.view.picker.is_none());
+        helper.join().unwrap();
     }
 
     #[test]
@@ -855,6 +943,16 @@ mod tests {
         assert_eq!(dialog.view.state, State::Stuck);
         dialog.cancel();
         assert_eq!(dialog.ending, Ending::Cancelled);
+    }
+
+    #[test]
+    fn the_action_keeps_the_operation_together() {
+        let name = "org.freedesktop.systemd1.manage-units";
+        assert_eq!(
+            action_lines(name, 31),
+            ["org.freedesktop.systemd1.", "manage-units"]
+        );
+        assert_eq!(action_lines(name, 48), [name]);
     }
 
     #[test]

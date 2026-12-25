@@ -179,6 +179,8 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
         return End::Lost;
     }
     let mut wrong = 0;
+    let mut wrong_keys = 0;
+    let mut key_required = job.request.key == PromptKey::Only;
     loop {
         let mut fds = [
             events::pollfd(sock.as_fd()),
@@ -208,7 +210,16 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             Ok(PromptAnswer::Password { password, lifetime }) => {
                 (Answer::Password(password), lifetime)
             }
-            Ok(PromptAnswer::Key { lifetime, pin }) => (Answer::Key(pin), lifetime),
+            Ok(PromptAnswer::Key { .. }) if wrong_keys >= MAX_WRONG => {
+                dismiss("wrong security key at prompt", Close::WrongPasswords);
+                tell(PromptVerdict::Closed);
+                return End::Settled;
+            }
+            Ok(PromptAnswer::Key {
+                lifetime,
+                pin,
+                device,
+            }) => (Answer::Key(pin, device), lifetime),
             Ok(PromptAnswer::Cancel) => {
                 dismiss("at prompt", Close::Declined);
                 return End::Settled;
@@ -233,6 +244,8 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
             tell(match progress {
                 Progress::Insert => PromptVerdict::Insert,
                 Progress::Touch => PromptVerdict::Touch,
+                Progress::Choices(choices) => PromptVerdict::Choices(choices),
+                Progress::Using(kind) => PromptVerdict::Using(kind),
             })
         };
         let settled = inner.settle(
@@ -264,11 +277,16 @@ fn converse(inner: &Inner, job: &Job, sock: &UnixStream) -> End {
                 }
                 tell(PromptVerdict::WrongPassword);
             }
-            Ok(Checked::NeedsKey) => tell(PromptVerdict::NeedsKey),
+            Ok(Checked::NeedsKey) => {
+                key_required = true;
+                tell(PromptVerdict::NeedsKey);
+            }
             Ok(Checked::Key(why)) => {
                 if matches!(why, TokenError::NotEnrolled | TokenError::PinWrong { .. }) {
-                    wrong += 1;
-                    if wrong >= MAX_WRONG {
+                    // Exhausting an optional key must leave room for the
+                    // password without permitting a fourth key guess.
+                    wrong_keys += 1;
+                    if key_required && wrong_keys >= MAX_WRONG {
                         dismiss("wrong security key at prompt", Close::WrongPasswords);
                         tell(PromptVerdict::Closed);
                         return End::Settled;

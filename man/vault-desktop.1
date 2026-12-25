@@ -7,7 +7,9 @@ vault-desktop \- manage personal credentials and application lookups
 .SH DESCRIPTION
 Open an existing vault with its password or security key.
 When the vault has an enrolled key and a FIDO device is present, the
-desktop asks for a touch or fingerprint first. If the key requires a PIN,
+desktop asks for a touch or fingerprint first. Where a password is
+allowed, the desktop switches to it after three failed attempts or
+when the key is unavailable. If the key requires a PIN,
 enter it when prompted. A password unlock still requires a subsequent
 touch if the vault requires key approval.
 .PP

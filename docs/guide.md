@@ -216,27 +216,43 @@ keep the code somewhere other than this machine.
 
 ## Use a security key
 
-A FIDO2 security key, such as a YubiKey 5 or Bio, can unlock the store
-and answer prompts. The key needs a PIN or a fingerprint; vaultd always
-asks the key to check one.
+A FIDO2 key with hmac-secret can unlock the store and answer prompts.
+The key verifies you with a PIN or a built-in method such as Face ID or a
+fingerprint. List connected devices separately from enrolled credentials.
 
 ```sh
-vaultctl key add --label desk
+vaultctl key devices
 vaultctl key list
-vaultctl key test
 ```
 
-Adding a key takes the password and two touches. After that the key
-unlocks the store on its own:
+With several devices connected, choose the new one explicitly. The name
+you give a credential is only a label. For example, to authorize the change
+with an enrolled YubiKey and register nod in system mode, run
 
 ```sh
-vaultctl unlock --key
+sudo vaultctl --owner "$USER" key add nod --device nod --approve-with yubikey
+vaultctl key test --device nod
 ```
 
-At a prompt, choose "Use security key" and touch the key: the touch is
-the Allow. Where the store takes only a key, the prompt opens already
-waiting for it. A key without a fingerprint reader asks for its PIN
-first.
+In user mode omit `sudo` and `--owner "$USER"`. The store's approval policy
+still applies. A password may be required to unlock first. Open nod on your
+phone and approve twice, once to register and once to verify. Both steps
+use the same open device. If a selector matches multiple devices, use the
+current path from `vaultctl key devices`. Paths can change on reconnect.
+
+Adding a key makes it the default. A later successful verification with
+another key moves the preference to that key. `vaultctl unlock --key`
+tries the preferred connected model. Use `vaultctl unlock --key --device nod` to choose nod instead.
+A device name is a routing hint. A credential must still verify. Matching
+models and tied last-use times require a choice. On the desktop, choose
+another device below the animation to cancel the current request and
+start a new one. PINs stay with the original device.
+
+`vaultctl keys list` also lists credentials. For removal, select an
+approver with `key delete KEY --approve-with DEVICE`. When possible the
+default is a different enrolled model. A locked store with records from
+an earlier release may need one ordinary unlock to refresh the model
+information available to PAM.
 
 ### Answer with the key only
 
@@ -279,9 +295,19 @@ systemctl --user enable --now vault-polkit-agent
 ```
 
 What the prompt asks for is what PAM asks for in `/etc/pam.d/polkit-1`.
-With pam_u2f before the password, a key's touch answers it, and the
-prompt shows the fingerprint; without a key plugged in, it asks for the
-password:
+In system mode, use the vault's enrolled key for polkit and sudo while
+leaving the vault locked. Place this line before the existing password
+authentication step in each service's PAM configuration.
+
+```
+auth       sufficient   pam_vaultd.so key verify_only
+```
+
+Use `pam_vaultd.so key` without `verify_only` for login and screen unlock
+when those should open the vault. After upgrading an existing vault,
+unlock it once to prepare verification for use while locked.
+
+For keys registered separately with pam_u2f, the corresponding setup is
 
 ```
 auth       sufficient   pam_u2f.so cue

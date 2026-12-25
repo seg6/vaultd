@@ -30,9 +30,13 @@ vault\-prompt \- the consent prompt of vaultd and its polkit agent
 .SH DESCRIPTION
 .B vault\-prompt
 shows one request. The request says which program wants which secrets,
-or that the store is to be unlocked. The prompt sends the core the store
-password that the user types and how long the answer holds. It holds no
-keys and decides nothing.
+or that the store is to be unlocked. The core verifies the answer.
+.PP
+If the vault has an enrolled key and a FIDO device is present, the
+prompt starts by asking for a touch or fingerprint. When a password is
+allowed, the password field appears after three failed attempts or
+as soon as the key is unavailable. A key PIN request does not count
+as a failed attempt. A required touch cannot be replaced by a password.
 .PP
 .BR vaultd (1)
 starts the prompt. The core starts only the prompt installed next to

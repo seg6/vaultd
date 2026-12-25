@@ -226,7 +226,7 @@ pub(crate) struct Consents {
 pub(crate) enum Answer {
     Password(Secret),
     /// A touch of a key, with its PIN if it wants one.
-    Key(Option<Secret>),
+    Key(Option<Secret>, Option<String>),
 }
 
 /// What became of a password given for a request.
@@ -1232,7 +1232,7 @@ impl Inner {
         let by = file_name(&caller.subject.exe);
         let given = match (answer.password, answer.key) {
             (Some(password), _) => Some(Answer::Password(password)),
-            (None, Some(key)) => Some(Answer::Key(key.pin)),
+            (None, Some(key)) => Some(Answer::Key(key.pin, key.device)),
             (None, None) => None,
         };
         let Some(given) = given else {
@@ -1324,6 +1324,7 @@ impl Inner {
             Master(Option<Key>),
             Touched,
         }
+        let mut used = None;
         let (proof, level) = match answer {
             Answer::Password(password) => (
                 Proof::Master(material.try_credential(&Credential::Password(password))),
@@ -1331,7 +1332,7 @@ impl Inner {
             ),
             // A locked store is opened by the key's hmac-secret, which it
             // gives only to a verified user: that is the touch too.
-            Answer::Key(pin) if locked => {
+            Answer::Key(pin, device) if locked => {
                 let store_id = material.store_id();
                 let credentials = material.key_credentials();
                 if credentials.is_empty() {
@@ -1339,11 +1340,14 @@ impl Inner {
                 }
                 let asserted = self.consent.tokens.assert(
                     TokenRequest::Assert {
+                        hints: self.key_hints()?,
+                        device,
                         rp: token::rp(store_id),
                         credentials,
                         challenge: token::challenge(store_id, "unlock").to_vec(),
                         salt: Some(token::unlock_salt(store_id).to_vec()),
                         pin,
+                        no_wait: false,
                     },
                     progress,
                     stop,
@@ -1352,17 +1356,20 @@ impl Inner {
                     Ok(asserted) => asserted,
                     Err(why) => return Ok(Checked::Key(why)),
                 };
+                used = Some((asserted.credential.clone(), asserted.kind));
                 let master = asserted
                     .hmac
                     .as_ref()
                     .and_then(|hmac| material.try_key(&asserted.credential, hmac.expose()));
                 (Proof::Master(master), Level::Touch)
             }
-            Answer::Key(pin) => match self.touch(material.store_id(), pin, progress, stop) {
-                Ok(_) => (Proof::Touched, Level::Touch),
-                Err(Error::Token(why)) => return Ok(Checked::Key(why)),
-                Err(err) => return Err(err),
-            },
+            Answer::Key(pin, device) => {
+                match self.touch(material.store_id(), pin, device, progress, stop) {
+                    Ok(_) => (Proof::Touched, Level::Touch),
+                    Err(Error::Token(why)) => return Ok(Checked::Key(why)),
+                    Err(err) => return Err(err),
+                }
+            }
         };
         // The requester may have become another program since it asked. The
         // grant is for what it is now, or for nothing.
@@ -1396,6 +1403,7 @@ impl Inner {
             state.log(record);
             return Ok(Checked::Wrong);
         }
+        state.remember_unlock(used)?;
         state.failures.clear();
         // An unlock that was answered is answered here, not settled by
         // the store opening.

@@ -24,10 +24,15 @@ pub struct Gate {
     pub locked: bool,
     pub system: bool,
     pub can_switch: bool,
+    pub(super) attempts: vaultd_proto::token::KeyAttempts,
+    pub(super) password_offered: bool,
     pub method: Method,
     pub proof: PasswordField,
     pub focus: bool,
     pub automatic: bool,
+    pub picker: Option<vault_prompt::selection::Picker>,
+    pub choices: vaultd_proto::token::KeyChoices,
+    pub key_kind: vaultd_proto::token::KeyKind,
     pub notice: Option<&'static str>,
 }
 
@@ -39,6 +44,8 @@ impl Gate {
             locked: status.state == StoreState::Locked,
             system: status.mode == Mode::System,
             can_switch,
+            attempts: Default::default(),
+            password_offered: !prefer_key,
             method: if prefer_key {
                 Method::Touch
             } else {
@@ -47,11 +54,19 @@ impl Gate {
             proof: PasswordField::new(),
             focus: true,
             automatic: prefer_key,
+            picker: None,
+            choices: Default::default(),
+            key_kind: vaultd_proto::token::KeyKind::Hardware,
             notice: None,
         }
     }
 
+    pub fn show_switch(&self) -> bool {
+        self.can_switch && self.password_offered
+    }
+
     pub fn choose(&mut self, method: Method) {
+        self.attempts = Default::default();
         self.proof.clear();
         self.method = method;
         self.focus = true;
@@ -61,15 +76,26 @@ impl Gate {
     pub(super) fn rejected(&mut self, receipt: Receipt) -> String {
         use vaultd_proto::token::TokenError;
         self.automatic = false;
+        self.picker = None;
         self.focus = true;
         match receipt {
             Receipt::KeyFailure(error) => {
+                if self.can_switch && self.attempts.fallback(&error) {
+                    self.choose(Method::Password);
+                    self.password_offered = true;
+                    return match error {
+                        TokenError::NoKey => "Key disconnected. Enter your vault password.".into(),
+                        TokenError::NotEnrolled => "This key is not enrolled in this vault.".into(),
+                        _ => "Key verification failed. Enter your vault password.".into(),
+                    };
+                }
                 self.method = match error {
                     TokenError::PinRequired
                     | TokenError::PinWrong { .. }
                     | TokenError::UvBlocked => Method::Pin,
-                    TokenError::NoKey | TokenError::NotEnrolled if self.can_switch => {
-                        Method::Password
+                    TokenError::NoMatch | TokenError::NoTouch if self.can_switch => {
+                        self.automatic = true;
+                        Method::Touch
                     }
                     _ => Method::Touch,
                 };
@@ -80,9 +106,6 @@ impl Gate {
                     }
                     TokenError::NoMatch => "The key could not verify you. Try again.".into(),
                     TokenError::NoTouch => "Touch timed out. Try again when ready.".into(),
-                    TokenError::NoKey if self.can_switch => {
-                        "Key disconnected. Use your password or reconnect the key.".into()
-                    }
                     TokenError::NotEnrolled => "This key is not enrolled in this vault.".into(),
                     TokenError::NoKey => "Insert your security key and try again.".into(),
                     _ => error.to_string(),

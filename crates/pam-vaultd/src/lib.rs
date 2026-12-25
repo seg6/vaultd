@@ -40,7 +40,9 @@
 )]
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -52,10 +54,39 @@ pub struct PamHandle {
 }
 
 const PAM_SUCCESS: c_int = 0;
+const PAM_AUTH_ERR: c_int = 7;
+const PAM_AUTHINFO_UNAVAIL: c_int = 9;
 const PAM_IGNORE: c_int = 25;
+const PAM_CONV: c_int = 5;
 const PAM_AUTHTOK: c_int = 6;
 const PAM_OLDAUTHTOK: c_int = 7;
 const PAM_UPDATE_AUTHTOK: c_int = 0x2000;
+const PAM_TEXT_INFO: c_int = 4;
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: c_int,
+    msg: *const c_char,
+}
+
+#[repr(C)]
+struct PamResponse {
+    resp: *mut c_char,
+    resp_retcode: c_int,
+}
+
+type PamConvFn = unsafe extern "C" fn(
+    num_msg: c_int,
+    msg: *mut *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata_ptr: *mut c_void,
+) -> c_int;
+
+#[repr(C)]
+struct PamConv {
+    conv: Option<PamConvFn>,
+    appdata_ptr: *mut c_void,
+}
 
 type Cleanup = unsafe extern "C" fn(*mut PamHandle, *mut c_void, c_int);
 
@@ -73,6 +104,13 @@ unsafe extern "C" {
     fn pam_get_data(pamh: *const PamHandle, name: *const c_char, data: *mut *const c_void)
     -> c_int;
     fn pam_getenv(pamh: *mut PamHandle, name: *const c_char) -> *const c_char;
+    fn pam_prompt(
+        pamh: *mut PamHandle,
+        style: c_int,
+        answer: *mut *mut c_char,
+        format: *const c_char,
+        ...
+    ) -> c_int;
     fn pam_syslog(pamh: *const PamHandle, priority: c_int, format: *const c_char, ...);
 }
 
@@ -80,6 +118,9 @@ unsafe extern "C" {
 const STASH: &CStr = c"pam_vaultd_authtok";
 const DEFAULT_HELPER: &str = "/usr/bin/vaultctl";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_KEY_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CUE: &CStr = c"Use your security key to approve.";
 /// How long `session` waits for the user's service manager to open the
 /// core's socket, out of the same budget.
 const SOCKET_WAIT: Duration = Duration::from_secs(2);
@@ -91,6 +132,10 @@ struct Options {
     socket: Option<PathBuf>,
     timeout: Duration,
     debug: bool,
+    key: bool,
+    verify_only: bool,
+    cue: bool,
+    picker: bool,
 }
 
 impl Options {
@@ -102,7 +147,12 @@ impl Options {
             socket: None,
             timeout: DEFAULT_TIMEOUT,
             debug: false,
+            key: false,
+            verify_only: false,
+            cue: true,
+            picker: false,
         };
+        let mut explicit_timeout = false;
         if argv.is_null() {
             return options;
         }
@@ -118,6 +168,17 @@ impl Options {
             };
             if arg == "debug" {
                 options.debug = true;
+            } else if arg == "key" {
+                options.key = true;
+            } else if arg == "verify_only" {
+                options.key = true;
+                options.verify_only = true;
+            } else if arg == "picker" {
+                options.picker = true;
+            } else if arg == "nocue" {
+                options.cue = false;
+            } else if arg == "cue" {
+                options.cue = true;
             } else if let Some(path) = arg.strip_prefix("helper=") {
                 options.helper = PathBuf::from(path);
             } else if let Some(path) = arg.strip_prefix("socket=") {
@@ -126,10 +187,133 @@ impl Options {
                 && let Ok(seconds) = seconds.parse::<u64>()
             {
                 options.timeout = Duration::from_secs(seconds.clamp(1, 30));
+                explicit_timeout = true;
             }
+        }
+        if options.key && !explicit_timeout {
+            options.timeout = DEFAULT_KEY_TIMEOUT;
         }
         options
     }
+}
+
+fn polkit_service(pamh: *const PamHandle) -> bool {
+    const PAM_SERVICE: c_int = 1;
+    let mut name = ptr::null();
+    // SAFETY: PAM owns the service name, a NUL-terminated string for this transaction.
+    unsafe {
+        pam_get_item(pamh, PAM_SERVICE, &mut name) == PAM_SUCCESS
+            && !name.is_null()
+            && CStr::from_ptr(name.cast()) == c"polkit-1"
+    }
+}
+
+fn send_info(pamh: *const PamHandle, text: &CStr) {
+    let mut conv_ptr: *const c_void = ptr::null();
+    // SAFETY: PAM fills in a pointer to its PamConv struct.
+    if unsafe { pam_get_item(pamh, PAM_CONV, &mut conv_ptr) } != PAM_SUCCESS || conv_ptr.is_null() {
+        return;
+    }
+    // SAFETY: PAM_CONV item is a valid PamConv owned by PAM.
+    let conv = unsafe { &*conv_ptr.cast::<PamConv>() };
+    let Some(func) = conv.conv else {
+        return;
+    };
+    let message = PamMessage {
+        msg_style: PAM_TEXT_INFO,
+        msg: text.as_ptr(),
+    };
+    let mut msg_ptr: *const PamMessage = &message;
+    let mut resp_ptr: *mut PamResponse = ptr::null_mut();
+    // SAFETY: single PamMessage pointer; free any response PAM allocated.
+    let rc = unsafe { func(1, &mut msg_ptr, &mut resp_ptr, conv.appdata_ptr) };
+    if rc == PAM_SUCCESS && !resp_ptr.is_null() {
+        // SAFETY: resp_ptr is a single PamResponse allocated by the conversation callback.
+        unsafe {
+            let resp_str = (*resp_ptr).resp;
+            if !resp_str.is_null() {
+                libc::free(resp_str.cast());
+            }
+            libc::free(resp_ptr.cast());
+        }
+    }
+}
+
+/// Only short, fixed-alphabet metadata crosses the PAM conversation.
+/// A visible question is a picker update, never a password or PIN prompt.
+fn picker_message(pamh: *mut PamHandle, channel: &UnixDatagram) -> bool {
+    const PAM_PROMPT_ECHO_ON: c_int = 2;
+    let mut buffer = [0u8; 64];
+    let length = match channel.recv(&mut buffer) {
+        Ok(length) => length,
+        Err(e) => {
+            return matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            );
+        }
+    };
+    let Some(data) = buffer.get(..length) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    let Some((selected, methods)) = text
+        .strip_prefix("vaultd-key-v1 ")
+        .and_then(|line| line.split_once(' '))
+    else {
+        return false;
+    };
+    if !(1..=16).contains(&methods.len())
+        || !methods.bytes().all(|b| b"bfstnyk".contains(&b))
+        || picker_index(selected, methods.len()).is_none()
+    {
+        return false;
+    }
+    let Ok(message) = CString::new(text) else {
+        return false;
+    };
+    if methods.len() == 1 {
+        send_info(pamh, &message);
+        return true;
+    }
+    let mut reply = ptr::null_mut();
+    // SAFETY: the PAM handle belongs to this transaction. pam_prompt writes
+    // an allocated C string, freed here after extracting only a valid index.
+    let result = unsafe {
+        pam_prompt(
+            pamh,
+            PAM_PROMPT_ECHO_ON,
+            &mut reply,
+            c"%s".as_ptr(),
+            message.as_ptr(),
+        )
+    };
+    if reply.is_null() {
+        return false;
+    }
+    // SAFETY: a non-null PAM response remains readable until free below.
+    let index = unsafe { CStr::from_ptr(reply) }
+        .to_str()
+        .ok()
+        .and_then(|text| picker_index(text, methods.len()));
+    // SAFETY: allocated by pam_prompt above. It is not retained.
+    unsafe { libc::free(reply.cast()) };
+    let Some(index) = index.filter(|_| result == PAM_SUCCESS) else {
+        return false;
+    };
+    // A verified helper can exit while the screen is responding. In that
+    // case let waitpid collect its actual status on the next iteration.
+    match channel.send(index.to_string().as_bytes()) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+    }
+}
+
+fn picker_index(text: &str, count: usize) -> Option<usize> {
+    let index = text.parse::<usize>().ok()?;
+    (index <= count && text == index.to_string()).then_some(index)
 }
 
 fn log(pamh: *const PamHandle, options: &Options, message: &str) {
@@ -364,6 +548,27 @@ fn run_helper(
     input: &[u8],
     deadline: Instant,
 ) -> bool {
+    run_helper_mode(
+        options,
+        Some(user),
+        socket,
+        arguments,
+        Some(input),
+        None,
+        deadline,
+    )
+}
+
+/// Runs the helper with optional privilege drop and optional password pipe.
+fn run_helper_mode(
+    options: &Options,
+    drop_to: Option<&User>,
+    socket: &Path,
+    arguments: &[&CStr],
+    input: Option<&[u8]>,
+    picker: Option<*mut PamHandle>,
+    deadline: Instant,
+) -> bool {
     let (Ok(helper), Ok(socket)) = (
         CString::new(options.helper.as_os_str().as_bytes()),
         CString::new(socket.as_os_str().as_bytes()),
@@ -372,17 +577,28 @@ fn run_helper(
     };
     // Everything the child needs is made before the fork: between fork and
     // exec it may only make system calls.
-    let mut argv: Vec<*const c_char> = vec![
-        helper.as_ptr(),
-        c"--socket".as_ptr(),
-        socket.as_ptr(),
-        c"--password-fd".as_ptr(),
-        c"0".as_ptr(),
-    ];
+    let mut argv: Vec<*const c_char> = vec![helper.as_ptr(), c"--socket".as_ptr(), socket.as_ptr()];
+    if input.is_some() {
+        argv.push(c"--password-fd".as_ptr());
+        argv.push(c"0".as_ptr());
+    } else {
+        argv.push(c"--no-input".as_ptr());
+    }
     argv.extend(arguments.iter().map(|argument| argument.as_ptr()));
     argv.push(ptr::null());
     let envp: [*const c_char; 2] = [c"LANG=C".as_ptr(), ptr::null()];
 
+    let channel = if picker.is_some() {
+        let Ok((parent, child)) = UnixDatagram::pair() else {
+            return false;
+        };
+        if parent.set_nonblocking(true).is_err() || child.as_raw_fd() <= 2 {
+            return false;
+        }
+        Some((parent, child))
+    } else {
+        None
+    };
     let mut pipe = [-1 as c_int; 2];
     // SAFETY: pipe2 fills in two descriptors.
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -410,6 +626,11 @@ fn run_helper(
     // SAFETY: a descriptor this function opened.
     unsafe { libc::fcntl(write_end, libc::F_SETFL, libc::O_NONBLOCK) };
 
+    let stdin_fd = channel
+        .as_ref()
+        .map(|(_, child)| child.as_raw_fd())
+        .unwrap_or(if input.is_some() { read_end } else { null });
+
     // The program that loaded this module may collect or ignore children
     // itself. For the life of this one it must do neither, or how the
     // helper ended is lost. This is for the whole process, as it is in
@@ -433,19 +654,32 @@ fn run_helper(
         // SAFETY: system calls on descriptors and pointers made before the
         // fork; every path ends in exec or _exit.
         unsafe {
-            if libc::dup2(read_end, 0) < 0 || libc::dup2(null, 1) < 0 || libc::dup2(null, 2) < 0 {
+            if libc::dup2(stdin_fd, 0) < 0 || libc::dup2(null, 1) < 0 || libc::dup2(null, 2) < 0 {
                 libc::_exit(126);
             }
-            // Become the user for good, groups first while that is still
-            // allowed. Skipped when the module already runs as the user.
-            if libc::geteuid() == 0
-                && (libc::setgroups(0, ptr::null()) != 0
-                    || libc::setgid(user.gid) != 0
-                    || libc::setuid(user.uid) != 0)
-            {
-                libc::_exit(126);
-            }
-            if libc::getuid() != user.uid || libc::geteuid() != user.uid {
+            if let Some(user) = drop_to {
+                // Become the user for good, groups first while that is still
+                // allowed. Skipped when the module already runs as the user.
+                if libc::geteuid() == 0
+                    && (libc::setgroups(0, ptr::null()) != 0
+                        || libc::setgid(user.gid) != 0
+                        || libc::setuid(user.uid) != 0)
+                {
+                    libc::_exit(126);
+                }
+                if libc::getuid() != user.uid || libc::geteuid() != user.uid {
+                    libc::_exit(126);
+                }
+            } else if libc::geteuid() == 0 {
+                // Staying root (for the root-only admin socket): align real
+                // and effective ids so the target user cannot inspect it.
+                if libc::setgroups(0, ptr::null()) != 0
+                    || libc::setgid(0) != 0
+                    || libc::setuid(0) != 0
+                {
+                    libc::_exit(126);
+                }
+            } else {
                 libc::_exit(126);
             }
             // Nothing of the login program's is passed on, or nothing is
@@ -458,14 +692,17 @@ fn run_helper(
         }
     }
 
+    let control = channel.map(|(parent, _)| parent);
     let mut succeeded = false;
-    if child > 0 {
+    if child > 0
+        && let Some(bytes) = input
+    {
         // The reading end is still open here, so a child that is already
         // gone means an unread pipe and not a signal that ends the login
         // program. The passwords are far shorter than a pipe holds, and
         // the writing end does not wait.
-        // SAFETY: `input` is valid for its length.
-        unsafe { libc::write(write_end, input.as_ptr().cast(), input.len()) };
+        // SAFETY: `bytes` is valid for its length.
+        unsafe { libc::write(write_end, bytes.as_ptr().cast(), bytes.len()) };
     }
     // SAFETY: descriptors this function opened.
     unsafe {
@@ -490,7 +727,11 @@ fn run_helper(
                 // Collected by someone else: how it ended is not known.
                 break;
             }
-            if Instant::now() >= deadline {
+            let cancelled = match (&control, picker) {
+                (Some(channel), Some(pamh)) => !picker_message(pamh, channel),
+                _ => false,
+            };
+            if cancelled || Instant::now() >= deadline {
                 // SAFETY: the handle is this function's, and with it the
                 // signal reaches the child or nobody. Without one the
                 // child was not collected a moment ago and is still ours.
@@ -576,6 +817,109 @@ fn carry_on(body: impl FnOnce()) -> c_int {
     PAM_IGNORE
 }
 
+/// Authenticates a user via their vaultd-enrolled FIDO2 security key and
+/// optionally unlocks the store in the same assertion.
+///
+/// Only permitted when the user's store is kept in system mode (root-isolated
+/// `/var/lib/vaultd/<uid>`), or when an explicit `socket=` was configured by
+/// root in the PAM file.
+fn authenticate_key(pamh: *mut PamHandle, options: &Options) -> c_int {
+    use std::os::unix::fs::FileTypeExt;
+    let Some(user) = user(pamh) else {
+        return PAM_AUTHINFO_UNAVAIL;
+    };
+    // SAFETY: geteuid cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let (store, system_user_sock) = system_places(user.uid);
+    let system_admin_sock = PathBuf::from(format!("/run/vaultd/{}.admin.sock", user.uid));
+
+    let (sock, drop_to) = if let Some(explicit) = &options.socket {
+        let drop_to = if euid == 0 { None } else { Some(&user) };
+        (explicit.clone(), drop_to)
+    } else {
+        let is_system = std::fs::symlink_metadata(&store).is_ok_and(|m| m.is_dir());
+        if !is_system {
+            log(
+                pamh,
+                options,
+                "key auth requires vaultd system mode, skipping",
+            );
+            return PAM_AUTHINFO_UNAVAIL;
+        }
+        if euid == 0 {
+            (system_admin_sock, None)
+        } else if euid == user.uid {
+            (system_user_sock, Some(&user))
+        } else {
+            return PAM_AUTHINFO_UNAVAIL;
+        }
+    };
+
+    if !std::fs::symlink_metadata(&sock).is_ok_and(|m| m.file_type().is_socket()) {
+        log(
+            pamh,
+            options,
+            &format!("vaultd socket {} is not available", sock.display()),
+        );
+        return PAM_AUTHINFO_UNAVAIL;
+    }
+
+    let Some(probe_deadline) = Instant::now().checked_add(PROBE_TIMEOUT) else {
+        return PAM_AUTHINFO_UNAVAIL;
+    };
+    if !run_helper_mode(
+        options,
+        drop_to,
+        &sock,
+        &[c"key", c"probe"],
+        None,
+        None,
+        probe_deadline,
+    ) {
+        log(
+            pamh,
+            options,
+            "no enrolled security key detected, falling back",
+        );
+        return PAM_AUTHINFO_UNAVAIL;
+    }
+
+    let picker = options.key && options.cue && options.picker && !options.verify_only;
+    if options.cue && !picker {
+        send_info(pamh, DEFAULT_CUE);
+    }
+
+    let Some(auth_deadline) = Instant::now().checked_add(options.timeout) else {
+        return PAM_AUTH_ERR;
+    };
+    let op = if options.verify_only {
+        c"verify"
+    } else {
+        c"auth"
+    };
+    let mut args = vec![c"key", op];
+    if picker {
+        args.push(c"--picker");
+    } else if options.cue && euid == 0 && options.socket.is_none() && polkit_service(pamh) {
+        args.push(c"--polkit");
+    }
+    if run_helper_mode(
+        options,
+        drop_to,
+        &sock,
+        &args,
+        None,
+        picker.then_some(pamh),
+        auth_deadline,
+    ) {
+        log(pamh, options, "authenticated with security key");
+        PAM_SUCCESS
+    } else {
+        log(pamh, options, "security key authentication failed");
+        PAM_AUTH_ERR
+    }
+}
+
 /// # Safety
 /// Called by PAM with a valid handle and argument vector.
 #[unsafe(no_mangle)]
@@ -585,9 +929,12 @@ pub unsafe extern "C" fn pam_sm_authenticate(
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
+    // SAFETY: PAM's argument vector.
+    let options = unsafe { Options::parse(argc, argv) };
+    if options.key {
+        return authenticate_key(pamh, &options);
+    }
     carry_on(|| {
-        // SAFETY: PAM's argument vector.
-        let options = unsafe { Options::parse(argc, argv) };
         let (Some(user), Some(password)) = (user(pamh), password_item(pamh, PAM_AUTHTOK)) else {
             // No password was typed: autologin, a fingerprint, a key.
             log(

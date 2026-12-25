@@ -279,7 +279,7 @@ fn serve(sock: &UnixStream, request: &PromptRequest, pretend: Pretend) -> io::Re
             }
             // The first try wants the PIN, as a key without a fingerprint
             // reader does.
-            PromptAnswer::Key { lifetime, pin } => match pin {
+            PromptAnswer::Key { lifetime, pin, .. } => match pin {
                 None => send(PromptVerdict::KeyFailed(TokenError::PinRequired))?,
                 Some(pin) if pin.expose() != PIN => {
                     send(PromptVerdict::KeyFailed(TokenError::PinWrong {

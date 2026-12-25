@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Color32, Pos2, Sense, Stroke, Ui, WidgetInfo, epaint::PathShape, pos2, vec2,
 };
 use std::f32::consts::PI;
+use vaultd_proto::token::KeyKind;
 
 pub fn tick(painter: &egui::Painter, centre: Pos2, color: Color32) {
     painter.add(PathShape::line(
@@ -17,7 +18,7 @@ pub fn tick(painter: &egui::Painter, centre: Pos2, color: Color32) {
     ));
 }
 
-/// What the fingerprint is doing.
+/// Visual feedback for the active verification method.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mark {
     /// Nothing is being asked of a key.
@@ -47,12 +48,18 @@ impl Mark {
     }
 }
 
-/// What stands where the password field is while the answer is a touch
-/// of a security key: a large fingerprint, which says "touch" by itself.
-/// `spoken` is what a screen reader reads for it.
-pub fn touch(ui: &mut Ui, palette: Palette, mark: Mark, spoken: &str) {
+/// Draw the advertised verification method in a stable frame. Selection,
+/// waiting and successful verification are distinct states.
+pub fn touch(ui: &mut Ui, palette: Palette, method: Option<KeyKind>, mark: Mark, spoken: &str) {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), TOUCH_MARK), Sense::hover());
+    // Discovery is not evidence that a particular key is in use. Keep
+    // the frame stable while the live selection arrives.
+    let Some(kind) = method else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
+        return;
+    };
     if mark.moving() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(16));
@@ -60,7 +67,17 @@ pub fn touch(ui: &mut Ui, palette: Palette, mark: Mark, spoken: &str) {
     let time = ui.input(|input| input.time) as f32;
     // The mark reaches higher above its centre than below.
     let mut centre = rect.center() + vec2(0.0, 3.0);
-    let ridges = fingerprint(centre);
+    let mut ridges = symbol(kind, centre);
+    if kind == KeyKind::FaceId && mark == Mark::Waiting {
+        let travel = 12. * (time * 2.8).sin();
+        for (index, points) in &mut ridges {
+            if *index == 1 {
+                for point in points {
+                    point.y += travel;
+                }
+            }
+        }
+    }
     let rest = palette.faint.gamma_multiply(0.55);
     let painter = ui.painter();
     match mark {
@@ -71,6 +88,13 @@ pub fn touch(ui: &mut Ui, palette: Palette, mark: Mark, spoken: &str) {
                 painter,
                 &ridges,
                 |ridge| {
+                    if kind == KeyKind::FaceId {
+                        return if ridge == 1 {
+                            palette.accent
+                        } else {
+                            rest.lerp_to_gamma(palette.accent, 0.72)
+                        };
+                    }
                     let wave = (time * 2.4 - ridge as f32 * 0.75).cos().max(0.0);
                     rest.lerp_to_gamma(palette.accent, 0.25 + 0.75 * wave * wave)
                 },
@@ -82,7 +106,7 @@ pub fn touch(ui: &mut Ui, palette: Palette, mark: Mark, spoken: &str) {
             centre.x += (since * 44.0).sin() * 7.0 * (1.0 - shake);
             let red = 1.0 - (since / WRONG_FOR).min(1.0);
             let color = palette.accent.lerp_to_gamma(palette.error, red);
-            draw_ridges(painter, &fingerprint(centre), |_| color, 1.0);
+            draw_ridges(painter, &symbol(kind, centre), |_| color, 1.0);
         }
         Mark::Done(since) => {
             draw_ridges(painter, &ridges, |_| rest, 1.0);
@@ -103,6 +127,62 @@ pub fn touch(ui: &mut Ui, palette: Palette, mark: Mark, spoken: &str) {
         }
     }
     response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, spoken));
+}
+
+type Strokes = Vec<(usize, Vec<Pos2>)>;
+
+fn symbol(kind: KeyKind, centre: Pos2) -> Strokes {
+    match kind {
+        KeyKind::TouchId | KeyKind::Fingerprint => fingerprint(centre),
+        KeyKind::FaceId => scan(centre),
+        KeyKind::Phone | KeyKind::Hardware => security_key(centre),
+        KeyKind::Multiple => {
+            let mut strokes = security_key(centre - vec2(15., 0.));
+            strokes.extend(security_key(centre + vec2(15., 0.)));
+            strokes
+        }
+    }
+}
+
+pub use crate::switcher::picker;
+
+fn scan(c: Pos2) -> Strokes {
+    let mut strokes = Vec::new();
+    for x in [-1., 1.] {
+        for y in [-1., 1.] {
+            let mut corner = vec![c + vec2(10. * x, 20. * y)];
+            for step in 0..=8 {
+                let t = step as f32 * PI / 16.;
+                corner.push(c + vec2(x * (13. + 7. * t.sin()), y * (13. + 7. * t.cos())));
+            }
+            corner.push(c + vec2(20. * x, 10. * y));
+            strokes.push((0, corner));
+        }
+    }
+    strokes.push((1, vec![c + vec2(-15., 0.), c + vec2(15., 0.)]));
+    strokes
+}
+
+fn security_key(c: Pos2) -> Strokes {
+    let mut outline = vec![c + vec2(-11., 6.)];
+    for step in 0..=20 {
+        let t = step as f32 * PI / 20.;
+        outline.push(c + vec2(-11. * t.cos(), -9. - 11. * t.sin()));
+    }
+    outline.extend([c + vec2(11., 6.), c + vec2(-11., 6.)]);
+    let ring = (0..=24)
+        .map(|i| {
+            let t = i as f32 * PI / 12.;
+            c + vec2(4. * t.cos(), 4. * t.sin() - 7.)
+        })
+        .collect();
+    let plug = vec![
+        c + vec2(-7., 6.),
+        c + vec2(-7., 19.),
+        c + vec2(7., 19.),
+        c + vec2(7., 6.),
+    ];
+    vec![(0, ring), (1, outline), (2, plug)]
 }
 
 /// Eases in and out, from 0 to 1.
@@ -203,4 +283,35 @@ fn fingerprint(centre: Pos2) -> Vec<(usize, Vec<Pos2>)> {
         lines.push((index, line));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyKind::*;
+
+    #[test]
+    fn face_id_has_four_corners_and_one_scan_line() {
+        let paths = scan(pos2(0., 0.));
+        assert_eq!(paths.len(), 5);
+        assert_eq!(paths.iter().filter(|(index, _)| *index == 0).count(), 4);
+        assert_eq!(paths.last().unwrap().1, [pos2(-15., 0.), pos2(15., 0.)]);
+    }
+
+    #[test]
+    fn method_glyphs_fit_the_animation_frame() {
+        for kind in [FaceId, TouchId, Phone, Hardware, Fingerprint, Multiple] {
+            let strokes = symbol(kind, pos2(0., 3.));
+            assert!(!strokes.is_empty());
+            for (_, points) in strokes {
+                assert!(points.len() >= 2);
+                for point in points {
+                    assert!(
+                        point.x.abs() <= 32. && point.y.abs() + 1.25 <= TOUCH_MARK / 2.,
+                        "{kind:?}: {point:?}"
+                    );
+                }
+            }
+        }
+    }
 }

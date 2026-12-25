@@ -28,7 +28,7 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(backend: Backend) -> Self {
-        Self::with_key_probe(backend, backend::key_present)
+        Self::with_key_probe(backend, vault_prompt::key_present)
     }
 
     pub(super) fn with_key_probe(backend: Backend, key_present: fn() -> bool) -> Self {
@@ -113,7 +113,7 @@ impl Desktop {
             }
             Message::SwitchMethod(method) => {
                 if let Some(gate) = self.gate()
-                    && gate.can_switch
+                    && gate.show_switch()
                     && method != Method::Pin
                 {
                     gate.choose(method);
@@ -191,7 +191,26 @@ impl Desktop {
             then,
             deadline: Instant::now() + Duration::from_secs(timeout),
         });
-        if let Err(e) = self.backend.send(Request { id, call, refresh }) {
+        let ticket = if matches!(
+            self.pending.as_ref().map(|p| &p.then),
+            Some(Completion::Verify)
+        ) && self.gate().is_some_and(|g| g.method == Method::Touch)
+        {
+            let ticket = Id::random();
+            let picker = self.backend.picker(ticket);
+            if let Some(gate) = self.gate() {
+                gate.picker = Some(picker);
+            }
+            Some(ticket)
+        } else {
+            None
+        };
+        if let Err(e) = self.backend.send(Request {
+            id,
+            call,
+            refresh,
+            ticket,
+        }) {
             self.fail(e)
         }
     }
@@ -226,10 +245,16 @@ impl Desktop {
                 gate.automatic &= matches!(then, Completion::Refresh) && self.error.is_empty()
                     || matches!(then, Completion::Verify) && matches!(receipt, Receipt::Done);
                 if gate.can_switch
-                    && matches!(receipt, Receipt::Rejected(_))
+                    && matches!(receipt, Receipt::Rejected(_) | Receipt::KeyFailure(_))
                     && let Session::Gate(previous) = &self.session
                 {
+                    // A fresh status accompanies every reply, even within
+                    // one verification. Keep the attempt count across them.
+                    gate.choices = previous.choices.clone();
+                    gate.key_kind = previous.key_kind;
                     gate.method = previous.method;
+                    gate.attempts = previous.attempts;
+                    gate.password_offered = previous.password_offered;
                 }
                 if let Completion::DesktopClosed(reason) = then {
                     gate.notice = Some(reason);
@@ -408,8 +433,14 @@ impl Gate {
         let value = (!self.proof.is_empty()).then(|| self.proof.take());
         Some(match self.method {
             Method::Password => Credential::Password(value?),
-            Method::Pin => Credential::Key(KeyPin { pin: Some(value?) }),
-            Method::Touch => Credential::Key(KeyPin { pin: None }),
+            Method::Pin => Credential::Key(KeyPin {
+                device: self.choices.selected.clone(),
+                pin: Some(value?),
+            }),
+            Method::Touch => Credential::Key(KeyPin {
+                device: self.choices.selected.clone(),
+                pin: None,
+            }),
         })
     }
 
@@ -419,7 +450,13 @@ impl Gate {
             return Some(Call::Unlock(Unlock { credential }));
         }
         match credential {
-            Credential::Key(KeyPin { pin }) => Some(Call::AuthenticateKey(AuthenticateKey { pin })),
+            Credential::Key(KeyPin { pin, device }) => Some(match device {
+                Some(device) => Call::AuthenticateKeyOn {
+                    device,
+                    auth: AuthenticateKey { pin },
+                },
+                None => Call::AuthenticateKey(AuthenticateKey { pin }),
+            }),
             Credential::Password(password) => Some(Call::Authenticate(Authenticate { password })),
             Credential::Recovery(_) => None,
         }

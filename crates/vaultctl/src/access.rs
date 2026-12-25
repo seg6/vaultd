@@ -222,12 +222,12 @@ pub(super) fn consent(session: &mut Session, command: ConsentCommand) -> Result<
         Some(Reply::Consent(done)) => done,
         Some(other) => return Err(unexpected(&other).into()),
         None => session.with_key(
-            "Touch your security key to allow it.",
+            "Use your security key to allow it.",
             |pin| {
                 Call::AnswerConsent(AnswerConsent {
                     id: info.id,
                     password: None,
-                    key: Some(KeyPin { pin }),
+                    key: Some(KeyPin { pin, device: None }),
                     lifetime,
                 })
             },

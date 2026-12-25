@@ -3,12 +3,10 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 use std::slice;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use libc::c_int;
 use vaultd_proto::Secret;
-use vaultd_proto::token::{Asserted, Enrolled, TokenError};
+use vaultd_proto::token::{Asserted, DeviceInfo, Enrolled, KeyKind, TokenError};
 
 use crate::ffi::*;
 
@@ -19,6 +17,70 @@ const MAX_KEYS: usize = 16;
 pub struct Found {
     path: CString,
     product: String,
+}
+
+impl Found {
+    pub fn info(&self) -> DeviceInfo {
+        DeviceInfo {
+            path: self.path.to_string_lossy().into_owned(),
+            kind: KeyKind::from_product(&self.product),
+            product: self.product.clone(),
+        }
+    }
+
+    fn matches(&self, selector: &str) -> bool {
+        if selector.starts_with('/') {
+            return self.path.as_bytes() == selector.as_bytes();
+        }
+        self.info().matches(selector)
+    }
+}
+
+/// A selector can only narrow libfido2's manifest. Never open a caller's path.
+pub fn select<'a>(found: &'a [Found], selector: Option<&str>) -> Result<&'a Found, TokenError> {
+    let mut candidates = found
+        .iter()
+        .filter(|item| selector.is_none_or(|s| item.matches(s)));
+    let chosen = candidates.next().ok_or_else(|| {
+        TokenError::Other("requested key is unavailable. Run `vaultctl key devices`".into())
+    })?;
+    if candidates.next().is_some() {
+        return Err(TokenError::Other(
+            "multiple keys match. Run `vaultctl key devices` and specify --device /dev/hidrawN"
+                .into(),
+        ));
+    }
+    Ok(chosen)
+}
+
+/// A display hint only. The actual operation always selects from a fresh
+/// libfido2 manifest. In particular no path from udev is opened here.
+pub fn attached() -> std::io::Result<Vec<DeviceInfo>> {
+    let mut list = udev::Enumerator::new()?;
+    list.match_subsystem("hidraw")?;
+    list.match_property("ID_FIDO_TOKEN", "1")?;
+    let mut devices = Vec::new();
+    for node in list.scan_devices()?.take(MAX_KEYS) {
+        let Some(path) = node.devnode().and_then(|path| path.to_str()) else {
+            continue;
+        };
+        // libfido2 uses the USB product without the vendor prefix. Virtual
+        // HID devices have no USB parent and advertise their HID name.
+        let usb = node.parent_with_subsystem_devtype("usb", "usb_device")?;
+        let hid = node.parent();
+        let product = usb
+            .as_ref()
+            .and_then(|d| d.attribute_value("product"))
+            .or_else(|| hid.as_ref().and_then(|d| d.property_value("HID_NAME")))
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        devices.push(DeviceInfo {
+            path: path.into(),
+            product: product.into(),
+            kind: KeyKind::from_product(product),
+        });
+    }
+    Ok(devices)
 }
 
 /// The FIDO keys plugged in now.
@@ -54,10 +116,19 @@ pub fn plugged_in() -> Result<Vec<Found>, TokenError> {
     }
 }
 
+// The single-threaded helper blocks SIGUSR1 except during libfido2's
+// interruptible HID read. Only the owning thread touches the device.
+static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn interrupt(_: libc::c_int) {
+    CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// An open key.
 pub struct Device {
     dev: *mut fido_dev_t,
     pub product: String,
+    kind: std::cell::OnceCell<KeyKind>,
 }
 
 impl Drop for Device {
@@ -83,11 +154,27 @@ impl Device {
             let device = Device {
                 dev,
                 product: found.product.clone(),
+                kind: std::cell::OnceCell::new(),
             };
             let rc = fido_dev_open(dev, found.path.as_ptr());
             if rc != FIDO_OK {
                 // Nothing to close, but freeing a closed handle is fine.
                 return Err(other(rc));
+            }
+            // SAFETY: Linux copies the signal sets. The handler sets just
+            // an atomic flag. The helper exits after this one operation.
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut block: libc::sigset_t = std::mem::zeroed();
+            let mut wait: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGUSR1);
+            if libc::sigaction(libc::SIGUSR1, &action, ptr::null_mut()) == 0
+                && libc::sigprocmask(libc::SIG_BLOCK, &block, &mut wait) == 0
+            {
+                libc::sigdelset(&mut wait, libc::SIGUSR1);
+                fido_dev_set_sigmask(dev, &wait);
             }
             Ok(device)
         }
@@ -97,6 +184,35 @@ impl Device {
     pub fn is_fido2(&self) -> bool {
         // SAFETY: an open device.
         unsafe { fido_dev_is_fido2(self.dev) }
+    }
+
+    /// A model name alone cannot identify a fingerprint reader. Older keys
+    /// may omit uvModality, in which case we keep the generic key prompt.
+    pub fn kind(&self) -> KeyKind {
+        *self.kind.get_or_init(|| self.read_kind())
+    }
+
+    fn read_kind(&self) -> KeyKind {
+        let kind = KeyKind::from_product(&self.product);
+        if kind != KeyKind::Hardware || !self.is_fido2() {
+            return kind;
+        }
+        // SAFETY: the device is open. The non-null info object belongs to
+        // this call and is freed after the last read on every path.
+        unsafe {
+            let mut info = fido_cbor_info_new();
+            if info.is_null() {
+                return kind;
+            }
+            let fingerprint = fido_dev_get_cbor_info(self.dev, info) == FIDO_OK
+                && fido_cbor_info_uv_modality(info) & FIDO_UV_MODE_FP != 0;
+            fido_cbor_info_free(&mut info);
+            if fingerprint {
+                KeyKind::Fingerprint
+            } else {
+                kind
+            }
+        }
     }
 
     /// How the key will verify its user. With a PIN given the PIN is used;
@@ -238,6 +354,7 @@ impl Device {
                 return Err(TokenError::Unsupported);
             }
             Ok(Asserted {
+                kind: self.kind(),
                 credential: bytes(fido_assert_id_ptr(a, 0), fido_assert_id_len(a, 0)),
                 auth_data: bytes(
                     fido_assert_authdata_raw_ptr(a, 0),
@@ -252,6 +369,14 @@ impl Device {
 
     /// Maps what libfido2 returned to why the key gave nothing.
     fn check(&self, rc: c_int) -> Result<(), TokenError> {
+        if CANCELLED.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: the interrupted call has returned. This is the same
+            // open FIDO channel that initiated the operation.
+            unsafe {
+                fido_dev_cancel(self.dev);
+            }
+            return Err(TokenError::Cancelled);
+        }
         Err(match rc {
             FIDO_OK => return Ok(()),
             FIDO_ERR_PIN_REQUIRED => TokenError::PinRequired,
@@ -273,56 +398,11 @@ impl Device {
             FIDO_ERR_UV_INVALID => TokenError::NoMatch,
             FIDO_ERR_NO_CREDENTIALS => TokenError::NotEnrolled,
             FIDO_ERR_UNSUPPORTED_EXTENSION | FIDO_ERR_UNSUPPORTED_OPTION => TokenError::Unsupported,
-            FIDO_ERR_ACTION_TIMEOUT
-            | FIDO_ERR_USER_ACTION_TIMEOUT
-            | FIDO_ERR_OPERATION_DENIED
-            | FIDO_ERR_KEEPALIVE_CANCEL => TokenError::NoTouch,
+            FIDO_ERR_ACTION_TIMEOUT | FIDO_ERR_USER_ACTION_TIMEOUT => TokenError::NoTouch,
+            FIDO_ERR_OPERATION_DENIED | FIDO_ERR_KEEPALIVE_CANCEL => TokenError::Cancelled,
             rc => other(rc),
         })
     }
-}
-
-/// Lets the user pick one of several keys by touching it. The others are
-/// closed.
-pub fn choose(mut devices: Vec<Device>, timeout: Duration) -> Result<Device, TokenError> {
-    if devices.len() == 1 {
-        return Ok(devices.remove(0));
-    }
-    let mut waiting = Vec::new();
-    for device in devices {
-        // SAFETY: an open device.
-        if unsafe { fido_dev_get_touch_begin(device.dev) } == FIDO_OK {
-            waiting.push(device);
-        }
-    }
-    let deadline = Instant::now() + timeout;
-    while !waiting.is_empty() && Instant::now() < deadline {
-        let mut i = 0;
-        while i < waiting.len() {
-            let mut touched: c_int = 0;
-            // SAFETY: an open device that was asked for a touch.
-            let rc = unsafe { fido_dev_get_touch_status(waiting[i].dev, &mut touched, 50) };
-            if rc != FIDO_OK {
-                waiting.remove(i);
-                continue;
-            }
-            if touched != 0 {
-                let chosen = waiting.remove(i);
-                for device in &waiting {
-                    // SAFETY: an open device.
-                    unsafe { fido_dev_cancel(device.dev) };
-                }
-                return Ok(chosen);
-            }
-            i += 1;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    for device in &waiting {
-        // SAFETY: an open device.
-        unsafe { fido_dev_cancel(device.dev) };
-    }
-    Err(TokenError::NoTouch)
 }
 
 struct Cred(*mut fido_cred_t);
@@ -408,4 +488,53 @@ unsafe fn bytes(ptr: *const u8, len: usize) -> Vec<u8> {
     }
     // SAFETY: as the caller promised.
     unsafe { slice::from_raw_parts(ptr, len) }.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(path: &str, product: &str) -> Found {
+        Found {
+            path: CString::new(path).unwrap(),
+            product: product.into(),
+        }
+    }
+
+    #[test]
+    fn registration_requires_one_explicit_match_among_several_devices() {
+        let keys = [
+            found("/dev/hidraw12", "YubiKey FIDO+CCID"),
+            found("/dev/hidraw2", "nod (Face ID)"),
+        ];
+        assert!(select(&keys, None).is_err());
+        assert_eq!(
+            select(&keys, Some("nod")).unwrap().info().kind,
+            KeyKind::FaceId
+        );
+        assert_eq!(
+            select(&keys, Some("yubikey")).unwrap().info().path,
+            "/dev/hidraw12"
+        );
+        assert!(select(&keys[..1], Some("nod")).is_err());
+        assert!(select(&keys, Some("/tmp/device")).is_err());
+        assert!(select(&keys, Some("")).is_err());
+    }
+
+    #[test]
+    fn identical_models_need_their_current_path() {
+        let keys = [found("/dev/hidraw1", "nod"), found("/dev/hidraw2", "nod")];
+        assert!(select(&keys, Some("nod")).is_err());
+        assert_eq!(
+            select(&keys, Some("/dev/hidraw2")).unwrap().info().path,
+            "/dev/hidraw2"
+        );
+        assert!(
+            select(
+                &[found("/dev/hidraw1", "/dev/hidraw2")],
+                Some("/dev/hidraw2")
+            )
+            .is_err()
+        );
+    }
 }

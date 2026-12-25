@@ -16,6 +16,7 @@ mod journal;
 mod keyring;
 mod keys;
 mod output;
+mod pam_picker;
 mod personal;
 mod publication;
 mod resolve;
