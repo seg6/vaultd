@@ -10,6 +10,25 @@ recoverable errors and reserve `expect` for invariants with an explanation.
 Keep a blank line between declarations and between methods. Check macro
 bodies by eye as rustfmt can preserve their original spacing.
 
+## Before pushing
+
+Run `git config --local core.hooksPath .githooks` once per clone to enable
+the pre-push hook. It needs Python 3 and the Rust tools above.
+If you have actionlint installed, the hook also checks the workflows.
+If you already use custom hooks, call `.githooks/pre-push` from your own
+hook and pass it Git’s input.
+
+The hook checks release metadata, formatting, Clippy and library tests.
+It checks each distinct tree once, even when pushing a branch and tag
+together. A release tag must match the package version and changelog.
+A clean checkout reuses your Cargo build. If you have local changes or push
+another branch, the hook checks the outgoing files in a temporary directory.
+Your working files and index stay untouched.
+
+CI also runs the integration tests, system tests and dependency checks.
+
+## Tests
+
 The tests need Linux 6.9, a mounted `/proc` and a bus that reports
 `ProcessFD`. They never touch your session bus, your system bus or your
 keyring. A test that needs a program you do not have (sway, OpenSSH, git,

@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check each outgoing tree once, even when pushing main and its signed tag."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def check(directory, tags):
+    def run(*cmd):
+        subprocess.run(cmd, cwd=directory, check=True, stdin=subprocess.DEVNULL)
+
+    for tag in tags or [None]:
+        run("sh", "dist/check-release.sh", *([tag] if tag else []))
+    if shutil.which("actionlint"):
+        run("actionlint", *sorted(map(str, Path(directory, ".github/workflows").glob("*.yml"))))
+    run("sh", "dist/check-rust.sh")
+    run("cargo", "test", "--workspace", "--locked", "--lib", "--quiet")
+
+
+def main():
+    trees = {}
+    for line in sys.stdin:
+        _, oid, ref, _ = line.split()
+        if not oid.strip("0") or not ref.startswith(("refs/heads/", "refs/tags/v")):
+            continue
+        tree = git("rev-parse", oid + "^{tree}")
+        tags = trees.setdefault(tree, [])
+        if ref.startswith("refs/tags/"):
+            tags.append(ref.removeprefix("refs/tags/"))
+
+    for tree, tags in trees.items():
+        print(f"Checking {tree[:10]} before push", file=sys.stderr)
+        if tree == git("rev-parse", "HEAD^{tree}") and not git("status", "--porcelain"):
+            check(Path.cwd(), tags)
+            continue
+        # A partial commit or a push of another branch must test the actual
+        # snapshot. Leave the user's index and working directory alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+            subprocess.run(["git", "read-tree", tree], env=env, check=True)
+            out = Path(tmp) / "src"
+            subprocess.run(["git", "checkout-index", "-a", f"--prefix={out}/"], env=env, check=True)
+            check(out, tags)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
