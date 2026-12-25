@@ -5,6 +5,25 @@ format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The README says what stays compatible between releases under
 [docs/stability.md](docs/stability.md).
 
+## 0.5.0 - 2026-12-25
+
+Choose which security key to use when several are connected. Vault Desktop
+and the polkit prompt let you switch devices while waiting for a touch.
+
+### Upgrading from 0.4
+
+- Upgrade the daemon, clients and PAM module together and restart the
+  services. The new key selection calls require the updated daemon.
+- Unlock once to refresh device information for older enrollments if
+  the login picker cannot identify a key.
+
+### Added
+
+- List connected keys with `vaultctl key devices`. Use `--device` to
+  select a key and `--approve-with` to authorize enrollment with another.
+- PAM clients can offer a key picker and verify a key without unlocking
+  the store. A successful verification updates the preferred key.
+
 ## 0.4.0 - 2026-12-20
 
 Vault Desktop lets you create passwords, API tokens and secure notes, then

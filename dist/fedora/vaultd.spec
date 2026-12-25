@@ -3,8 +3,8 @@
 %global debug_package %{nil}
 
 Name:           vaultd
-Version:        0.4.0
-%global upstream_version 0.4.0
+Version:        0.5.0
+%global upstream_version 0.5.0
 Release:        1%{?dist}
 Summary:        A secret store for the desktop that knows which program is asking
 License:        MIT
@@ -130,6 +130,9 @@ fi
 %{_datadir}/fish/vendor_completions.d/vaultctl.fish
 
 %changelog
+* Fri Dec 25 2026 seg6 <hi@seg6.space> - 0.5.0-1
+- Security key selection for PAM, polkit and Vault Desktop.
+
 * Sun Dec 20 2026 seg6 <hi@seg6.space> - 0.4.0-1
 - Vault Desktop, application ownership, store format 3 and protocol 8.
 
