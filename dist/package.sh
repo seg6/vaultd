@@ -19,30 +19,65 @@ out=$(realpath "$3")
 name=$(basename "$archive" .tar.gz)     # vaultd-0.1.0
 version=${name#vaultd-}
 
-# Fedora's image has neither runuser nor useradd.
-if [ "$kind" = fedora ]; then
-    dnf install -y util-linux shadow-utils tar gzip
-fi
-useradd --create-home build
-work=/home/build/work
-runuser -u build -- mkdir -p "$work"
+# CI restores the compiler cache between these phases. The three-argument
+# command used for local container builds still performs both.
+phase=${4:-all}
 as_build() { runuser -u build -- sh -euc "$1"; }
+work=/home/build/work
+case $kind in
+    debian) path=/home/build/.cargo/bin:/usr/bin:/bin ;;
+    ubuntu) path=/usr/lib/rust-1.97/bin:/usr/bin:/bin ;;
+    fedora | arch) path=/usr/bin:/bin ;;
+    *) echo "dist/package.sh: no such kind: $kind" >&2; exit 2 ;;
+esac
+
+if [ "$phase" != build ]; then
+    # Fedora's image has neither runuser nor useradd.
+    if [ "$kind" = fedora ]; then
+        dnf install -y util-linux shadow-utils tar gzip
+    fi
+    useradd --create-home build
+    runuser -u build -- mkdir -p "$work"
+    case $kind in
+    debian | ubuntu)
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl zstd debhelper dpkg-dev fakeroot \
+            libfido2-dev libpam0g-dev libudev-dev libxkbcommon-dev pkgconf
+        if [ "$kind" = ubuntu ]; then
+            apt-get install -y --no-install-recommends cargo-1.97 rustc-1.97
+        else
+            as_build 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
+                sh -s -- -y --profile minimal'
+        fi
+        ;;
+    fedora)
+        dnf install -y rpm-build rpmdevtools dnf-plugins-core zstd
+        dnf builddep -y "$(tar xOf "$archive" "$name/dist/fedora/vaultd.spec" >/tmp/vaultd.spec &&
+            echo /tmp/vaultd.spec)"
+        ;;
+    arch)
+        pacman -Syu --noconfirm --needed base-devel rust pam libcap zstd dbus \
+            libfido2 systemd-libs libxkbcommon pkgconf procps-ng util-linux
+        ;;
+    esac
+fi
+
+if [ "$phase" = prepare ]; then
+    echo "$path" | tr ':' '\n' >> "$GITHUB_PATH"
+    exit 0
+fi
+if [ "$phase" = build ]; then
+    # Cargo keeps the installable binaries in each recipe's own target.
+    # Only intermediate files and downloaded crates survive a CI job.
+    export CARGO_BUILD_BUILD_DIR=/home/build/cache
+    mkdir -p "$CARGO_BUILD_BUILD_DIR" /home/build/.cargo
+    chown -R build: "$CARGO_BUILD_BUILD_DIR" /home/build/.cargo
+fi
 
 case $kind in
 debian | ubuntu)
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl debhelper dpkg-dev fakeroot \
-        libfido2-dev libpam0g-dev libudev-dev libxkbcommon-dev pkgconf
-    if [ "$kind" = ubuntu ]; then
-        apt-get install -y --no-install-recommends cargo-1.97 rustc-1.97
-        path=/usr/lib/rust-1.97/bin:/usr/bin:/bin
-    else
-        as_build 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal'
-        path=/home/build/.cargo/bin:/usr/bin:/bin
-    fi
     as_build "cd $work && tar xf $archive && cd $name && ln -s dist/debian debian &&
         PATH=$path dpkg-buildpackage -us -uc -b"
     . /etc/os-release
@@ -52,17 +87,12 @@ debian | ubuntu)
     done
     ;;
 fedora)
-    dnf install -y rpm-build rpmdevtools dnf-plugins-core
-    dnf builddep -y "$(tar xOf "$archive" "$name/dist/fedora/vaultd.spec" >/tmp/vaultd.spec &&
-        echo /tmp/vaultd.spec)"
     as_build "rpmdev-setuptree && cp $archive ~/rpmbuild/SOURCES/ &&
         cp /tmp/vaultd.spec ~/rpmbuild/SPECS/ &&
         rpmbuild -ba ~/rpmbuild/SPECS/vaultd.spec"
     cp /home/build/rpmbuild/RPMS/*/vaultd-*.rpm /home/build/rpmbuild/SRPMS/*.rpm "$out/"
     ;;
 arch)
-    pacman -Syu --noconfirm --needed base-devel rust pam libcap dbus \
-        libfido2 systemd-libs libxkbcommon pkgconf procps-ng util-linux
     # The PKGBUILD fetches the tag's archive from GitHub; here it is given.
     tar xOf "$archive" "$name/dist/arch/PKGBUILD" > "$work/PKGBUILD"
     tar xOf "$archive" "$name/dist/arch/vaultd.install" > "$work/vaultd.install"
@@ -78,10 +108,6 @@ arch)
     as_build "cd $work && makepkg --nodeps"
     # Not the debug package: the release profile strips the programs.
     cp "$work"/vaultd-[0-9]*.pkg.tar.zst "$out/"
-    ;;
-*)
-    echo "dist/package.sh: no such kind: $kind" >&2
-    exit 2
     ;;
 esac
 ls -l "$out"

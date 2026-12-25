@@ -1,15 +1,25 @@
 name: release
 
-# A tag v* builds the packages and publishes them as a GitHub release.
-# Started by hand, it builds them from the branch and keeps them as the
-# run's artifacts, to try the packaging before a tag.
+# Run on main so dependency caches survive across release tags.
+# Without a tag this is a packaging rehearsal and cannot publish.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag on main (leave blank for a dry run)
+        type: string
+        required: false
+
+concurrency:
+  group: package-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  TAG: ${{ inputs.tag }}
 
 jobs:
   source:
@@ -18,16 +28,21 @@ jobs:
       name: ${{ steps.archive.outputs.name }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - name: Check package versions and archive the release commit
         id: archive
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
-            echo "the tag ${GITHUB_REF_NAME} is not the version in Cargo.toml, $version" >&2
-            exit 1
-          fi
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            sh dist/check-release.sh "$GITHUB_REF_NAME"
+          if [ -n "$TAG" ]; then
+            sh dist/check-release.sh "$TAG"
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+            result=$(gh run list --workflow ci.yml --branch main --event push \
+              --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')
+            test "$result" = success
           else
             sh dist/check-release.sh
           fi
@@ -56,19 +71,33 @@ jobs:
           name: source
       # The script comes out of the archive, so what is built is what the
       # archive holds.
-      - name: Build
+      - name: Install build dependencies
         run: |
           command -v tar >/dev/null || dnf install -y tar gzip
           name=${{ needs.source.outputs.name }}
-          tar xzf "$name.tar.gz" "$name/dist/package.sh"
-          sh "$name/dist/package.sh" ${{ matrix.kind }} "$name.tar.gz" out
+          mkdir -p source
+          tar xzf "$name.tar.gz" -C source --strip-components=1
+          sh source/dist/package.sh ${{ matrix.kind }} "$name.tar.gz" out prepare
+          mv source /home/build/source
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        env:
+          CARGO_HOME: /home/build/.cargo
+          RUSTUP_HOME: /home/build/.rustup
+        with:
+          key: ${{ matrix.kind }}
+          cache-bin: false
+          workspaces: /home/build/source -> ../cache
+      - name: Build
+        run: |
+          name=${{ needs.source.outputs.name }}
+          sh /home/build/source/dist/package.sh ${{ matrix.kind }} "$name.tar.gz" out build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: package-${{ matrix.kind }}
           path: out/*
 
   publish:
-    if: github.ref_type == 'tag'
+    if: inputs.tag != ''
     needs: [source, package]
     runs-on: ubuntu-24.04
     permissions:
@@ -83,7 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=${TAG#v}
           cd assets
           checksum=$(sha256sum "vaultd-$version.tar.gz")
           sed "s|^sha256sums=.*|sha256sums=('${checksum%% *}')|" ../dist/arch/PKGBUILD > PKGBUILD
@@ -94,5 +123,6 @@ jobs:
             /^## / { if (on) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) { on = 1; next } }
             on' ../CHANGELOG.md > ../notes.md
           test -s ../notes.md
-          gh release create "$GITHUB_REF_NAME" --verify-tag \
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --verify-tag \
             --title "vaultd $version" --notes-file ../notes.md -- *

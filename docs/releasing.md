@@ -28,20 +28,25 @@ order and explains how to run the fuzz targets before a release.
    "Unreleased" to a heading with the version and date. Refresh both
    Cargo lockfiles. Run `sh dist/check-release.sh vX.Y.Z` with the intended tag.
    This checks release inputs, archive names and package versions. Commit.
-4. Tag the commit with a signed tag and push both.
+4. Tag the tip of `main` and push the branch and signed tag together.
+   Leave `main` at that commit until the release workflow starts.
 
    ```sh
    git tag -s v0.2.0 -m "vaultd 0.2.0"
-   git push origin main v0.2.0
+   git push --atomic origin main v0.2.0
    ```
 
-5. The tag starts the release workflow, `.github/workflows/release.yml`.
-   It builds the packages for Debian 13, Ubuntu 26.04, Fedora and Arch,
-   each in a container of its distribution with `dist/package.sh`, and
-   publishes them with `SHA256SUMS` as a GitHub release whose text is
-   the version's section of `CHANGELOG.md`. To try the packaging before
-   tagging, start the workflow by hand: it builds the packages and keeps
-   them as the run's artifacts.
+5. The tag waits for the `main` CI run on that commit. If CI passes,
+   the tag workflow starts `release.yml` on `main` so later releases can
+   reuse the build caches. Packaging checks that the tag still points to
+   the tested commit. Publication checks the tag again.
+
+   To retry after a transient failure, rerun the failed jobs. If the code
+   needs a fix, make a new release. Leave published tags in place.
+
+   For a rehearsal, run `gh workflow run release.yml --ref main` without
+   a tag. It builds Debian, Ubuntu, Fedora and Arch packages and uploads
+   them as workflow artifacts. Only a tagged run can publish a release.
 6. Verify that the published Arch recipe pins the digest of the published
    source tarball. The workflow fills in the digest after archiving the
    commit. For a build from the template, supply `VAULTD_SOURCE_SHA256`

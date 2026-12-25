@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -20,6 +21,8 @@ env:
   # Incremental state is large and of no use to a build that starts from
   # a cache of the dependencies.
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   check:
@@ -49,24 +52,22 @@ jobs:
         run: |
           runuser -u ci -- sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --profile minimal --component rustfmt,clippy'
-          echo "version=$(runuser -u ci -- sh -c '. ~/.cargo/env && rustc -V' | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-        id: rust
-      # The crates and what was built of them. A change to Cargo.lock or
-      # to the compiler starts from the nearest older cache and saves a
-      # new one.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+          echo /home/ci/.cargo/bin >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        env:
+          CARGO_HOME: /home/ci/.cargo
+          RUSTUP_HOME: /home/ci/.rustup
         with:
-          path: |
-            /home/ci/.cargo/registry
-            /home/ci/.cargo/git
-            target
-          key: check-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
-          restore-keys: |
-            check-${{ steps.rust.outputs.version }}-
+          workspaces: |
+            .
+            fuzz
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Give the cache to the user
         run: |
-          mkdir -p target
-          chown -R ci: /home/ci target
+          mkdir -p target fuzz/target
+          chown -R ci: /home/ci target fuzz/target
       - name: Check release inputs and interrupted store switches
         run: |
           runuser -u ci -- sh dist/check-release.sh
@@ -107,17 +108,10 @@ jobs:
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
-          echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
-        id: rust
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: system-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            system-${{ steps.rust.outputs.version }}-
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # As the packages build it, and with what that is for looked at:
       # no path of the machine it was built on in what gets installed.
       - name: Build
@@ -158,7 +152,16 @@ jobs:
         manifest: [Cargo.toml, fuzz/Cargo.toml]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Share crate downloads, but fetch current advisories on every run.
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .deny-cargo/registry/cache
+          key: deny-${{ matrix.manifest }}-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          restore-keys: |
+            deny-${{ matrix.manifest }}-
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        env:
+          CARGO_HOME: /github/workspace/.deny-cargo
         with:
           manifest-path: ${{ matrix.manifest }}
           arguments: --all-features --locked --config deny.toml

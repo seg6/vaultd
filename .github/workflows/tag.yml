@@ -1,0 +1,41 @@
+name: Check release tag
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  queue:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # An atomic branch and tag push can deliver either event first.
+      # Use the main run for this commit. Never substitute a newer build.
+      - name: Wait for main CI and queue the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for _ in {1..12}; do
+            run=$(gh run list --workflow ci.yml --branch main --event push \
+              --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [ -n "$run" ]; then
+              while true; do
+                status=$(gh api "repos/$GH_REPO/actions/runs/$run" --jq '.conclusion // .status')
+                case "$status" in
+                  success) break ;;
+                  queued|pending|waiting|in_progress|requested) sleep 30 ;;
+                  *) echo "::error::Main CI run $run ended with $status"; exit 1 ;;
+                esac
+              done
+              gh workflow run release.yml --ref main -f tag="$GITHUB_REF_NAME"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::No main CI run for $GITHUB_SHA. Push the release commit to main first."
+          exit 1

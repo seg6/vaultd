@@ -15,14 +15,20 @@ home=${CARGO_HOME:-$HOME/.cargo}
 # Where the compiler keeps the standard library's source, if it has it:
 # it names those files by where they are on this machine.
 sysroot=$("${RUSTC:-rustc}" --print sysroot)
-case "$PWD$home$sysroot" in
+# Distribution builders unpack to a different directory for every version.
+# Keep remapping stable so Cargo can reuse dependencies between releases.
+root=$PWD
+if [ "${CARGO_BUILD_BUILD_DIR:-}" = /home/build/cache ]; then
+    root=/home/build
+fi
+case "$root$home$sysroot" in
     *[[:space:]]*)
         # The flags are split at spaces, and a path with one in it cannot
         # be told from two.
         echo "dist/cargo.sh: a path here has a space in it; build paths stay in" >&2
         ;;
     *)
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=. --remap-path-prefix=$home=/cargo --remap-path-prefix=$sysroot=/rust"
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=. --remap-path-prefix=$home=/cargo --remap-path-prefix=$sysroot=/rust"
         export RUSTFLAGS
         ;;
 esac
