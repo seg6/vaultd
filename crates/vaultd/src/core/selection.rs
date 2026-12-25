@@ -54,7 +54,10 @@ impl Inner {
             polkit,
             ..Default::default()
         }));
-        let mut registry = self.selections.lock().expect("key registry");
+        let mut registry = self
+            .selections
+            .lock()
+            .map_err(|_| Error::Internal("key registry unavailable".into()))?;
         registry.retain(|_, entry| entry.strong_count() != 0);
         if registry.contains_key(&ticket) {
             return Err(Error::invalid("key request already exists"));
@@ -81,11 +84,13 @@ impl Inner {
         let shared = self
             .selections
             .lock()
-            .expect("key registry")
+            .map_err(|_| Error::Internal("key registry unavailable".into()))?
             .get(&ticket)
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::invalid("key request ended"))?;
-        let mut state = shared.lock().expect("key selection");
+        let mut state = shared
+            .lock()
+            .map_err(|_| Error::Internal("key selection unavailable".into()))?;
         if let Some(path) = device {
             if !state.active || !state.choices.devices.iter().any(|d| d.path == path) {
                 return Err(Error::invalid("key is unavailable"));

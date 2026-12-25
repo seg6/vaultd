@@ -219,7 +219,7 @@ impl Inner {
             | Call::BeginPolkit
             | Call::PreparePolkit(_)
             | Call::PolkitTicket(_)
-            | Call::ControlKey { .. } => unreachable!(),
+            | Call::ControlKey { .. } => Err(Error::Internal("misrouted key selection".into())),
             Call::KeyChoices => {
                 if session.channel() != Channel::Direct {
                     return Err(Error::Unsupported(
